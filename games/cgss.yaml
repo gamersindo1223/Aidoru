@@ -19,19 +19,41 @@ client:
     base_apk:
       relpath: "apk/base.apk"
       size: 106125246
-      sha256: "8f9cdf9eee5c0c78"
+      sha256: "8f9cdf9eee5c0c784c203f96a0c11a4d5408a4598ac58dce4911c17c4306541e"
     split_arm64_apk:
       relpath: "apk/split_arm64.apk"
       size: 55617315
-      sha256: "e1c206516fd0b9ab"
+      sha256: "e1c206516fd0b9ab1a8a16267f80fb775aaafc1177fa73b7009cb6247e43ec46"
     libil2cpp:
       relpath: "lib/lib/arm64-v8a/libil2cpp.so"
       size: 141921904
-      sha256: "f63aedebe820173c"
+      sha256: "f63aedebe820173c181b1982c82e57be82e428a2361862af4199b60d2c4d5488"
     global_metadata:
       relpath: "metadata/assets/bin/Data/Managed/Metadata/global-metadata.dat"
       size: 29235804
-      sha256: "d32e58e68ee17aaf"
+      sha256: "d32e58e68ee17aaf36305b51477352c0376fa8830c458181aef58d47357523c1"
+    manifest_db:
+      relpath: "device/cache/manifest.db"
+      size: 30515200
+      sha256: "3e239a562dd4c9643103f95ee004649be47f38f2ee9fb4aea8d3995490d84ac7"
+
+codegen_targets:
+  classes:
+    - "Plat.PlatAssetBundleName"
+    - "Stage.StageAssetBundleName"
+    - "StageAssetBundleName.Shot"
+    - "Stage3DAssetBundleName"
+    - "Cute.AES256Crypt"
+    - "Cute.SoundManager"
+    - "LZ4Plugin"
+    - "Stage.StoryResourceController"
+    - "Stage.StageSceneDefine"
+  enums:
+    - "UnityEngine.TextureFormat"
+    - "Cutt.LiveTimelineKeyDataType"
+    - "StageSceneDefine.eBgId"
+    - "StoryFacialFaceBehaviour.eFaceSlot"
+    - "StoryAudioType.AudioType"
 
 cdn:
   url_template: "https://asset-starlight-stage.akamaized.net/dl/resources/{asset_class}/{hash_prefix}/{hash}"
@@ -55,6 +77,7 @@ formats:
     signature: "UnityFS"
     android_target_platform: 13
     standalone_win64_target_platform: 19
+    archive_blocks_at_end_flag: 0x80
     archive_block_align_flag: 0x200
     serialized_class_texture2d: 28
   bundle_index:

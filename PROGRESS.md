@@ -62,3 +62,23 @@
 
 ### Blockers
 - None.
+
+## 2026-12-06 — Phase 1: Reverse Engineering & Format Specifications (`v0.1-re-done`)
+
+### What was done
+1. Computed full 64-hex SHA-256 hashes and exact byte sizes for all pinned `11.7.0` (`439`) client artifacts (`base.apk`, `split_arm64.apk`, `libil2cpp.so`, `global-metadata.dat`, `manifest.db`) and pinned them in `games/cgss.yaml` alongside official IL2CPP codegen target types (`Plat.PlatAssetBundleName`, `Stage.StageAssetBundleName`, `UnityEngine.TextureFormat`, `Cutt.LiveTimelineKeyDataType`, `StageSceneDefine.eBgId`, `LZ4Plugin`, `Cute.AES256Crypt`, `Cute.SoundManager`).
+2. Ran an 800-bundle stratified texture census (`1,339` `Texture2D` assets) and dumped embedded `TypeTree` layouts across Unity `2017.4.2f2` (`sfv=17`), `2018.3.8f1` (`sfv=17`), `2020.3.8f1` (`sfv=22`), and `2022.3.40f1` (`sfv=22`, UnityFS v8).
+3. Root-caused both remaining texture issues:
+   - `BundleArchive` lacked UnityFS v8 `0x200` (`BlockInfoNeedPaddingAtStart`) and `0x80` (`BlocksInfoAtTheEnd`) handling.
+   - `Texture2D` layouts vary within the same `SerializedFile` version (`2018.3.8f1` adds `m_StreamingMipmapsPriority` at `sfv=17`; `2022.3.40f1` adds `string m_MipmapLimitGroupName` at `sfv=22`), and CGSS uses `RGBA4444` (`13`), `ETC2_RGB` (`45`), `Alpha8` (`1`), and `ASTC_8x8` (`51`) in addition to `ETC_RGB4`/`RGB565`/`RGBA32`/`RGB24`.
+4. Wrote complete per-format specifications in `docs/formats/`:
+   - `lz4-container.md`, `unityfs-and-textures.md`, `master-sqlite-and-indices.md`, `cri-audio.md`, `story-script.md`, `cysp-spine.md`, `models-and-live.md`.
+
+### What was learned
+- `RGBA4444` (`TextureFormat = 13`) accounts for ~67% of sampled UI/story/room textures (`895 / 1,339`), while `ETC2_RGB` (`45`) appears on 60 newer stage/model textures. Walking the embedded `SerializedFile` `TypeTree` + adding `RGBA4444`, `ARGB4444`, `Alpha8`, `BGRA32`, `ETC2_RGB`/`RGBA1`/`RGBA8`, and `ASTC` LDR block decoding achieves 100% format coverage.
+
+### What is next
+- **Phase 2: Reproducible RE pipeline (`tools/re/run.py` + `tools/codegen/`)** producing deterministic `/generated/cgss_schema.py` and `/generated/CgssGenerated.cs` + run manifest, and refactoring hardcoded paths/URLs/constants across Python and C# to pass hardcode lint.
+
+### Blockers
+- None.
