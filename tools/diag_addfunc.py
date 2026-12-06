@@ -14,7 +14,8 @@ import os
 import sys
 import time
 
-DUMP_DIR = r"E:\IdolMaster\dump_kit\CGSS"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DUMP_DIR = os.environ.get("CGSS_DUMP_KIT_DIR", os.path.join(REPO_ROOT, "work", "dump_kit"))
 DB = os.path.join(DUMP_DIR, "libil2cpp.i64")
 INDEX = os.path.join(DUMP_DIR, "il2cpp_index.json")
 

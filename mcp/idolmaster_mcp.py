@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""IDOLM@STER (BNEI0242) MCP - offline IL2CPP dump + adb extraction.
+"""CGSS IL2CPP MCP - offline IL2CPP dump + adb extraction.
 
 Sources:
 * APK / libil2cpp.so / global-metadata.dat pulled from the MuMu device into work/
@@ -23,7 +23,10 @@ from mcp.server.fastmcp import FastMCP
 
 # ------------------------------------------------------------------ config
 ROOT = os.environ.get("IDOL_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PACKAGE = os.environ.get("IDOL_PACKAGE", "jp.co.bandainamcoent.BNEI0242")
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from generated.cgss_generated import PACKAGE_ID as _DEFAULT_PACKAGE_ID  # noqa: E402
+PACKAGE = os.environ.get("IDOL_PACKAGE", _DEFAULT_PACKAGE_ID)
 SERIAL = os.environ.get("IDOL_SERIAL", "")
 MUMU_PORTS = os.environ.get("IDOL_ADB_PORTS", "16384,7555,5555").split(",")
 

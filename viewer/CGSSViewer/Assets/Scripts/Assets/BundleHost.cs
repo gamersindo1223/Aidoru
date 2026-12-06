@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using CGSSViewer.Generated;
 using UnityEngine;
 
 namespace CGSSViewer.Assets
@@ -20,8 +21,9 @@ namespace CGSSViewer.Assets
     /// </summary>
     public sealed class BundleHost : IDisposable
     {
-        const uint ContainerMagic = 100;
-        const int HeaderSize = 16;
+        const uint ContainerMagic = CgssFormat.Lz4ContainerMagic;
+        const int HeaderSize = CgssFormat.Lz4ContainerHeaderSize;
+        const uint MethodLz4Raw = CgssFormat.Lz4ContainerMethodRaw;
 
         readonly BundleIndex _index;
         readonly Dictionary<string, AssetBundle> _open = new(StringComparer.Ordinal);
@@ -150,7 +152,7 @@ namespace CGSSViewer.Assets
                 uint rawSize = BitConverter.ToUInt32(raw, 4);
                 uint compressed = BitConverter.ToUInt32(raw, 8);
                 uint method = BitConverter.ToUInt32(raw, 12);
-                if (magic == ContainerMagic && method == 1 && HeaderSize + (long)compressed <= raw.Length)
+                if (magic == ContainerMagic && method == MethodLz4Raw && HeaderSize + (long)compressed <= raw.Length)
                 {
                     try
                     {

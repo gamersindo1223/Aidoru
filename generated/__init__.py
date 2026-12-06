@@ -1,0 +1,1 @@
+"""Generated CGSS definitions."""

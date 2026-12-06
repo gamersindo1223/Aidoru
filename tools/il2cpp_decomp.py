@@ -11,7 +11,7 @@ Two backends:
 The lifter never needs IDA and works on the whole binary.
 
 Usage:
-  python tools/il2cpp_decomp.py lift --out E:/IdolMaster/dump_kit/CGSS/pseudo
+  python tools/il2cpp_decomp.py lift --out <out_dir>
       [--filter Live] [--filter Master] [--limit 400] [--whole-namespace]
   python tools/il2cpp_decomp.py list  --filter Live
 """
@@ -25,7 +25,7 @@ from collections import defaultdict
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SO_PATH = os.path.join(ROOT, "work", "lib", "lib", "arm64-v8a", "libil2cpp.so")
-INDEX_JSON = r"E:/IdolMaster/dump_kit/CGSS/il2cpp_index.json"
+INDEX_JSON = os.environ.get("CGSS_IL2CPP_INDEX", os.path.join(ROOT, "work", "dump", "index.json"))
 
 # subsystems worth naming when splitting output
 SUBSYSTEMS = [
@@ -194,7 +194,7 @@ def find_calls(md, code, base, so, name_by_rva):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["lift", "list"])
-    ap.add_argument("--out", default=r"E:/IdolMaster/dump_kit/CGSS/pseudo")
+    ap.add_argument("--out", default=os.path.join(ROOT, "work", "pseudo"))
     ap.add_argument("--filter", default="")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--index", default=INDEX_JSON)

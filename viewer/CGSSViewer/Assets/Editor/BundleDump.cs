@@ -163,7 +163,9 @@ namespace CGSSViewer.EditorTools
                 if (asset is Texture2D || asset is Mesh || asset is GameObject || asset is Material) continue;
                 if (asset is TextAsset textAsset)
                 {
-                    string path = System.IO.Path.Combine(@"G:/R/Aidoru/work", textAsset.name + ".bin");
+                    string workDir = System.IO.Path.Combine(ViewerPaths.Root, "work");
+                    System.IO.Directory.CreateDirectory(workDir);
+                    string path = System.IO.Path.Combine(workDir, textAsset.name + ".bin");
                     System.IO.File.WriteAllBytes(path, textAsset.bytes);
                     Debug.Log($"[dump]   text {textAsset.name} {textAsset.bytes.Length} bytes -> {path}");
                     continue;

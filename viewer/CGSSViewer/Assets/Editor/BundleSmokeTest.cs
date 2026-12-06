@@ -12,7 +12,7 @@ namespace CGSSViewer.EditorTools
     /// Proves the whole asset path outside play mode: manifest -> hash -> file ->
     /// LZ4 -> AssetBundle -> objects. Run headless with
     ///
-    ///   Unity.exe -batchmode -quit -projectPath G:/R/Aidoru/viewer/CGSSViewer \
+    ///   Unity.exe -batchmode -quit -projectPath &lt;repo&gt;/viewer/CGSSViewer \
     ///       -executeMethod CGSSViewer.EditorTools.BundleSmokeTest.Run -logFile -
     ///
     /// Expected sizes below were produced by the Python decoder

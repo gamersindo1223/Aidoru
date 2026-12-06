@@ -1,4 +1,5 @@
 using System;
+using CGSSViewer.Generated;
 
 namespace CGSSViewer.Assets
 {
@@ -37,16 +38,16 @@ namespace CGSSViewer.Assets
     /// </summary>
     public static class BundlePlatform
     {
-        /// <summary>BuildTarget.StandaloneWindows64.</summary>
-        public const int Windows64 = 19;
+        /// <summary>BuildTarget.StandaloneWindows64 (from generated config).</summary>
+        public const int Windows64 = CgssFormat.StandaloneWin64TargetPlatform;
 
         const int CompressionMask = 0x3F;
 
         /// <summary>Block data starts at the next 16-byte boundary.</summary>
-        const uint BlockInfoNeedsPadding = 0x200;
+        const uint BlockInfoNeedsPadding = CgssFormat.ArchiveBlockAlignFlag;
 
         /// <summary>blocksInfo is stored at the end of the file instead.</summary>
-        const uint BlocksInfoAtEnd = 0x80;
+        const uint BlocksInfoAtEnd = CgssFormat.ArchiveBlocksAtEndFlag;
 
         const ushort BlockUncompressed = 0x40;
 

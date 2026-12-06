@@ -13,7 +13,12 @@ import sys
 
 from PIL import Image
 
-sys.path.insert(0, r"G:/R/Aidoru/viewer")
+import os
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(REPO_ROOT))
 import proto_retarget as R  # noqa: E402
 
 
@@ -116,12 +121,13 @@ def decode_etc1(src, width, height):
 
 def main():
     import json
-    from pathlib import Path
+    from tools.re.config import load_game_config
 
-    bundles = json.load(open("G:/R/Aidoru/viewer/Data/bundles.json"))["bundles"]
+    cfg = load_game_config("cgss")
+    bundles = json.load(open(cfg.data_dir / "bundles.json", encoding="utf-8"))["bundles"]
     name = "3d_tx_body0020_0_0_0.unity3d"
     h = bundles[name]["hash"]
-    raw = Path("G:/R/Aidoru/cache/%s/%s" % (h[:2], h)).read_bytes()
+    raw = (cfg.primary_cache_dir / h[:2] / h).read_bytes()
     plain = R.lz4_decompress(raw[16:16 + int.from_bytes(raw[8:12], "little")],
                              int.from_bytes(raw[4:8], "little"))
     fs = R.parse_fs(plain)
@@ -133,10 +139,12 @@ def main():
     pixels = decode_etc1(payload, width, height)
     image = Image.frombytes("RGBA", (width, height), bytes(pixels))
     image = image.transpose(Image.FLIP_TOP_BOTTOM)
-    image.save("G:/R/Aidoru/viewer/preview/etc1_body.png")
+    preview_dir = cfg.root_dir / "viewer" / "preview"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    image.save(preview_dir / "etc1_body.png")
     print("wrote etc1_body.png")
 
-    reference = Image.open("G:/R/Aidoru/viewer/preview/rt_tex_retargeted.png").convert("RGBA")
+    reference = Image.open(preview_dir / "rt_tex_retargeted.png").convert("RGBA")
     if reference.size != (width, height):
         print("reference size mismatch", reference.size)
         return

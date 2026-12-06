@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using CGSSViewer.Generated;
 using UnityEngine;
 
 namespace CGSSViewer.App
@@ -93,8 +94,8 @@ namespace CGSSViewer.App
         bool LoadBinary(string path, HashSet<string> wantedIdols, HashSet<string> wantedSongs)
         {
             byte[] data = File.ReadAllBytes(path);
-            if (data.Length < 12 ||
-                data[0] != 'C' || data[1] != 'G' || data[2] != 'L' || data[3] != 'B')
+            string magic = data.Length >= 4 ? Encoding.ASCII.GetString(data, 0, 4) : "";
+            if (data.Length < 12 || magic != CgssFormat.LabelIndexMagic)
             {
                 Debug.Log("[labels] " + path + " is not a CGLB index");
                 return false;
@@ -102,7 +103,7 @@ namespace CGSSViewer.App
 
             int at = 4;
             uint version = ReadU32(data, ref at);
-            if (version != 1)
+            if (version != CgssFormat.LabelIndexVersion)
             {
                 Debug.Log("[labels] " + path + " has unsupported version " + version);
                 return false;

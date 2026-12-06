@@ -145,6 +145,10 @@ shaders:
   unlit_transparent: "Unlit/Transparent"
   sprites_default: "Sprites/Default"
 
+web_preview:
+  three_module_url: "https://unpkg.com/three@0.160.0/build/three.module.js"
+  three_addons_url: "https://unpkg.com/three@0.160.0/examples/jsm/"
+
 cache:
   pipeline_version: "1"
   disk_cache_subdir: "viewer/Data/decoded_cache"

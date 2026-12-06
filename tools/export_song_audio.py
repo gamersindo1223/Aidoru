@@ -8,7 +8,7 @@ cache file, so each ACB is copied to a temporary *.acb name first. ffmpeg then
 compresses the WAV to OGG Vorbis, which Unity can stream at runtime.
 
     python -I tools/export_song_audio.py --ids 1001 1002
-    python -I tools/export_song_audio.py --all --out G:/R/Aidoru/viewer/Data/audio
+    python -I tools/export_song_audio.py --all --out <data_dir>/audio
 
 Paths and tools can be overridden with --manifest, --cache, --vgmstream and
 --ffmpeg; no song list is stored in this file.
@@ -23,11 +23,19 @@ import subprocess
 import sys
 import tempfile
 
-MANIFEST = r"C:/Users/Lenovo/Downloads/idolMaster/work/device/cache/manifest.db"
-CACHES = [r"G:/R/Aidoru/cache", r"E:/IdolMaster/cache", r"F:/IdolMaster_cache"]
-OUT = r"G:/R/Aidoru/viewer/Data/audio"
-VGMSTREAM = r"C:/Users/Lenovo/Downloads/idolMaster/tools/vgmstream-r2168/vgmstream-cli.exe"
-FFMPEG = r"D:/coding-essentials/apps/ffmpeg/bin/ffmpeg.exe"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+from tools.re.config import load_game_config  # noqa: E402
+
+_CFG = load_game_config("cgss")
+MANIFEST = str(_CFG.manifest_db_path)
+CACHES = [str(p) for p in _CFG.cache_dirs]
+OUT = str(_CFG.data_dir / "audio")
+_vgm = _CFG.tool_path("CGSS_VGMSTREAM_CLI", ["vgmstream-cli.exe", "vgmstream-cli"])
+_ffm = _CFG.tool_path("CGSS_FFMPEG", ["ffmpeg.exe", "ffmpeg"])
+VGMSTREAM = str(_vgm) if _vgm else "vgmstream-cli"
+FFMPEG = str(_ffm) if _ffm else "ffmpeg"
 
 
 def find_acb(manifest, wanted):

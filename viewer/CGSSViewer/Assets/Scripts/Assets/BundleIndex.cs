@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using CGSSViewer.Generated;
 
 namespace CGSSViewer.Assets
 {
@@ -22,9 +23,6 @@ namespace CGSSViewer.Assets
     /// </summary>
     public sealed class BundleIndex
     {
-        const uint Magic = 0x49424743; // "CGBI" read little-endian
-        const ushort Version = 1;
-
         readonly Dictionary<string, BundleInfo> _byName;
 
         public string Root { get; }
@@ -51,10 +49,12 @@ namespace CGSSViewer.Assets
             using var fs = new FileStream(binPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
             using var r = new BinaryReader(fs, Encoding.UTF8);
 
-            uint magic = r.ReadUInt32();
-            if (magic != Magic) throw new InvalidDataException($"{binPath}: not a CGSS bundle index");
+            string magic = Encoding.ASCII.GetString(r.ReadBytes(4));
+            if (magic != CgssFormat.BundleIndexMagic)
+                throw new InvalidDataException($"{binPath}:0x0: expected magic '{CgssFormat.BundleIndexMagic}', got '{magic}'");
             ushort version = r.ReadUInt16();
-            if (version != Version) throw new InvalidDataException($"{binPath}: index version {version}, expected {Version}");
+            if (version != CgssFormat.BundleIndexVersion)
+                throw new InvalidDataException($"{binPath}:0x4: index version {version}, expected {CgssFormat.BundleIndexVersion}");
 
             int count = checked((int)r.ReadUInt32());
             var map = new Dictionary<string, BundleInfo>(count, StringComparer.Ordinal);

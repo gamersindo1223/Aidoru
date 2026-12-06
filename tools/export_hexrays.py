@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """export_hexrays.py -- batch Hex-Rays exporter for the CGSS dump, via idalib.
 
-    set PYTHONPATH=D:/coding-essentials/apps/IDA Professional 9.1/idalib/python
+    set PYTHONPATH=<ida_install>/idalib/python
     python -I tools/export_hexrays.py [--limit N] [--group Live,Story] [--list-names]
 
-Writes E:/IdolMaster/dump_kit/CGSS/hexrays/<group>.c, one file per namespace
+Writes <dump_kit_dir>/hexrays/<group>.c, one file per namespace
 group, in the `// ==== Type.Method` layout the existing pseudo_all/ files use.
 
 Two facts about this database, learned the hard way:
@@ -27,7 +27,8 @@ import re
 import sys
 import time
 
-DUMP_DIR = r"E:\IdolMaster\dump_kit\CGSS"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DUMP_DIR = os.environ.get("CGSS_DUMP_KIT_DIR", os.path.join(REPO_ROOT, "work", "dump_kit"))
 DB = os.path.join(DUMP_DIR, "libil2cpp.i64")
 INDEX = os.path.join(DUMP_DIR, "il2cpp_index.json")
 OUT_DIR = os.path.join(DUMP_DIR, "hexrays")

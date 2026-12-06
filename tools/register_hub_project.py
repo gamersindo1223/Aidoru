@@ -13,11 +13,12 @@ import uuid
 BACKSLASH = chr(92)
 REG = os.path.join(os.environ["APPDATA"], "UnityHub", "projects-v1.json")
 
-PATH = "G:/R/Aidoru/viewer/CGSSViewer".replace("/", BACKSLASH)
-PARENT = "G:/R/Aidoru/viewer".replace("/", BACKSLASH)
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PATH = os.path.join(REPO_ROOT, "viewer", "CGSSViewer").replace("/", BACKSLASH)
+PARENT = os.path.join(REPO_ROOT, "viewer").replace("/", BACKSLASH)
 
-# Hub keeps entries for folders that no longer exist; this one is dead weight.
-PRUNE = ["D:" + BACKSLASH + "UmaViewer"]
+# Optional stale Hub entries to prune via env override.
+PRUNE = [p for p in os.environ.get("CGSS_HUB_PRUNE", "").split(";") if p]
 
 
 def main():

@@ -3,7 +3,7 @@
 Reads the device manifest (name, hash, size) and stats each hash under the
 cache root. The result is the ``--list`` input for cdn_pull.py:
 
-    python -I tools/missing_bundles.py --cache G:/R/Aidoru/cache \\
+    python -I tools/missing_bundles.py --cache <cache_dir> \\
         --out work/missing_now.json
 
 Master-data files (.bdb/.mdb) and movies (.usm) are never on the bundle CDN, so

@@ -33,14 +33,18 @@ import struct
 import sys
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tools.re.config import load_game_config  # noqa: E402
+
+_CFG = load_game_config("cgss")
 MAGIC = b"SQLite format 3\x00"
 
 DEFAULT_ROOTS = [
-    r"C:/Users/Lenovo/Downloads/idolMaster/work/assets/_raw",
-    r"C:/Users/Lenovo/Downloads/idolMaster/work/device",
-    r"G:/R/Aidoru/work",
-    r"E:/IdolMaster/work/assets/_raw",
-    r"E:/IdolMaster/_raw",
+    str(_CFG.work_dir / "assets" / "_raw"),
+    str(_CFG.work_dir / "device"),
+    str(_CFG.work_dir),
 ]
 
 ID_COLUMN = re.compile(r"(^id$|_id$|^id_)", re.IGNORECASE)
@@ -191,7 +195,7 @@ def write_label_index(out, labels):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", default=r"G:/R/Aidoru/viewer/Data/master")
+    parser.add_argument("--out", default=str(_CFG.data_dir / "master"))
     parser.add_argument("--root", action="append", default=[],
                         help="directory to scan for SQLite files (repeatable)")
     parser.add_argument("--limit", type=int, default=0,

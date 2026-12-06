@@ -14,8 +14,14 @@ import os
 import struct
 import sys
 
-INDEX = r"G:/R/Aidoru/viewer/Data/bundles.bin"
-CACHE = r"G:/R/Aidoru/cache"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+from tools.re.config import load_game_config  # noqa: E402
+
+_CFG = load_game_config("cgss")
+INDEX = str(_CFG.data_dir / "bundles.bin")
+CACHE = str(_CFG.primary_cache_dir)
 
 
 def decode_arg(payload):

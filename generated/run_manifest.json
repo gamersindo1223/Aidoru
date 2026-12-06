@@ -1,0 +1,113 @@
+{
+  "client_version": "11.7.0",
+  "client_version_code": 439,
+  "config_sha256": "1fb2545ea217784953cc63fa0f889dfbce3e7cd7a40e7583cd3358605ccc27f5",
+  "engine_version": "2022.3.62f2",
+  "game_id": "cgss",
+  "generator_version": "1.0.0",
+  "package_id": "jp.co.bandainamcoent.BNEI0242",
+  "results": {
+    "codegen": {
+      "generator_version": "1.0.0",
+      "output_dir": "generated",
+      "outputs_sha256": {
+        "CgssGenerated.cs": "cc8a939d7d4acac2a248090dcf8ccf0877b3467a2f4aed0e148c3cf0e1a75546",
+        "cgss_generated.py": "85e6e20ea7357a07d788171d4baa2e6b7fe00a0f33e1a966a9536b409f377b32",
+        "cgss_schema.json": "d731238cef337b0e44da389ffa7494da41825ea594518ff76efdabfa07b68862"
+      }
+    },
+    "decrypt": {
+      "keyed_manifest_rows": 0,
+      "manifest_rows": 220866,
+      "verified_samples": {
+        "3d_chara_head_0020_9001.unity3d": {
+          "compressed_bytes": 368331,
+          "hash": "83e54d742847b8a5c58f440622db27f5",
+          "object_count": 207,
+          "unityfs_bytes": 1476199
+        },
+        "3d_live.unity3d": {
+          "compressed_bytes": 25946,
+          "hash": "03581427e8175d790344fe20e6ee79be",
+          "object_count": 2,
+          "unityfs_bytes": 163680
+        },
+        "c/story_1000001.acb": {
+          "afs2_offset": 13312,
+          "bytes": 7312608,
+          "hash": "ba0349bdfa0e07e39b9793f492efca9a",
+          "subkey": 0,
+          "subsongs": 138
+        },
+        "card_100001_xl.unity3d": {
+          "compressed_bytes": 79456,
+          "hash": "59a21e5a9900d9794ae5a91b245e90c2",
+          "object_count": 2,
+          "unityfs_bytes": 189485
+        },
+        "chara_101_00_base.unity3d": {
+          "compressed_bytes": 191670,
+          "hash": "86e43af756759596c507c425f019d323",
+          "object_count": 2,
+          "unityfs_bytes": 1053520
+        },
+        "story_storydata_1000001.unity3d": {
+          "compressed_bytes": 12810,
+          "hash": "4922d07b7d0e2b219668c8f6ac493e27",
+          "object_count": 2,
+          "story_commands": 1856,
+          "story_decoded_args": 2518,
+          "unityfs_bytes": 53900
+        }
+      }
+    },
+    "dump": {
+      "dump_cs": "dump/dump.cs",
+      "dump_cs_sha256": "b790e53d5442ab1908ad2d3c5d98b1fb75e778eefa8f1a8a1a92c1012456c6ba",
+      "dump_cs_size": 63588917,
+      "dumper_args": [],
+      "dumper_executable": "Il2CppDumper.exe",
+      "ran_dumper": false
+    },
+    "fetch": {
+      "artifacts": {
+        "base_apk": {
+          "path": "apk/base.apk",
+          "sha256": "8f9cdf9eee5c0c784c203f96a0c11a4d5408a4598ac58dce4911c17c4306541e",
+          "size": 106125246
+        },
+        "global_metadata": {
+          "path": "metadata/assets/bin/Data/Managed/Metadata/global-metadata.dat",
+          "sha256": "d32e58e68ee17aaf36305b51477352c0376fa8830c458181aef58d47357523c1",
+          "size": 29235804
+        },
+        "libil2cpp": {
+          "path": "lib/lib/arm64-v8a/libil2cpp.so",
+          "sha256": "f63aedebe820173c181b1982c82e57be82e428a2361862af4199b60d2c4d5488",
+          "size": 141921904
+        },
+        "manifest_db": {
+          "path": "device/cache/manifest.db",
+          "sha256": "3e239a562dd4c9643103f95ee004649be47f38f2ee9fb4aea8d3995490d84ac7",
+          "size": 30515200
+        },
+        "split_arm64_apk": {
+          "path": "apk/split_arm64.apk",
+          "sha256": "e1c206516fd0b9ab1a8a16267f80fb775aaafc1177fa73b7009cb6247e43ec46",
+          "size": 55617315
+        }
+      },
+      "client_version": "11.7.0",
+      "client_version_code": 439,
+      "engine_version": "2022.3.62f2",
+      "extracted_from_apk": [],
+      "metadata_version": 31
+    }
+  },
+  "stages_executed": [
+    "fetch",
+    "dump",
+    "decrypt",
+    "codegen"
+  ]
+}

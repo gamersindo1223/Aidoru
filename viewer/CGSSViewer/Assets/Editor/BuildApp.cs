@@ -2,18 +2,19 @@ using System;
 using System.IO;
 using CGSSViewer.App;
 using CGSSViewer.Assets;
+using CGSSViewer.Generated;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
-using UnityEngine.SceneManagement;
+using UnityEngine.Rendering;
 
 namespace CGSSViewer.EditorTools
 {
     /// <summary>
-    /// Creates the boot scene and builds a Windows player. The scene is generated
-    /// here rather than committed as YAML so it cannot drift from the scripts.
+    /// Creates the boot scene, ensures built-in fallback shaders are retained in
+    /// GraphicsSettings, and builds a Windows standalone player.
     ///
-    ///   Unity.exe -batchmode -quit -projectPath G:/R/Aidoru/viewer/CGSSViewer \
+    ///   Unity.exe -batchmode -quit -projectPath &lt;repo&gt;/viewer/CGSSViewer-build \
     ///       -executeMethod CGSSViewer.EditorTools.BuildApp.BuildWindows -logFile -
     /// </summary>
     public static class BuildApp
@@ -26,6 +27,13 @@ namespace CGSSViewer.EditorTools
             int exit = 1;
             try
             {
+                EnsureAlwaysIncludedShaders(
+                    CgssShaders.UnlitOpaque,
+                    CgssShaders.UnlitTransparent,
+                    CgssShaders.SpritesDefault,
+                    "Legacy Shaders/Diffuse",
+                    "Standard");
+
                 Directory.CreateDirectory(Path.GetDirectoryName(ScenePath));
                 var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
 
@@ -66,6 +74,45 @@ namespace CGSSViewer.EditorTools
             }
 
             if (Application.isBatchMode) EditorApplication.Exit(exit);
+        }
+
+        static void EnsureAlwaysIncludedShaders(params string[] shaderNames)
+        {
+            var assets = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/GraphicsSettings.asset");
+            if (assets == null || assets.Length == 0) return;
+
+            var so = new SerializedObject(assets[0]);
+            var prop = so.FindProperty("m_AlwaysIncludedShaders");
+            if (prop == null) return;
+
+            bool changed = false;
+            foreach (string name in shaderNames)
+            {
+                var shader = Shader.Find(name);
+                if (shader == null) continue;
+
+                bool exists = false;
+                for (int i = 0; i < prop.arraySize; i++)
+                {
+                    if (prop.GetArrayElementAtIndex(i).objectReferenceValue == shader)
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (exists) continue;
+
+                int idx = prop.arraySize;
+                prop.InsertArrayElementAtIndex(idx);
+                prop.GetArrayElementAtIndex(idx).objectReferenceValue = shader;
+                changed = true;
+            }
+
+            if (changed)
+            {
+                so.ApplyModifiedPropertiesWithoutUndo();
+                AssetDatabase.SaveAssets();
+            }
         }
     }
 }

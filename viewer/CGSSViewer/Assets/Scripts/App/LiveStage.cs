@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using CGSSViewer.Assets;
+using CGSSViewer.Generated;
 using UnityEngine;
 using UnityEngine.Animations;
 using UnityEngine.Playables;
@@ -74,7 +75,7 @@ namespace CGSSViewer.App
         public bool LoadCatalog()
         {
             Error = null;
-            var bundle = _host.Load("3d_live.unity3d");
+            var bundle = _host.Load(CgssBundles.LiveTableBundle);
             if (bundle == null)
             {
                 Error = "3d_live.unity3d: will not load";

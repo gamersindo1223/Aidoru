@@ -7,7 +7,7 @@ The cache is content-addressed (`cache/<hash[0:2]>/<hash>`), so a bundle cannot
 be found from its name alone. The device's `manifest.db` supplies the mapping;
 this joins it against what is actually on disk and writes
 
-    E:/IdolMaster/viewer/Data/bundles.json
+    <root>/viewer/Data/bundles.json
 
 for the Unity project to load. Bundles the manifest knows about but that were
 never downloaded are kept, marked `present: false`, so the viewer can say
@@ -24,13 +24,17 @@ MANIFEST = os.path.join(PROJ, "work", "device", "cache", "manifest.db")
 
 # The workspace moved to G:, and viewer-root.txt is the single place the viewer
 # reads its root from; follow it here too so the two can never disagree.
+if PROJ not in sys.path:
+    sys.path.insert(0, PROJ)
+from tools.re.config import load_game_config  # noqa: E402
+
 def _root():
     override = os.path.join(PROJ, "viewer", "CGSSViewer", "viewer-root.txt")
     if os.path.exists(override):
         text = open(override, encoding="utf-8").read().strip()
         if text:
             return text.replace("\\", "/").rstrip("/")
-    return "G:/R/Aidoru"
+    return str(load_game_config("cgss").root_dir).replace("\\", "/").rstrip("/")
 
 
 ROOT = _root()

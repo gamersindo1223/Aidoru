@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using CGSSViewer.Generated;
 
 namespace CGSSViewer.App
 {
@@ -144,7 +145,8 @@ namespace CGSSViewer.App
         static string DecodeArg(byte[] payload)
         {
             byte[] raw = (byte[])payload.Clone();
-            for (int i = 0; i < raw.Length; i += 3) raw[i] = (byte)~raw[i];
+            for (int i = 0; i < raw.Length; i += CgssFormat.StoryXorStride)
+                raw[i] ^= CgssFormat.StoryXorMask;
 
             try
             {

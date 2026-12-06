@@ -120,12 +120,17 @@ def retarget(plain, platform):
 def main():
     import json
     from pathlib import Path
+    repo_root = Path(__file__).resolve().parents[1]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from tools.re.config import load_game_config
+    cfg = load_game_config("cgss")
 
-    bundles = json.load(open("G:/R/Aidoru/viewer/Data/bundles.json"))["bundles"]
+    bundles = json.load(open(cfg.data_dir / "bundles.json", encoding="utf-8"))["bundles"]
     names = sys.argv[1:] or ["3d_chara_head_0020_9001.unity3d"]
     for name in names:
         h = bundles[name]["hash"]
-        raw = Path("G:/R/Aidoru/cache/%s/%s" % (h[:2], h)).read_bytes()
+        raw = (cfg.primary_cache_dir / h[:2] / h).read_bytes()
         raw_size = int.from_bytes(raw[4:8], "little")
         comp_size = int.from_bytes(raw[8:12], "little")
         plain = lz4_decompress(raw[16:16 + comp_size], raw_size)
@@ -141,7 +146,7 @@ def main():
         for path, note in patched:
             print("  ", path, "->", note)
         stem = name.replace(".unity3d", "")
-        path = f"G:/R/Aidoru/viewer/proto_out/{stem}.unity3d"
+        path = cfg.root_dir / "viewer" / "proto_out" / f"{stem}.unity3d"
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_bytes(out)
         print(f"rewrote {len(out)} bytes -> {path}")

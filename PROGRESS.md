@@ -82,3 +82,26 @@
 
 ### Blockers
 - None.
+
+## 2026-12-06 — Phase 2: Reproducible RE Pipeline & Config-Driven Refactor (`v0.2-pipeline`)
+
+### What was done
+1. Implemented `tools/re/config.py`, `tools/codegen/generate.py`, and `tools/re/run.py`:
+   - Single command `python -I tools/re/run.py --game cgss` runs `fetch -> dump -> decrypt -> codegen` (each runnable standalone via `--stage <name>`, and stagable via `--out-dir`).
+   - `fetch` verifies APK binary `AndroidManifest.xml` (`package`, `versionName=11.7.0`, `versionCode=439`), `globalgamemanagers` (`2022.3.62f2`), `global-metadata.dat` (`0xFAB11BAF`, v31), and full 64-hex SHA-256 + byte lengths of all pinned artifacts, idempotently extracting `libil2cpp.so` and `global-metadata.dat` from the pinned APKs if absent.
+   - `dump` isolates `Il2CppDumper` in a temp working directory when needed and validates `dump.cs`.
+   - `decrypt` checks `manifest.db` key columns and validates real cached bundles across UnityFS v17/v22/v8, story scripts, and CRI `@UTF`/`AFS2` audio.
+   - `codegen` extracts configured classes, const templates, field offsets, method RVAs, and enums from `dump.cs` into `/generated/cgss_schema.json`, `/generated/cgss_generated.py`, and `/generated/CgssGenerated.cs` (also synced to `viewer/CGSSViewer/Assets/Scripts/Generated/CgssGenerated.cs`), plus `generated/run_manifest.json`.
+   - Verified byte-for-byte determinism across consecutive full pipeline runs.
+2. Refactored all 58 hardcoded path/URL/package violations across 22 Python, PowerShell, and C# files to read from `games/cgss.yaml`, `.env`, `ViewerPaths`, and `CGSSViewer.Generated`.
+3. Added `EnsureAlwaysIncludedShaders` in `BuildApp.cs` so built-in fallback shaders (`Unlit/Texture`, `Unlit/Transparent`, `Sprites/Default`) are retained in standalone player builds.
+4. Added `tests/test_hardcode_lint.py` and verified `0` violations (`OK` in `0.21s`).
+
+### What was learned
+- Walking ancestor directories for `.env` / `viewer-root.txt` / `games/cgss.yaml` / `viewer/Data/bundles.bin` lets both Unity Editor and standalone builds locate the workspace root cleanly without any compiled-in drive letter.
+
+### What is next
+- **Phase 3: Parsers and tests** — upgrade `BundleArchive`, `SerializedFile` (embedded `TypeTree` reader), and `TextureDecoder` (`RGBA4444`, `ARGB4444`, `Alpha8`, `BGRA32`, `ETC2_RGB`/`RGBA1`/`RGBA8`, `ASTC` LDR), build clean generated-config-driven Python parsers in `tools/parsers.py`, write golden-file tests in `tests/golden/` (`--update-golden` gated), and write the real-asset end-to-end smoke test (`tests/test_smoke.py`).
+
+### Blockers
+- None.

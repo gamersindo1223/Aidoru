@@ -44,7 +44,12 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 
-ROOT = r"G:/R/Aidoru"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+from tools.re.config import load_game_config  # noqa: E402
+
+ROOT = str(load_game_config("cgss").root_dir)
 MAGIC = b"SQLite format 3\x00"
 ID_COLUMN = re.compile(r"(^id$|_id$|^id_|(^|_)bg($|_))", re.IGNORECASE)
 NAME_COLUMN = re.compile(r"name$|^name$|text$|title$|label$|discription$", re.IGNORECASE)

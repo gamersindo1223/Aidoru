@@ -1,26 +1,30 @@
 #!/usr/bin/env python3
 """Parallel CDN downloader for CGSS asset bundles.
 
-URL scheme (reversed 2026-11-15, requires header):
-    https://asset-starlight-stage.akamaized.net/dl/resources/AssetBundles//{h2}/{md5}
-    X-Unity-Version: 2020.3.8f1
+URL scheme (configured in games/cgss.yaml, requires X-Unity-Version header):
+    <cdn_url_template> -> {asset_class}/{hash_prefix}/{hash}
 where md5 = manifests.hash = md5 of the downloaded file content.
 
 Files land in <out>/{h2}/{h}. md5 verified against manifest; resumable via state file.
 
 Usage:
-  python tools/cdn_pull.py --out E:/IdolMaster/cache [--workers 48] [--limit N]
+  python tools/cdn_pull.py --out <cache_dir> [--workers 48] [--limit N]
       [--min-free-gb 12] [--priority 3d,spine,live,song,bgm,chara] [--only-prefix x[,y]]
 """
 import argparse, hashlib, json, os, shutil, sqlite3, sys, threading, time, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
 
-BASE = "https://asset-starlight-stage.akamaized.net/dl/resources/{cls}/{h2}/{h}"
-HEADERS = {"User-Agent": "Dalvik/2.1.0 (Linux; U; Android 15)", "X-Unity-Version": "2020.3.8f1",
-           "Accept-Encoding": "identity"}
-# asset class per file extension (reversed 2026-11-15)
-PATHS = {"unity3d": "AssetBundles", "acb": "Sound", "awb": "Sound", "bytes": "Sound",
-         "usm": "Movie"}
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+from generated.cgss_generated import (  # noqa: E402
+    CDN_ASSET_CLASSES as PATHS,
+    CDN_DEFAULT_ASSET_CLASS,
+    CDN_HEADERS as _BASE_HEADERS,
+    CDN_URL_TEMPLATE,
+)
+
+HEADERS = dict(_BASE_HEADERS, **{"Accept-Encoding": "identity"})
 
 
 def load_names(manifest_path):
@@ -38,7 +42,11 @@ def prio_key(name, order):
 
 
 def fetch(h, dst, ext="unity3d", retries=3):
-    url = BASE.format(cls=PATHS.get(ext, "AssetBundles"), h2=h[:2], h=h)
+    url = CDN_URL_TEMPLATE.format(
+        asset_class=PATHS.get(ext, CDN_DEFAULT_ASSET_CLASS),
+        hash_prefix=h[:2],
+        hash=h,
+    )
     last = None
     for _ in range(retries):
         try:

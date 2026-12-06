@@ -10,18 +10,23 @@ import sys
 
 from PIL import Image
 
-sys.path.insert(0, r"G:/R/Aidoru/viewer")
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(REPO_ROOT))
 import proto_retarget as R  # noqa: E402
 from etc1 import MODIFIERS  # noqa: E402
 
 
 def block_payload():
     import json
-    from pathlib import Path
+    from tools.re.config import load_game_config
 
-    bundles = json.load(open("G:/R/Aidoru/viewer/Data/bundles.json"))["bundles"]
+    cfg = load_game_config("cgss")
+    bundles = json.load(open(cfg.data_dir / "bundles.json", encoding="utf-8"))["bundles"]
     h = bundles["3d_tx_body0020_0_0_0.unity3d"]["hash"]
-    raw = Path("G:/R/Aidoru/cache/%s/%s" % (h[:2], h)).read_bytes()
+    raw = (cfg.primary_cache_dir / h[:2] / h).read_bytes()
     plain = R.lz4_decompress(raw[16:16 + int.from_bytes(raw[8:12], "little")],
                              int.from_bytes(raw[4:8], "little"))
     fs = R.parse_fs(plain)
@@ -53,7 +58,9 @@ def endpoints(block1):
 
 def main():
     data = block_payload()
-    ref = Image.open("G:/R/Aidoru/viewer/preview/rt_tex_retargeted.png").convert("RGBA")
+    from tools.re.config import load_game_config
+    cfg = load_game_config("cgss")
+    ref = Image.open(cfg.root_dir / "viewer" / "preview" / "rt_tex_retargeted.png").convert("RGBA")
     width, height = ref.size
     px = ref.load()
 

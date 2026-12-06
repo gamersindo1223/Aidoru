@@ -97,7 +97,10 @@ def main():
         if v:
             table.append((col, v))
 
+    from generated.cgss_generated import WEB_PREVIEW
     page = HTML_TEMPLATE
+    page = page.replace("__THREE_MODULE_URL__", WEB_PREVIEW["three_module_url"])
+    page = page.replace("__THREE_ADDONS_URL__", WEB_PREVIEW["three_addons_url"])
     page = page.replace("__GLTF_JSON__", gltf_js)
     page = page.replace("__MODEL_STEM__", stem)
     page = page.replace("__MUSIC_ID__", music_id)
@@ -153,8 +156,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
  <div class="meta" style="margin-top:10px">three.js loads from CDN — needs internet. drag=orbit, wheel=zoom.</div>
 </div>
 <script type="importmap">
-{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js",
-"three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+{"imports":{"three":"__THREE_MODULE_URL__",
+"three/addons/":"__THREE_ADDONS_URL__"}}
 </script>
 <script type="module">
 import * as THREE from "three";

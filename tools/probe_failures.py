@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """probe_failures.py -- why does Hex-Rays return nothing for a method?
 
-    set PYTHONPATH=D:/coding-essentials/apps/IDA Professional 9.1/idalib/python
-    python -I tools/probe_failures.py --db E:/IdolMaster/dump_kit/CGSS/libil2cpp.i64
+    set PYTHONPATH=<ida_install>/idalib/python
+    python -I tools/probe_failures.py --db <dump_kit_dir>/libil2cpp.i64
 
 Takes the first N entries of hexrays/_failures.json and, for each, reports what
 the function looks like (flags, size, how much of it IDA has decoded as code)
@@ -25,7 +25,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-DUMP_DIR = r"E:/IdolMaster/dump_kit/CGSS"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DUMP_DIR = os.environ.get("CGSS_DUMP_KIT_DIR", os.path.join(REPO_ROOT, "work", "dump_kit"))
 FAILURES = os.path.join(DUMP_DIR, "hexrays", "_failures.json")
 
 

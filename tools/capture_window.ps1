@@ -57,7 +57,9 @@ foreach ($h in [W4]::ForPid([uint32]$proc.Id)) {
         $dc = $g.GetHdc()
         $ok = [W4]::PrintWindow($h, $dc, 2)
         $g.ReleaseHdc($dc)
-        $path = "E:/IdolMaster/viewer/win_$i.png"
+        $outDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'viewer\preview'
+        New-Item -ItemType Directory -Force $outDir | Out-Null
+        $path = Join-Path $outDir "win_$i.png"
         $bmp.Save($path)
         "    -> saved $path (printwindow=$ok)"
         $i++
