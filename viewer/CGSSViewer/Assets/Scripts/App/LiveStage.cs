@@ -62,7 +62,10 @@ namespace CGSSViewer.App
         public Song Current { get; private set; }
         public float Time { get; private set; }
         public float Length => _clip == null ? 0f : _clip.length;
+        public string ClipName => _clip != null ? _clip.name : null;
         public bool Playing => _playing;
+        public bool Loop { get; set; } = true;
+        public float Speed { get; set; } = 1f;
         public string Error { get; private set; }
 
         public LiveStage(BundleIndex index, BundleHost host)
@@ -238,13 +241,13 @@ namespace CGSSViewer.App
             _anim = body.GetComponent<Animation>();
             if (_anim == null) _anim = body.AddComponent<Animation>();
             _anim.playAutomatically = false;
-            _anim.wrapMode = WrapMode.Loop;
+            _anim.wrapMode = Loop ? WrapMode.Loop : WrapMode.ClampForever;
             _anim.AddClip(_clip, "live");
             _anim.Play("live");
 
             _state = _anim["live"];
             _state.time = 0f;
-            _state.speed = 1f;
+            _state.speed = Mathf.Clamp(Speed, 0.1f, 4f);
             _anim.Sample();
             _playing = true;
 
@@ -274,7 +277,13 @@ namespace CGSSViewer.App
 
             // The Animation component owns the clock while it runs, so pausing
             // is a matter of freezing its speed and reading the time back.
-            _state.speed = _playing ? 1f : 0f;
+            _anim.wrapMode = Loop ? WrapMode.Loop : WrapMode.ClampForever;
+            _state.speed = _playing ? Mathf.Clamp(Speed, 0.1f, 4f) : 0f;
+            if (!Loop && _playing && _clip != null && _state.time >= _clip.length)
+            {
+                _playing = false;
+                _state.speed = 0f;
+            }
             Time = _state.time;
             TickCamera();
         }

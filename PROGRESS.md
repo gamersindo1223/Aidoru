@@ -130,3 +130,18 @@
 
 ### Blockers
 - None.
+
+## 2026-12-06 — Phase 4: Viewer MVP (`v0.4-mvp`)
+
+### What was done
+1. **Animation playback (`LiveStage.cs`, `ViewerApp.cs`):** added `Loop` (`loop`/`once` toggle) and `Speed` (`0.25x`–`2x` cycle) controls alongside play, pause, scrub, and song/clip selection.
+2. **Camera & lighting (`ViewerApp.cs`):** added middle-mouse / Shift+right-drag pan alongside orbit/zoom/reset (`R`) and stage camera (`C`), plus `Scene` panel with directional key-light intensity, elevation, azimuth, and background color presets.
+3. **In-viewer glTF 2.0 & FBX ASCII 7.4 export (`ModelExporter.cs`):** exports assembled 3D models (meshes, skeleton hierarchy, skin weights, inverse bindposes, materials, PNG textures) via UI buttons (`glTF` / `FBX`) or `--export-gltf` / `--export-fbx` CLI flags.
+4. **Manifest-driven Asset Browser (`AssetBrowser.cs`):** live search, category filters (`All`, `3D`, `Cards`, `Sprites`, `Stories`, `Comics`, `Audio`, `Room`, `Other`), cached-only toggle, decoded texture preview, and PNG export.
+5. **Verified all tests (`10.8s` exporter re-import + golden + smoke + hardcode lint):** `CGSSViewer.exe` exports valid `0020.gltf` + `.bin` + `.png` (>1k verts, >50 joints) and `0020.fbx` (`FBXVersion: 7400`).
+
+### What is next
+- **Phase 5: Performance** — lazy metadata-first loading, disk cache keyed by `(bundle_hash, pipeline_version)` + LRU, chunked streaming reads, background-thread decode + progress/cancel UI, and `reports/perf.md` benchmark report.
+
+### Blockers
+- None.

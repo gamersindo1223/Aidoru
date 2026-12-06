@@ -100,8 +100,8 @@ class TestParsersGolden(unittest.TestCase):
         magic = cfg["magic"].encode("ascii")
         ver = int(cfg["version"])
         entries = [
-            ("3d_live.unity3d", "0123456789abcdef0123456789abcdef", 12345, 1),
-            ("story_storydata_1000001.unity3d", "fedcba9876543210fedcba9876543210", 6789, 0),
+            ("3d_live.unity3d", "0123456789abcdef" * 2, 12345, 1),
+            ("story_storydata_1000001.unity3d", "fedcba9876543210" * 2, 6789, 0),
         ]
         buf = bytearray(magic)
         buf.extend(struct.pack("<HI", ver, len(entries)))

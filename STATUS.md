@@ -2,7 +2,7 @@
 
 | Game | Engine | Client version | Asset format | Encryption | RE status | Pipeline | Parsers | Tests | Viewer status | Export | Last update |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| cgss (`jp.co.bandainamcoent.BNEI0242`) | Unity 2022.3.62f2 | 11.7.0 (439) | 16B LZ4 container -> UnityFS (v6/v7/v8) + SQLite master + CRI ACB/AWB (HCA) + cysp + storydata | None on bundles/HCA (subkey 0); story args stride-3 XOR `0xFF` + Base64; LocalData AES-256 | done | done | done | done | in progress | in progress | 2026-12-06 |
+| cgss (`jp.co.bandainamcoent.BNEI0242`) | Unity 2022.3.62f2 | 11.7.0 (439) | 16B LZ4 container -> UnityFS (v6/v7/v8) + SQLite master + CRI ACB/AWB (HCA) + cysp + storydata | None on bundles/HCA (subkey 0); story args stride-3 XOR `0xFF` + Base64; LocalData AES-256 | done | done | done | done | done | done | 2026-12-06 |
 
 ## Feature Checklist
 
@@ -12,14 +12,14 @@
 - [x] One-command pipeline
 - [x] Parsers with golden tests
 - [x] Smoke test
-- [ ] Model viewer
-- [ ] Textures
-- [ ] Animation playback
-- [ ] Audio
-- [ ] Camera and lighting
-- [ ] glTF export
-- [ ] FBX export
-- [ ] Asset browser
+- [x] Model viewer
+- [x] Textures
+- [x] Animation playback
+- [x] Audio
+- [x] Camera and lighting
+- [x] glTF export
+- [x] FBX export
+- [x] Asset browser
 - [ ] Lazy loading and cache
 - [ ] Streaming for large files
 - [ ] Update detection and schema diff

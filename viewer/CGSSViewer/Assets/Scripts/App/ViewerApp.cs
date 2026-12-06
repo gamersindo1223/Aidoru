@@ -54,7 +54,16 @@ namespace CGSSViewer.App
         CardGallery _cards;
         SpriteViewer _sprites;
         RoomViewer _room;
+        AssetBrowser _browser;
         LiveEffects _liveEffects;
+        Light _keyLight;
+        float _lightIntensity = 1.2f;
+        float _lightElevation = 40f;
+        float _lightAzimuth = 25f;
+        int _bgPreset;
+        bool _showSceneControls;
+        string _exportGltfDir;
+        string _exportFbxDir;
         Coroutine _audioPlayback;
         bool _jukebox;
         bool _wantCards;
@@ -157,6 +166,8 @@ namespace CGSSViewer.App
                 _index, _host, Path.Combine(master, "cards.json")), "cards");
             _sprites = Safe(() => new SpriteViewer(_index, _host, _labels), "sprites");
             _room = Safe(() => new RoomViewer(_index, _host), "room");
+            _browser = Safe(() => new AssetBrowser(_index, _host), "browser");
+            EnsureKeyLight();
 
             if (_wantStories)
             {
@@ -251,6 +262,24 @@ namespace CGSSViewer.App
             {
                 _room.Visible = true;
                 _room.Open(Mathf.Max(0, _wantRoomAt));
+            }
+            if (!string.IsNullOrEmpty(_exportGltfDir) && _builder?.Root != null)
+            {
+                if (ModelExporter.ExportGltf(_builder.Root, _exportGltfDir, _builder.CharaId ?? "model", out string p, out string err))
+                    Debug.Log($"[export] gltf -> {p}");
+                else
+                    Debug.LogError($"[export] gltf failed: {err}");
+                Application.Quit();
+                return;
+            }
+            if (!string.IsNullOrEmpty(_exportFbxDir) && _builder?.Root != null)
+            {
+                if (ModelExporter.ExportFbxAscii(_builder.Root, _exportFbxDir, _builder.CharaId ?? "model", out string p, out string err))
+                    Debug.Log($"[export] fbx -> {p}");
+                else
+                    Debug.LogError($"[export] fbx failed: {err}");
+                Application.Quit();
+                return;
             }
         }
 
@@ -423,6 +452,8 @@ namespace CGSSViewer.App
                     case "--sprite": _wantSprites = true; _wantSprite = Next(args, ref i); break;
                     case "--room": _wantRoom = true; _wantRoomAt = Int(Next(args, ref i)); break;
                     case "--uv": _wantUv = Next(args, ref i); break;
+                    case "--export-gltf": _exportGltfDir = Next(args, ref i); break;
+                    case "--export-fbx": _exportFbxDir = Next(args, ref i); break;
                 }
             }
         }
@@ -895,7 +926,8 @@ namespace CGSSViewer.App
             // not pull the bundles out from under it.
             bool overlay = (_cards != null && _cards.Visible) ||
                            (_sprites != null && _sprites.Visible) ||
-                           (_room != null && _room.Visible);
+                           (_room != null && _room.Visible) ||
+                           (_browser != null && _browser.Visible);
             if (!overlay) _host.UnloadAll();
         }
 
@@ -906,6 +938,7 @@ namespace CGSSViewer.App
             _cards?.Dispose();
             _sprites?.Dispose();
             _room?.Dispose();
+            _browser?.Dispose();
             _liveEffects?.Dispose();
         }
 
@@ -935,6 +968,7 @@ namespace CGSSViewer.App
             if (_cards != null) _cards.Visible = false;
             if (_sprites != null) _sprites.Visible = false;
             if (_room != null) _room.Visible = false;
+            if (_browser != null) _browser.Visible = false;
         }
 
         void Update()
@@ -955,6 +989,11 @@ namespace CGSSViewer.App
             {
                 _room.Tick();
                 if (_room.Visible) return;
+            }
+            if (_browser != null && _browser.Visible)
+            {
+                _browser.Tick();
+                if (_browser.Visible) return;
             }
 
             if (_storyMode && _story != null)
@@ -989,20 +1028,29 @@ namespace CGSSViewer.App
                 return;
             }
 
-            if (Input.GetMouseButtonDown(1))
+            if (Input.GetMouseButtonDown(1) || Input.GetMouseButtonDown(2))
             {
                 _dragging = true;
                 _dragFrom = Input.mousePosition;
                 _liveCam = false;                   // the hand wins over the rig
             }
-            if (Input.GetMouseButtonUp(1)) _dragging = false;
+            if (Input.GetMouseButtonUp(1) || Input.GetMouseButtonUp(2)) _dragging = false;
 
             if (_dragging)
             {
                 Vector3 delta = Input.mousePosition - _dragFrom;
                 _dragFrom = Input.mousePosition;
-                _yaw += delta.x * 0.4f;
-                _pitch = Mathf.Clamp(_pitch - delta.y * 0.4f, -85f, 85f);
+                bool pan = Input.GetMouseButton(2) || Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+                if (pan)
+                {
+                    float scale = _distance * 0.0018f;
+                    _pivot -= _cam.transform.right * (delta.x * scale) + _cam.transform.up * (delta.y * scale);
+                }
+                else
+                {
+                    _yaw += delta.x * 0.4f;
+                    _pitch = Mathf.Clamp(_pitch - delta.y * 0.4f, -85f, 85f);
+                }
                 PlaceCamera();
             }
 
@@ -1082,8 +1130,8 @@ namespace CGSSViewer.App
         /// <summary>One row of buttons, so every mode is reachable with the mouse.</summary>
         void DrawModeBar()
         {
-            string[] labels = { "Idol", "Cards", "Sprites", "Room", "Story", "Comic", "Jukebox" };
-            float x = 8f, y = 31f, w = 70f, h = 22f;
+            string[] labels = { "Idol", "Assets", "Cards", "Sprites", "Room", "Story", "Comic", "Jukebox", "Scene", "glTF", "FBX" };
+            float x = 8f, y = 31f, w = 66f, h = 22f;
             GUI.color = new Color(0, 0, 0, 0.58f);
             GUI.DrawTexture(new Rect(0, y - 3, Screen.width, h + 6), Texture2D.whiteTexture);
             GUI.color = Color.white;
@@ -1102,6 +1150,9 @@ namespace CGSSViewer.App
                         if (_builder == null) LoadIdol(_idolAt < 0 ? 0 : _idolAt, 0);
                         break;
                     case 1:
+                        if (_browser != null) { CloseOverlays(); _browser.Visible = true; }
+                        break;
+                    case 2:
                         if (_cards != null)
                         {
                             CloseOverlays();
@@ -1109,7 +1160,7 @@ namespace CGSSViewer.App
                             if (_cards.Count > 0) _cards.Open(0);
                         }
                         break;
-                    case 2:
+                    case 3:
                         if (_sprites != null)
                         {
                             CloseOverlays();
@@ -1117,14 +1168,14 @@ namespace CGSSViewer.App
                             _sprites.Open(_idolAt >= 0 && _idolAt < _idols.Count ? _idols[_idolAt] : _wantChara);
                         }
                         break;
-                    case 3:
+                    case 4:
                         if (_room != null) { CloseOverlays(); _room.Visible = true; _room.Open(0); }
                         break;
-                    case 4:
+                    case 5:
                         if (_story == null && _stories.Count > 0) LoadStory(_stories[0]);
                         EnterStory();
                         break;
-                    case 5:
+                    case 6:
                         if (_comics.Count > 0)
                         {
                             CloseOverlays();
@@ -1134,7 +1185,7 @@ namespace CGSSViewer.App
                             LoadComic(_comicAt < 0 ? 0 : _comicAt);
                         }
                         break;
-                    case 6:
+                    case 7:
                         CloseOverlays();
                         _storyMode = false;
                         _comicMode = false;
@@ -1145,6 +1196,15 @@ namespace CGSSViewer.App
                             var first = _live?.Songs.FirstOrDefault(s => _audio.HasAudio(s.MusicId));
                             if (first != null) StartSong(first.Id);
                         }
+                        break;
+                    case 8:
+                        _showSceneControls = !_showSceneControls;
+                        break;
+                    case 9:
+                        ExportCurrentModel(false);
+                        break;
+                    case 10:
+                        ExportCurrentModel(true);
                         break;
                 }
             }
@@ -1171,6 +1231,11 @@ namespace CGSSViewer.App
             if (_room != null && _room.Visible)
             {
                 _room.Draw();
+                return;
+            }
+            if (_browser != null && _browser.Visible)
+            {
+                _browser.Draw();
                 return;
             }
 
@@ -1216,6 +1281,7 @@ namespace CGSSViewer.App
 
             if (_showList) DrawIdolList();
             if (_builder?.Face != null) DrawFaceList();
+            if (_showSceneControls) DrawSceneControls();
             if (_showSongs && _live != null) DrawSongList();
             if (_live?.Current != null) DrawTransport();
 
@@ -1284,11 +1350,93 @@ namespace CGSSViewer.App
                 if (_live.Playing) _live.Pause();
                 else _live.Resume();
             }
+            if (GUI.Button(new Rect(area.x + 66, area.y + 24, 48, 20), _live.Loop ? "loop" : "once"))
+                _live.Loop = !_live.Loop;
+            if (GUI.Button(new Rect(area.x + 118, area.y + 24, 48, 20), $"{_live.Speed:0.##}x"))
+            {
+                float[] speeds = { 0.25f, 0.5f, 1f, 1.5f, 2f };
+                int cur = Array.FindIndex(speeds, s => Mathf.Abs(s - _live.Speed) < 0.05f);
+                _live.Speed = speeds[(cur + 1) % speeds.Length];
+            }
 
-            float track = area.width - 8 - 8 - 62;
+            float track = area.width - 178f;
             float at = _live.Length > 0.001f ? _live.Time / _live.Length : 0f;
-            float seek = GUI.HorizontalSlider(new Rect(area.x + 70, area.y + 30, track, 16), at, 0f, 1f);
+            float seek = GUI.HorizontalSlider(new Rect(area.x + 172, area.y + 30, track, 16), at, 0f, 1f);
             if (Mathf.Abs(seek - at) > 0.001f) _live.Seek(seek * _live.Length);
+        }
+
+        void EnsureKeyLight()
+        {
+            _keyLight = FindObjectOfType<Light>();
+            if (_keyLight == null)
+            {
+                var go = new GameObject("Key Light");
+                _keyLight = go.AddComponent<Light>();
+                _keyLight.type = LightType.Directional;
+            }
+            ApplySceneSettings();
+        }
+
+        void ApplySceneSettings()
+        {
+            if (_keyLight != null)
+            {
+                _keyLight.intensity = _lightIntensity;
+                _keyLight.transform.rotation = Quaternion.Euler(_lightElevation, _lightAzimuth, 0f);
+            }
+            if (_cam != null)
+            {
+                Color[] bgs =
+                {
+                    new Color(0.07f, 0.08f, 0.10f),
+                    new Color(0.22f, 0.23f, 0.25f),
+                    new Color(0.92f, 0.92f, 0.92f),
+                    new Color(0.05f, 0.55f, 0.15f),
+                    Color.black,
+                };
+                _cam.backgroundColor = bgs[_bgPreset % bgs.Length];
+            }
+        }
+
+        void DrawSceneControls()
+        {
+            var area = new Rect(Screen.width - 230f, 36f, 222f, 148f);
+            GUI.color = new Color(0, 0, 0, 0.72f);
+            GUI.DrawTexture(area, Texture2D.whiteTexture);
+            GUI.color = Color.white;
+
+            GUILayout.BeginArea(new Rect(area.x + 8, area.y + 6, area.width - 16, area.height - 12));
+            GUILayout.Label($"Light intensity: {_lightIntensity:F2}");
+            float ni = GUILayout.HorizontalSlider(_lightIntensity, 0f, 3f);
+            GUILayout.Label($"Light angle: {_lightElevation:F0}° / {_lightAzimuth:F0}°");
+            float ne = GUILayout.HorizontalSlider(_lightElevation, -20f, 85f);
+            float na = GUILayout.HorizontalSlider(_lightAzimuth, -180f, 180f);
+            if (Mathf.Abs(ni - _lightIntensity) > 0.01f || Mathf.Abs(ne - _lightElevation) > 0.5f || Mathf.Abs(na - _lightAzimuth) > 0.5f)
+            {
+                _lightIntensity = ni;
+                _lightElevation = ne;
+                _lightAzimuth = na;
+                ApplySceneSettings();
+            }
+            string[] bgNames = { "Dark", "Gray", "White", "Green", "Black" };
+            if (GUILayout.Button($"Background: {bgNames[_bgPreset % bgNames.Length]}"))
+            {
+                _bgPreset = (_bgPreset + 1) % bgNames.Length;
+                ApplySceneSettings();
+            }
+            GUILayout.EndArea();
+        }
+
+        void ExportCurrentModel(bool fbx)
+        {
+            if (_builder?.Root == null) { _status = "export: no model loaded"; return; }
+            string dir = Path.Combine(ViewerPaths.Root, "work", "export_viewer", _builder.CharaId ?? "model");
+            string stem = _builder.CharaId ?? "model";
+            bool ok = fbx
+                ? ModelExporter.ExportFbxAscii(_builder.Root, dir, stem, out string path, out string err)
+                : ModelExporter.ExportGltf(_builder.Root, dir, stem, out path, out err);
+            _status = ok ? $"exported {(fbx ? "FBX" : "glTF")} -> {path}" : $"export failed: {err}";
+            Debug.Log("[export] " + _status);
         }
 
         void DrawFaceList()
