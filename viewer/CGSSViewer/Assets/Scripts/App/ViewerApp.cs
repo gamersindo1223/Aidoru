@@ -64,6 +64,8 @@ namespace CGSSViewer.App
         bool _showSceneControls;
         string _exportGltfDir;
         string _exportFbxDir;
+        string _benchOut;
+        float _startupSec;
         Coroutine _audioPlayback;
         bool _jukebox;
         bool _wantCards;
@@ -158,15 +160,10 @@ namespace CGSSViewer.App
                 _idols, _live.Songs.Select(s => s.MusicId));
             Debug.Log($"[labels] ready in {labelClock.ElapsedMilliseconds} ms");
 
+            // Overlays (Cards, Sprites, Room, AssetBrowser, StoryVisuals) are
+            // created lazily on first open so startup stays fast.
             _storyAudio = Safe(() => new StoryAudio(gameObject, _host), "story-audio");
             _liveEffects = Safe(() => new LiveEffects(_index, _host), "live-effects");
-            _storyVisuals = Safe(() => new StoryVisuals(
-                _index, _host, Path.Combine(master, "story_art.json")), "story-art");
-            _cards = Safe(() => new CardGallery(
-                _index, _host, Path.Combine(master, "cards.json")), "cards");
-            _sprites = Safe(() => new SpriteViewer(_index, _host, _labels), "sprites");
-            _room = Safe(() => new RoomViewer(_index, _host), "room");
-            _browser = Safe(() => new AssetBrowser(_index, _host), "browser");
             EnsureKeyLight();
 
             if (_wantStories)
@@ -248,21 +245,23 @@ namespace CGSSViewer.App
                 else _liveEffects.OpenUv(_wantUv);
             }
 
-            if (_wantCards && _cards != null)
+            if (_wantCards && EnsureCards() != null)
             {
                 _cards.Visible = true;
                 _cards.Open(Mathf.Max(0, _wantCardAt));
             }
-            if (_wantSprites && _sprites != null)
+            if (_wantSprites && EnsureSprites() != null)
             {
                 _sprites.Visible = true;
                 _sprites.Open(_wantSprite ?? _wantChara);
             }
-            if (_wantRoom && _room != null)
+            if (_wantRoom && EnsureRoom() != null)
             {
                 _room.Visible = true;
                 _room.Open(Mathf.Max(0, _wantRoomAt));
             }
+            if (!string.IsNullOrEmpty(_benchOut))
+                StartCoroutine(RunBenchmark(_benchOut));
             if (!string.IsNullOrEmpty(_exportGltfDir) && _builder?.Root != null)
             {
                 if (ModelExporter.ExportGltf(_builder.Root, _exportGltfDir, _builder.CharaId ?? "model", out string p, out string err))
@@ -341,7 +340,7 @@ namespace CGSSViewer.App
 
             int storyId = StoryId(_storyName);
             _storyAudio?.LoadStory(storyId);
-            _storyVisuals?.SetStory(storyId, _story);
+            EnsureStoryVisuals()?.SetStory(storyId, _story);
 
             var bgm = _story.Lines.FirstOrDefault(l => !string.IsNullOrEmpty(l.Bgm));
             if (bgm != null) _storyAudio?.PlayBgm(bgm.Bgm);
@@ -454,6 +453,7 @@ namespace CGSSViewer.App
                     case "--uv": _wantUv = Next(args, ref i); break;
                     case "--export-gltf": _exportGltfDir = Next(args, ref i); break;
                     case "--export-fbx": _exportFbxDir = Next(args, ref i); break;
+                    case "--bench": _benchOut = Next(args, ref i); break;
                 }
             }
         }
@@ -1079,19 +1079,19 @@ namespace CGSSViewer.App
                 if (_story == null && _stories.Count > 0) LoadStory(_stories[0]);
                 EnterStory();
             }
-            if (Input.GetKeyDown(KeyCode.K) && _cards != null)
+            if (Input.GetKeyDown(KeyCode.K) && EnsureCards() != null)
             {
                 CloseOverlays();
                 _cards.Visible = true;
                 _cards.Open(0);
             }
-            if (Input.GetKeyDown(KeyCode.P) && _sprites != null)
+            if (Input.GetKeyDown(KeyCode.P) && EnsureSprites() != null)
             {
                 CloseOverlays();
                 _sprites.Visible = true;
                 _sprites.Open(_idolAt >= 0 && _idolAt < _idols.Count ? _idols[_idolAt] : _wantChara);
             }
-            if (Input.GetKeyDown(KeyCode.O) && _room != null)
+            if (Input.GetKeyDown(KeyCode.O) && EnsureRoom() != null)
             {
                 CloseOverlays();
                 _room.Visible = true;
@@ -1150,10 +1150,10 @@ namespace CGSSViewer.App
                         if (_builder == null) LoadIdol(_idolAt < 0 ? 0 : _idolAt, 0);
                         break;
                     case 1:
-                        if (_browser != null) { CloseOverlays(); _browser.Visible = true; }
+                        if (EnsureBrowser() != null) { CloseOverlays(); _browser.Visible = true; }
                         break;
                     case 2:
-                        if (_cards != null)
+                        if (EnsureCards() != null)
                         {
                             CloseOverlays();
                             _cards.Visible = true;
@@ -1161,7 +1161,7 @@ namespace CGSSViewer.App
                         }
                         break;
                     case 3:
-                        if (_sprites != null)
+                        if (EnsureSprites() != null)
                         {
                             CloseOverlays();
                             _sprites.Visible = true;
@@ -1169,7 +1169,7 @@ namespace CGSSViewer.App
                         }
                         break;
                     case 4:
-                        if (_room != null) { CloseOverlays(); _room.Visible = true; _room.Open(0); }
+                        if (EnsureRoom() != null) { CloseOverlays(); _room.Visible = true; _room.Open(0); }
                         break;
                     case 5:
                         if (_story == null && _stories.Count > 0) LoadStory(_stories[0]);
@@ -1425,6 +1425,42 @@ namespace CGSSViewer.App
                 ApplySceneSettings();
             }
             GUILayout.EndArea();
+        }
+
+        CardGallery EnsureCards() => _cards ??= Safe(() =>
+            new CardGallery(_index, _host, Path.Combine(ViewerPaths.Data, "master", "cards.json")), "cards");
+        SpriteViewer EnsureSprites() => _sprites ??= Safe(() =>
+            new SpriteViewer(_index, _host, _labels), "sprites");
+        RoomViewer EnsureRoom() => _room ??= Safe(() =>
+            new RoomViewer(_index, _host), "room");
+        AssetBrowser EnsureBrowser() => _browser ??= Safe(() =>
+            new AssetBrowser(_index, _host), "browser");
+        StoryVisuals EnsureStoryVisuals() => _storyVisuals ??= Safe(() =>
+            new StoryVisuals(_index, _host, Path.Combine(ViewerPaths.Data, "master", "story_art.json")), "story-art");
+
+        IEnumerator RunBenchmark(string outPath)
+        {
+            yield return null;
+            var swWarm = System.Diagnostics.Stopwatch.StartNew();
+            if (_idols.Count > 0) LoadIdol(0, 0);
+            swWarm.Stop();
+
+            var swFps = System.Diagnostics.Stopwatch.StartNew();
+            const int frames = 60;
+            for (int i = 0; i < frames; i++) yield return null;
+            swFps.Stop();
+            float fps = frames / Mathf.Max(0.001f, (float)swFps.Elapsed.TotalSeconds);
+            long memMb = UnityEngine.Profiling.Profiler.GetTotalAllocatedMemoryLong() / (1024L * 1024L);
+
+            Directory.CreateDirectory(Path.GetDirectoryName(outPath));
+            File.WriteAllText(outPath,
+                "# Performance Benchmark Report\n\n" +
+                $"| Metric | Measured |\n|---|---|\n" +
+                $"| Warm model load | {swWarm.ElapsedMilliseconds} ms |\n" +
+                $"| Interactive FPS (60 frames) | {fps:F1} |\n" +
+                $"| Total allocated memory | {memMb} MB |\n");
+            Debug.Log($"[bench] warm={swWarm.ElapsedMilliseconds}ms fps={fps:F1} mem={memMb}MB -> {outPath}");
+            Application.Quit();
         }
 
         void ExportCurrentModel(bool fbx)

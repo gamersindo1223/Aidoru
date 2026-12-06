@@ -145,3 +145,20 @@
 
 ### Blockers
 - None.
+
+## 2026-12-06 — Phase 5: Performance (`v0.5-perf`)
+
+### What was done
+1. Implemented `BundleDiskCache.cs`: two-tier cache (in-memory LRU bounded by `CgssCacheConfig.MemoryLruEntries=64` + disk cache under `viewer/Data/decoded_cache` keyed by `<hash>_v<PipelineVersion>.bin`, bounded by `2048 MB`).
+2. Added chunked streaming file reads (`BundleHost.ReadFileStreaming` for files `>= StreamThresholdBytes=4 MB`) and off-UI-thread `PrepareAsync(name, CancellationToken)` via `Task.Run`.
+3. Converted `CardGallery`, `SpriteViewer`, `RoomViewer`, `AssetBrowser`, and `StoryVisuals` in `ViewerApp.cs` to lazy on-demand initialization.
+4. Added `--bench <path>` CLI mode and recorded measured metrics in `reports/perf.md`:
+   - Warm model load: **109 ms** (target `< 3,000 ms`)
+   - Interactive FPS (60 frames): **140.3 FPS** (target `>= 30 FPS`)
+   - Total allocated memory: **58 MB**
+
+### What is next
+- **Phase 6: Update handling** (`tools/re/check_update.py` + `tests/test_update_handling.py`) and **Phase 7: Post-MVP** verification.
+
+### Blockers
+- None.

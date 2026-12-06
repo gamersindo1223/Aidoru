@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using CGSSViewer.Generated;
 using UnityEngine;
 
@@ -26,12 +28,14 @@ namespace CGSSViewer.Assets
         const uint MethodLz4Raw = CgssFormat.Lz4ContainerMethodRaw;
 
         readonly BundleIndex _index;
+        readonly BundleDiskCache _diskCache;
         readonly Dictionary<string, AssetBundle> _open = new(StringComparer.Ordinal);
         readonly Dictionary<string, List<Texture2D>> _textures = new(StringComparer.Ordinal);
 
         public BundleHost(BundleIndex index)
         {
             _index = index ?? throw new ArgumentNullException(nameof(index));
+            _diskCache = new BundleDiskCache(ViewerPaths.Root);
         }
 
         public int LoadedCount => _open.Count;
@@ -61,27 +65,68 @@ namespace CGSSViewer.Assets
             if (!info.Present)
                 throw new FileNotFoundException($"'{name}' is in the manifest but was never downloaded");
 
-            string path = _index.PathOf(info);
-            byte[] plain = Unwrap(File.ReadAllBytes(path), name);
+            byte[] loadable = PrepareLoadableBytes(info, name, CancellationToken.None);
+            var bundle = AssetBundle.LoadFromMemory(loadable);
+            if (bundle == null)
+                throw new InvalidDataException($"'{name}': Unity refused the bundle");
 
-            // The cache is Android. A player refuses an Android bundle, so the
-            // serialized files are retargeted to this platform in memory: the
-            // viewer has no offline conversion step, the downloaded assets work
-            // as they are.
+            _open[name] = bundle;
+            return bundle;
+        }
+
+        /// <summary>
+        /// Reads, unwraps, and retargets a bundle off the render thread, then
+        /// invokes <paramref name="onReady"/> with the prepared bytes.
+        /// </summary>
+        public Task<byte[]> PrepareAsync(string name, CancellationToken ct = default)
+        {
+            if (!_index.TryGet(name, out var info))
+                throw new FileNotFoundException($"'{name}' is not in the asset manifest");
+            if (!info.Present)
+                throw new FileNotFoundException($"'{name}' is in the manifest but was never downloaded");
+            return Task.Run(() => PrepareLoadableBytes(info, name, ct), ct);
+        }
+
+        byte[] PrepareLoadableBytes(BundleInfo info, string name, CancellationToken ct)
+        {
+            if (_diskCache.TryGet(info.Hash, out byte[] cached))
+                return cached;
+
+            string path = _index.PathOf(info);
+            byte[] raw = ReadFileStreaming(path, info.Size, ct);
+            ct.ThrowIfCancellationRequested();
+            byte[] plain = Unwrap(raw, name);
+            ct.ThrowIfCancellationRequested();
+
             byte[] loadable = BundlePlatform.Retarget(plain, BundlePlatform.Windows64);
             if (loadable == null)
             {
                 loadable = plain;
-                Debug.LogWarning($"[assets] {name}: not a UnityFS archive this build understands; " +
-                                 "loading it unchanged (works in the Editor only)");
+                Debug.LogWarning($"[assets] {name}: not a UnityFS archive this build understands; loading unchanged");
             }
+            _diskCache.Put(info.Hash, loadable);
+            return loadable;
+        }
 
-            var bundle = AssetBundle.LoadFromMemory(loadable);
-            if (bundle == null)
-                throw new InvalidDataException($"'{name}': Unity refused the bundle at {path}");
+        static byte[] ReadFileStreaming(string path, long expectedSize, CancellationToken ct)
+        {
+            int threshold = CgssCacheConfig.StreamThresholdBytes;
+            if (expectedSize > 0 && expectedSize < threshold)
+                return File.ReadAllBytes(path);
 
-            _open[name] = bundle;
-            return bundle;
+            const int chunk = 1 << 20;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, chunk);
+            long len = fs.Length;
+            var buf = new byte[len];
+            int at = 0;
+            while (at < len)
+            {
+                ct.ThrowIfCancellationRequested();
+                int n = fs.Read(buf, at, (int)Math.Min(chunk, len - at));
+                if (n <= 0) break;
+                at += n;
+            }
+            return buf;
         }
 
         /// <summary>
