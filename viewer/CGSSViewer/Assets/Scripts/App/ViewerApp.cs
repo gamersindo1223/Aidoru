@@ -1010,7 +1010,12 @@ namespace CGSSViewer.App
                     _storyAudio?.Stop();
                     _status = _builder != null ? "viewer" : "story closed";
                 }
-                if (Input.GetKeyDown(KeyCode.Escape)) Application.Quit();
+                if (Input.GetKeyDown(KeyCode.F11) ||
+                ((Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)) && Input.GetKeyDown(KeyCode.Return)))
+            {
+                Screen.fullScreen = !Screen.fullScreen;
+            }
+            if (Input.GetKeyDown(KeyCode.Escape)) Application.Quit();
                 return;
             }
 
@@ -1024,7 +1029,12 @@ namespace CGSSViewer.App
                     _comicTex = null;
                     LoadIdol(_idolAt < 0 ? 0 : _idolAt, 0);
                 }
-                if (Input.GetKeyDown(KeyCode.Escape)) Application.Quit();
+                if (Input.GetKeyDown(KeyCode.F11) ||
+                ((Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)) && Input.GetKeyDown(KeyCode.Return)))
+            {
+                Screen.fullScreen = !Screen.fullScreen;
+            }
+            if (Input.GetKeyDown(KeyCode.Escape)) Application.Quit();
                 return;
             }
 
@@ -1096,6 +1106,11 @@ namespace CGSSViewer.App
                 CloseOverlays();
                 _room.Visible = true;
                 _room.Open(0);
+            }
+            if (Input.GetKeyDown(KeyCode.F11) ||
+                ((Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)) && Input.GetKeyDown(KeyCode.Return)))
+            {
+                Screen.fullScreen = !Screen.fullScreen;
             }
             if (Input.GetKeyDown(KeyCode.Escape)) Application.Quit();
 
