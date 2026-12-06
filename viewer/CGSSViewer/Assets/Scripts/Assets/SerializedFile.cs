@@ -1,27 +1,21 @@
 using System;
 using System.Collections.Generic;
+using CGSSViewer.Generated;
 
 namespace CGSSViewer.Assets
 {
     /// <summary>
-    /// Minimal reader for the SerializedFile inside a UnityFS node: the header,
-    /// the object table, and the <c>Texture2D</c> fields the texture decoder
-    /// needs.
-    ///
-    /// Type trees are skipped rather than walked. Their blob is a fixed-size
-    /// node array plus a string table, so it can be stepped over exactly, and
-    /// the <c>Texture2D</c> layout below is then read positionally. Every field
-    /// is validated before use, so an unexpected layout produces "no texture"
-    /// rather than a crash or a garbage image.
-    ///
-    /// Endianness: the four header ints and the v22 extended block are
-    /// big-endian, read before the endian flag that follows them; everything
-    /// after that flag is in the file's own endianness, which is little-endian
-    /// for these bundles.
+    /// Reader for the SerializedFile inside a UnityFS node: header, embedded
+    /// TypeTree blob (when present), object table, and dynamic <c>Texture2D</c>
+    /// extraction across Unity 2017.4, 2018.x, 2020.3, and 2022.3+.
     /// </summary>
     public sealed class SerializedFile
     {
-        public const int ClassTexture2D = 28;
+        public const int ClassTexture2D = CgssFormat.SerializedClassTexture2D;
+        const int AlignMetaFlag = 0x4000;
+
+        // Standard Unity SerializedFile CommonString buffer (1,209 bytes).
+        static readonly Dictionary<int, string> CommonStrings = BuildCommonStrings();
 
         public struct Object
         {
@@ -31,13 +25,70 @@ namespace CGSSViewer.Assets
             public int TypeId;
         }
 
+        public struct TypeNode
+        {
+            public byte Level;
+            public byte TypeFlags;
+            public string Type;
+            public string Name;
+            public int ByteSize;
+            public int MetaFlag;
+        }
+
+        public struct TextureInfo
+        {
+            public string Name;
+            public int Width;
+            public int Height;
+            public int Format;
+            public int MipCount;
+            public uint ImageSize;
+            public int InlineOffset;
+            public int InlineSize;
+            public string StreamPath;
+            public long StreamOffset;
+            public uint StreamSize;
+        }
+
         public uint Version;
+        public string UnityVersion = "";
+        public int UnityMajor;
+        public int UnityMinor;
         public int DataOffset;
         public bool TypeTreeEnabled;
         public readonly List<int> TypeClassIds = new List<int>();
+        public readonly List<TypeNode[]> TypeTrees = new List<TypeNode[]>();
         public readonly List<Object> Objects = new List<Object>();
 
-        /// <summary>Parses <paramref name="d"/>; null if it is not a serialized file.</summary>
+        static Dictionary<int, string> BuildCommonStrings()
+        {
+            const string blob =
+                "AABB\0AnimationClip\0AnimationCurve\0AnimationState\0Array\0Base\0BitField\0bitset\0bool\0char\0" +
+                "ColorRGBA\0Component\0data\0deque\0double\0dynamic_array\0FastPropertyName\0first\0float\0Font\0" +
+                "GameObject\0Generic Mono\0GradientNEW\0GUID\0GUIStyle\0int\0list\0long long\0map\0Matrix4x4f\0" +
+                "MdFour\0MonoBehaviour\0MonoScript\0m_ByteSize\0m_Curve\0m_EditorClassIdentifier\0m_EditorHideFlags\0" +
+                "m_Enabled\0m_ExtensionPtr\0m_GameObject\0m_Index\0m_IsArray\0m_IsStatic\0m_MetaFlag\0m_Name\0" +
+                "m_ObjectHideFlags\0m_PrefabInternal\0m_PrefabParentObject\0m_Script\0m_StaticEditorFlags\0m_Type\0" +
+                "m_Version\0Object\0pair\0PPtr<Component>\0PPtr<GameObject>\0PPtr<Material>\0PPtr<MonoBehaviour>\0" +
+                "PPtr<MonoScript>\0PPtr<Object>\0PPtr<Prefab>\0PPtr<Sprite>\0PPtr<TextAsset>\0PPtr<Texture>\0" +
+                "PPtr<Texture2D>\0PPtr<Transform>\0Prefab\0Quaternionf\0Rectf\0RectInt\0RectOffset\0second\0set\0" +
+                "short\0size\0SInt16\0SInt32\0SInt64\0SInt8\0staticvector\0string\0TextAsset\0TextMesh\0Texture\0" +
+                "Texture2D\0Transform\0TypelessData\0UInt16\0UInt32\0UInt64\0UInt8\0unsigned int\0unsigned long long\0" +
+                "unsigned short\0vector\0Vector2f\0Vector3f\0Vector4f\0m_ScriptingClassIdentifier\0Gradient\0Type*\0" +
+                "int2_storage\0int3_storage\0BoundsInt\0m_CorrespondingSourceObject\0m_PrefabInstance\0m_PrefabAsset\0" +
+                "FileSize\0Hash128\0RenderingLayerMask\0fixed_array\0EntityId\0";
+
+            var map = new Dictionary<int, string>(128);
+            int start = 0;
+            for (int i = 0; i < blob.Length; i++)
+            {
+                if (blob[i] != '\0') continue;
+                map[start] = blob.Substring(start, i - start);
+                start = i + 1;
+            }
+            return map;
+        }
+
         public static SerializedFile TryRead(byte[] d)
         {
             try
@@ -62,7 +113,7 @@ namespace CGSSViewer.Assets
             ReadU32Be(d, ref p);                          // metadata size
             ReadU32Be(d, ref p);                          // file size
             uint version = ReadU32Be(d, ref p);
-            uint dataOffset = ReadU32Be(d, ref p);
+            long dataOffset = ReadU32Be(d, ref p);
             if (version < 9 || version > 32) return null;
 
             p += 1;                                       // endian flag: 0 = little
@@ -71,19 +122,23 @@ namespace CGSSViewer.Assets
             {
                 ReadU32Be(d, ref p);                      // metadata size
                 ReadI64Be(d, ref p);                      // file size
-                dataOffset = (uint)ReadI64Be(d, ref p);
+                dataOffset = ReadI64Be(d, ref p);
                 ReadI64Be(d, ref p);                      // unknown
             }
 
+            if (dataOffset < 0 || dataOffset > d.Length) return null;
             var file = new SerializedFile { Version = version, DataOffset = (int)dataOffset };
-            if (file.DataOffset < 0 || file.DataOffset > d.Length) return null;
 
-            if (version >= 7) SkipCString(d, ref p);
+            if (version >= 7)
+            {
+                file.UnityVersion = ReadCString(d, ref p);
+                ParseUnityVersion(file.UnityVersion, out file.UnityMajor, out file.UnityMinor);
+            }
             if (version >= 8) p += 4;                     // target platform
             if (version >= 13) file.TypeTreeEnabled = d[p++] != 0;
 
             int typeCount = ReadI32(d, ref p);
-            if (typeCount < 0 || typeCount > 4096) return null;
+            if (typeCount < 0 || typeCount > 8192) return null;
             for (int i = 0; i < typeCount; i++)
             {
                 int classId = ReadI32(d, ref p);
@@ -96,24 +151,36 @@ namespace CGSSViewer.Assets
                     if (classId == 114) p += 16;          // script id
                     p += 16;                              // old type hash
                 }
+
+                TypeNode[] nodes = null;
                 if (file.TypeTreeEnabled)
                 {
                     int nodeCount = ReadI32(d, ref p);
                     int stringSize = ReadI32(d, ref p);
                     if (nodeCount < 0 || stringSize < 0) return null;
-                    p += nodeCount * (version >= 19 ? 32 : 24);
-                    p += stringSize;
+                    int stride = version >= 19 ? 32 : 24;
+                    int nodesStart = p;
+                    int stringsStart = nodesStart + nodeCount * stride;
+                    int blobEnd = stringsStart + stringSize;
+                    if (blobEnd < 0 || blobEnd > d.Length) return null;
+
+                    if (classId == ClassTexture2D)
+                        nodes = ParseTypeTreeBlob(d, nodesStart, nodeCount, stride, stringsStart, stringSize);
+
+                    p = blobEnd;
                 }
+                file.TypeTrees.Add(nodes);
+
                 if (version >= 21)
                 {
                     int refTypes = ReadI32(d, ref p);
-                    if (refTypes < 0 || refTypes > 4096) return null;
+                    if (refTypes < 0 || refTypes > 8192) return null;
                     p += refTypes * 4;
                 }
                 if (p < 0 || p > d.Length) return null;
             }
 
-            if (version >= 7 && version < 14) p += 4;     // big id enabled
+            if (version >= 7 && version < 14) p += 4;
 
             int objectCount = ReadI32(d, ref p);
             if (objectCount < 0 || objectCount > 1000000) return null;
@@ -138,22 +205,299 @@ namespace CGSSViewer.Assets
             return file;
         }
 
-        /// <summary>The class id a table type id refers to, or -1.</summary>
+        static TypeNode[] ParseTypeTreeBlob(byte[] d, int nodesStart, int count, int stride,
+                                            int stringsStart, int stringSize)
+        {
+            var nodes = new TypeNode[count];
+            for (int i = 0; i < count; i++)
+            {
+                int np = nodesStart + i * stride;
+                byte level = d[np + 2];
+                byte typeFlags = d[np + 3];
+                uint typeOff = (uint)(d[np + 4] | d[np + 5] << 8 | d[np + 6] << 16 | d[np + 7] << 24);
+                uint nameOff = (uint)(d[np + 8] | d[np + 9] << 8 | d[np + 10] << 16 | d[np + 11] << 24);
+                int byteSize = d[np + 12] | d[np + 13] << 8 | d[np + 14] << 16 | d[np + 15] << 24;
+                int metaFlag = d[np + 20] | d[np + 21] << 8 | d[np + 22] << 16 | d[np + 23] << 24;
+
+                nodes[i] = new TypeNode
+                {
+                    Level = level,
+                    TypeFlags = typeFlags,
+                    Type = ResolveTypeString(d, stringsStart, stringSize, typeOff),
+                    Name = ResolveTypeString(d, stringsStart, stringSize, nameOff),
+                    ByteSize = byteSize,
+                    MetaFlag = metaFlag,
+                };
+            }
+            return nodes;
+        }
+
+        static string ResolveTypeString(byte[] d, int stringsStart, int stringSize, uint rawOffset)
+        {
+            if ((rawOffset & 0x80000000u) != 0)
+            {
+                int key = (int)(rawOffset & 0x7FFFFFFFu);
+                return CommonStrings.TryGetValue(key, out string s) ? s : "";
+            }
+            int pos = stringsStart + (int)rawOffset;
+            int limit = stringsStart + stringSize;
+            if (pos < stringsStart || pos >= limit) return "";
+            int end = pos;
+            while (end < limit && d[end] != 0) end++;
+            var chars = new char[end - pos];
+            for (int i = 0; i < chars.Length; i++) chars[i] = (char)d[pos + i];
+            return new string(chars);
+        }
+
+        static void ParseUnityVersion(string ver, out int major, out int minor)
+        {
+            major = 0;
+            minor = 0;
+            if (string.IsNullOrEmpty(ver)) return;
+            var parts = ver.Split('.');
+            if (parts.Length >= 1) int.TryParse(parts[0], out major);
+            if (parts.Length >= 2) int.TryParse(parts[1], out minor);
+        }
+
         public int ClassIdOf(int typeId)
         {
             if (typeId < 0 || typeId >= TypeClassIds.Count) return -1;
             return TypeClassIds[typeId];
         }
 
-        /// <summary>Reads the fields of one <c>Texture2D</c> object.</summary>
+        public TypeNode[] TypeTreeOf(int typeId)
+        {
+            if (typeId < 0 || typeId >= TypeTrees.Count) return null;
+            return TypeTrees[typeId];
+        }
+
+        /// <summary>
+        /// Reads <c>Texture2D</c> fields using the embedded TypeTree when available,
+        /// with a Unity-version-aware positional fallback for stripped bundles.
+        /// </summary>
+        public bool TryReadTexture(byte[] d, Object obj, out TextureInfo texture)
+        {
+            var tree = TypeTreeOf(obj.TypeId);
+            if (tree != null && tree.Length > 1)
+                return TryReadTextureByTree(d, obj, tree, out texture);
+            return TryReadTexturePositional(d, obj, Version, UnityMajor, UnityMinor, out texture);
+        }
+
         public static bool TryReadTexture(byte[] d, Object obj, uint version, out TextureInfo texture)
+        {
+            return TryReadTexturePositional(d, obj, version, version >= 20 ? 2020 : 2017, 4, out texture);
+        }
+
+        static bool TryReadTextureByTree(byte[] d, Object obj, TypeNode[] tree, out TextureInfo texture)
+        {
+            texture = new TextureInfo { InlineOffset = -1, MipCount = 1, StreamPath = "" };
+            int p = obj.Offset;
+            int end = obj.Offset + obj.Size;
+            if (p < 0 || end > d.Length || tree.Length < 2) return false;
+
+            int idx = 1; // children of root Texture2D (level 0)
+            while (idx < tree.Length && tree[idx].Level == 1)
+            {
+                string fieldName = tree[idx].Name;
+                string fieldType = tree[idx].Type;
+                if (!WalkField(d, ref p, end, tree, ref idx, fieldName, fieldType, ref texture))
+                    return false;
+            }
+            return texture.Width > 0 && texture.Height > 0;
+        }
+
+        static bool WalkField(byte[] d, ref int p, int end, TypeNode[] tree, ref int idx,
+                              string fieldName, string fieldType, ref TextureInfo tex)
+        {
+            TypeNode node = tree[idx];
+            bool alignAfter = SubtreeNeedsAlign(tree, idx);
+
+            if (fieldType == "string")
+            {
+                if (p + 4 > end) return false;
+                int len = ReadI32(d, ref p);
+                if (len < 0 || p + len > end) return false;
+                if (fieldName == "m_Name" || fieldName == "path")
+                {
+                    var chars = new char[len];
+                    for (int i = 0; i < len; i++) chars[i] = (char)d[p + i];
+                    string val = new string(chars);
+                    if (fieldName == "m_Name") tex.Name = val;
+                    else tex.StreamPath = val;
+                }
+                p = (p + len + 3) & ~3;
+                SkipSubtree(tree, ref idx);
+                return true;
+            }
+
+            if (fieldType == "TypelessData")
+            {
+                if (p + 4 > end) return false;
+                int byteLen = ReadI32(d, ref p);
+                if (byteLen < 0 || p + byteLen > end) return false;
+                if (fieldName == "image data")
+                {
+                    tex.InlineSize = byteLen;
+                    tex.InlineOffset = byteLen > 0 ? p : -1;
+                }
+                p += byteLen;
+                if (alignAfter) p = (p + 3) & ~3;
+                SkipSubtree(tree, ref idx);
+                return true;
+            }
+
+            if (fieldName == "m_StreamData" || fieldType == "StreamingInfo")
+            {
+                int myLevel = node.Level;
+                idx++;
+                while (idx < tree.Length && tree[idx].Level > myLevel)
+                {
+                    string subName = tree[idx].Name;
+                    string subType = tree[idx].Type;
+                    if (subName == "offset")
+                    {
+                        if (subType == "UInt64" || subType == "unsigned long long" || node.ByteSize >= 8 || tree[idx].ByteSize == 8)
+                        {
+                            if (p + 8 > end) return false;
+                            tex.StreamOffset = ReadI64(d, ref p);
+                        }
+                        else
+                        {
+                            if (p + 4 > end) return false;
+                            tex.StreamOffset = ReadU32(d, ref p);
+                        }
+                        if ((tree[idx].MetaFlag & AlignMetaFlag) != 0) p = (p + 3) & ~3;
+                        SkipSubtree(tree, ref idx);
+                    }
+                    else if (subName == "size")
+                    {
+                        if (p + 4 > end) return false;
+                        tex.StreamSize = ReadU32(d, ref p);
+                        if ((tree[idx].MetaFlag & AlignMetaFlag) != 0) p = (p + 3) & ~3;
+                        SkipSubtree(tree, ref idx);
+                    }
+                    else if (subName == "path")
+                    {
+                        if (!WalkField(d, ref p, end, tree, ref idx, "path", subType, ref tex))
+                            return false;
+                    }
+                    else
+                    {
+                        if (!SkipGenericNode(d, ref p, end, tree, ref idx))
+                            return false;
+                    }
+                }
+                if ((node.MetaFlag & AlignMetaFlag) != 0) p = (p + 3) & ~3;
+                return true;
+            }
+
+            if (node.ByteSize == 4 && idx + 1 >= tree.Length || (node.ByteSize == 4 && tree[idx + 1].Level <= node.Level))
+            {
+                if (p + 4 > end) return false;
+                int v = ReadI32(d, ref p);
+                switch (fieldName)
+                {
+                    case "m_Width": tex.Width = v; break;
+                    case "m_Height": tex.Height = v; break;
+                    case "m_CompleteImageSize": tex.ImageSize = (uint)v; break;
+                    case "m_TextureFormat": tex.Format = v; break;
+                    case "m_MipCount": tex.MipCount = v; break;
+                }
+                if (alignAfter) p = (p + 3) & ~3;
+                idx++;
+                return true;
+            }
+
+            return SkipGenericNode(d, ref p, end, tree, ref idx);
+        }
+
+        static bool SkipGenericNode(byte[] d, ref int p, int end, TypeNode[] tree, ref int idx)
+        {
+            TypeNode node = tree[idx];
+            int myLevel = node.Level;
+            bool align = (node.MetaFlag & AlignMetaFlag) != 0;
+
+            if (node.Type == "string")
+            {
+                if (p + 4 > end) return false;
+                int len = ReadI32(d, ref p);
+                if (len < 0 || p + len > end) return false;
+                p = (p + len + 3) & ~3;
+                SkipSubtree(tree, ref idx);
+                return true;
+            }
+
+            if (node.TypeFlags == 1 || node.Type == "Array")
+            {
+                // Array node: child[0] = int size, child[1] = element node
+                if (p + 4 > end) return false;
+                int count = ReadI32(d, ref p);
+                if (count < 0 || count > end - p) return false;
+                int elemIdx = idx + 2;
+                if (elemIdx >= tree.Length) return false;
+                TypeNode elem = tree[elemIdx];
+                if (elem.ByteSize > 0 && (elemIdx + 1 >= tree.Length || tree[elemIdx + 1].Level <= elem.Level))
+                {
+                    long bytes = (long)count * elem.ByteSize;
+                    if (bytes > end - p) return false;
+                    p += (int)bytes;
+                }
+                else
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        int walk = elemIdx;
+                        if (!SkipGenericNode(d, ref p, end, tree, ref walk)) return false;
+                    }
+                }
+                if (SubtreeNeedsAlign(tree, idx)) p = (p + 3) & ~3;
+                SkipSubtree(tree, ref idx);
+                return true;
+            }
+
+            bool hasChildren = idx + 1 < tree.Length && tree[idx + 1].Level > myLevel;
+            if (!hasChildren)
+            {
+                if (node.ByteSize < 0 || p + node.ByteSize > end) return false;
+                p += node.ByteSize;
+                if (align) p = (p + 3) & ~3;
+                idx++;
+                return true;
+            }
+
+            idx++;
+            while (idx < tree.Length && tree[idx].Level > myLevel)
+            {
+                if (!SkipGenericNode(d, ref p, end, tree, ref idx)) return false;
+            }
+            if (align) p = (p + 3) & ~3;
+            return true;
+        }
+
+        static bool SubtreeNeedsAlign(TypeNode[] tree, int idx)
+        {
+            int level = tree[idx].Level;
+            if ((tree[idx].MetaFlag & AlignMetaFlag) != 0) return true;
+            for (int i = idx + 1; i < tree.Length && tree[i].Level > level; i++)
+                if ((tree[i].MetaFlag & AlignMetaFlag) != 0) return true;
+            return false;
+        }
+
+        static void SkipSubtree(TypeNode[] tree, ref int idx)
+        {
+            int level = tree[idx].Level;
+            idx++;
+            while (idx < tree.Length && tree[idx].Level > level) idx++;
+        }
+
+        static bool TryReadTexturePositional(byte[] d, Object obj, uint version,
+                                             int major, int minor, out TextureInfo texture)
         {
             texture = default;
             int end = obj.Offset + obj.Size;
             int p = obj.Offset;
             if (p < 0 || end > d.Length || end - p < 8) return false;
 
-            // m_Name
             int nameLength = ReadI32(d, ref p);
             if (nameLength < 0 || p + nameLength > end) return false;
             var chars = new char[nameLength];
@@ -165,51 +509,63 @@ namespace CGSSViewer.Assets
             }
             p = (p + nameLength + 3) & ~3;
 
-            p += 4;                                       // forced fallback format
-            p += 1;                                       // downscale fallback
-            p += 1;                                       // alpha channel optional
+            bool has2020 = version >= 20 || major >= 2020;
+            bool has20182 = has2020 || major > 2018 || (major == 2018 && minor >= 2);
+            bool has20222 = major > 2022 || (major == 2022 && minor >= 2);
+
+            p += 4;                                         // m_ForcedFallbackFormat
+            p += 1;                                         // m_DownscaleFallback
+            if (has2020) p += 1;                            // m_IsAlphaChannelOptional
             p = (p + 3) & ~3;
 
             if (p + 16 > end) return false;
             int width = ReadI32(d, ref p);
             int height = ReadI32(d, ref p);
             uint imageSize = ReadU32(d, ref p);
-
-            // The older files that ship the 4-koma panels (version 17) have no
-            // mips-stripped, streaming-priority or platform-blob fields.
-            bool modern = version >= 20;
-            if (modern) p += 4;                             // mips stripped
+            if (has2020) p += 4;                            // m_MipsStripped
             int format = ReadI32(d, ref p);
-            p += 4;                                         // mip count
-            p += 4;                                         // 4 bools
-            if (modern) p += 4;                             // streaming priority
-            p += 4;                                         // image count
-            p += 4;                                         // dimension
-            p += 24;                                        // GL texture settings
-            p += 4;                                         // lightmap format
-            p += 4;                                         // color space
+            int mipCount = ReadI32(d, ref p);
 
-            if (modern)
+            if (has20222)
+            {
+                p += 3;                                     // m_IsReadable, m_IsPreProcessed, m_IgnoreMipmapLimit
+                p = (p + 3) & ~3;
+                int groupLen = ReadI32(d, ref p);           // m_MipmapLimitGroupName
+                if (groupLen < 0 || p + groupLen > end) return false;
+                p = (p + groupLen + 3) & ~3;
+                p += 1;                                     // m_StreamingMipmaps
+                p = (p + 3) & ~3;
+            }
+            else
+            {
+                p += 4;                                     // aligned bool block
+            }
+
+            if (has20182) p += 4;                           // m_StreamingMipmapsPriority
+            p += 4;                                         // m_ImageCount
+            p += 4;                                         // m_TextureDimension
+            p += 24;                                        // m_TextureSettings
+            p += 4;                                         // m_LightmapFormat
+            p += 4;                                         // m_ColorSpace
+
+            if (has2020)
             {
                 int blobSize = ReadI32(d, ref p);
                 if (blobSize < 0 || p + blobSize > end) return false;
-                p += blobSize;
-                p = (p + 3) & ~3;
+                p = (p + blobSize + 3) & ~3;
             }
 
             int inlineSize = ReadI32(d, ref p);
             if (inlineSize < 0 || p + inlineSize > end) return false;
             int inlineOffset = p;
-            p += inlineSize;
-            p = (p + 3) & ~3;
+            p = (p + inlineSize + 3) & ~3;
 
             long streamOffset = 0;
             uint streamSize = 0;
             string streamPath = "";
-            if (modern)
+            if (p + (version >= 20 ? 16 : 12) <= end)
             {
-                if (p + 16 > end) return false;
-                streamOffset = ReadI64(d, ref p);
+                streamOffset = version >= 20 ? ReadI64(d, ref p) : ReadU32(d, ref p);
                 streamSize = ReadU32(d, ref p);
                 int pathLength = ReadI32(d, ref p);
                 if (pathLength < 0 || pathLength > 1024 || p + pathLength > end) return false;
@@ -224,6 +580,7 @@ namespace CGSSViewer.Assets
                 Width = width,
                 Height = height,
                 Format = format,
+                MipCount = mipCount > 0 ? mipCount : 1,
                 ImageSize = imageSize,
                 InlineOffset = inlineSize > 0 ? inlineOffset : -1,
                 InlineSize = inlineSize,
@@ -232,20 +589,6 @@ namespace CGSSViewer.Assets
                 StreamSize = streamSize,
             };
             return true;
-        }
-
-        public struct TextureInfo
-        {
-            public string Name;
-            public int Width;
-            public int Height;
-            public int Format;
-            public uint ImageSize;
-            public int InlineOffset;
-            public int InlineSize;
-            public string StreamPath;
-            public long StreamOffset;
-            public uint StreamSize;
         }
 
         static uint ReadU32Be(byte[] d, ref int p)
@@ -271,10 +614,7 @@ namespace CGSSViewer.Assets
             return v;
         }
 
-        static uint ReadU32(byte[] d, ref int p)
-        {
-            return (uint)ReadI32(d, ref p);
-        }
+        static uint ReadU32(byte[] d, ref int p) => (uint)ReadI32(d, ref p);
 
         static long ReadI64(byte[] d, ref int p)
         {
@@ -288,6 +628,16 @@ namespace CGSSViewer.Assets
             while (p < d.Length && d[p] != 0) p++;
             if (p >= d.Length) throw new ArgumentOutOfRangeException(nameof(p));
             p++;
+        }
+
+        static string ReadCString(byte[] d, ref int p)
+        {
+            int start = p;
+            SkipCString(d, ref p);
+            int len = p - 1 - start;
+            var chars = new char[len];
+            for (int i = 0; i < len; i++) chars[i] = (char)d[start + i];
+            return new string(chars);
         }
     }
 }

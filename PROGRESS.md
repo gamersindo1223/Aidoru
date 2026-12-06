@@ -105,3 +105,28 @@
 
 ### Blockers
 - None.
+
+## 2026-12-06 — Phase 3: Parsers & Automated Tests (`v0.3-parsers-tests`)
+
+### What was done
+1. Fixed `tools/codegen/generate.py` Python identifier escaping for `None` -> `None_` (`StageSceneDefine.eBgId`) and regenerated `/generated/`.
+2. Upgraded the viewer binary parsers to full CGSS format coverage:
+   - `BundleArchive.cs` & `BundlePlatform.cs`: added UnityFS v8 `0x200` (`BlockInfoNeedPaddingAtStart`) and `0x80` (`BlocksInfoAtTheEnd`) support.
+   - `SerializedFile.cs`: implemented embedded `TypeTree` blob parser + dynamic `Texture2D` walker (covering `2017.4`, `2018.3`, `2020.3`, and `2022.3.40f1` `m_MipmapLimitGroupName`) with positional fallback.
+   - `TextureDecoder.cs` & `BundleTextures.cs`: added `Alpha8`, `R8`, `ARGB4444`, `RGBA4444`, `BGRA32`, `DXT1`, `DXT5`, `ETC2_RGB`, `ETC2_RGBA1`, `ETC2_RGBA8`, and `ASTC` LDR decoders driven by generated `CgssTextureFormat`, preserving mip chains.
+   - Fixed `ViewerApp.cs` `--story` CLI path to invoke `EnterStory()` so story audio and backdrop initialize from CLI.
+3. Rebuilt `CGSSViewer.exe` (`73.9 MB, 0 errors`) and verified `--sprite 101` decodes `chara_101_00_base.unity3d` (`512x512 RGBA32`) and `chara_101_00_face_01.unity3d` (`128x128 RGBA32`).
+4. Added and verified automated test suites:
+   - `tests/test_parsers_golden.py` (5/5 golden + round-trip tests in `tests/golden/`, gated by `--update-golden`).
+   - `tests/test_smoke.py` (end-to-end real-asset smoke test: mesh vertices, texture dims, animation duration/curves, sprite v22 texture, CRI ACB subsongs).
+   - `tests/test_hardcode_lint.py` (0 violations).
+
+### What is next
+- **Phase 4: Viewer MVP (`PLAN.md` §8)** — complete remaining MVP requirements:
+  1. Animation playback: loop toggle, speed control (`0.25x`–`2x`), and clip selector UI.
+  2. Camera & lighting: middle/alt-drag pan, adjustable directional light intensity/elevation/azimuth, and background color presets/sliders.
+  3. Export: in-viewer glTF 2.0 + FBX (ASCII) export (mesh, skeleton, skin weights, materials, textures, animations) plus automated exporter re-import verification test.
+  4. Manifest-driven Asset Browser with live search and type/category filters.
+
+### Blockers
+- None.

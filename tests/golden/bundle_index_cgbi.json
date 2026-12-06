@@ -1,0 +1,17 @@
+{
+  "entries": [
+    {
+      "hash": "0123456789abcdef0123456789abcdef",
+      "name": "3d_live.unity3d",
+      "present": true,
+      "size": 12345
+    },
+    {
+      "hash": "fedcba9876543210fedcba9876543210",
+      "name": "story_storydata_1000001.unity3d",
+      "present": false,
+      "size": 6789
+    }
+  ],
+  "version": 1
+}

@@ -123,7 +123,7 @@ class LiveTimelineKeyDataType(IntEnum):
 class StageSceneDefine_eBgId(IntEnum):
     """TypeDefIndex: 16708 (StageSceneDefine.eBgId)"""
     NoneFade = -1
-    None = 0
+    None_ = 0
     Office = 1
     LiveRoom = 2
     Normal = 3

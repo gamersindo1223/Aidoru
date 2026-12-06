@@ -1,0 +1,7 @@
+{
+  "compressed_size": 42,
+  "inner_prefix": "UnityFS\u0000",
+  "magic": 100,
+  "method": 1,
+  "raw_size": 192
+}

@@ -78,24 +78,34 @@ namespace CGSSViewer.Assets
             SkipCString(plain, ref p);                  // unityVersion
             SkipCString(plain, ref p);                  // unityRevision
             int sizeOffset = p;
-            ReadI64(plain, ref p);                      // size, recomputed below
+            long fileSize = ReadI64(plain, ref p);      // size, recomputed below
             int sizesOffset = p;
             uint infoStored = ReadU32(plain, ref p);
             uint infoRaw = ReadU32(plain, ref p);
             uint flags = ReadU32(plain, ref p);
 
             if (version >= 7) p = (p + 15) & ~15;
-            int infoStart = p;
+            int headerAlignedEnd = p;
 
-            // Newer bundles (Unity 2022 writes archive version 8) keep the
-            // blocksInfo at the end of the file, or pad before the block data.
-            if ((flags & BlocksInfoAtEnd) != 0) return null;
+            if (infoStored > int.MaxValue || infoRaw > int.MaxValue) return null;
 
-            if (infoStored > int.MaxValue || infoRaw > int.MaxValue ||
-                infoStart + (long)infoStored > plain.Length) return null;
+            int infoStart;
+            int dataStart;
+            if ((flags & BlocksInfoAtEnd) != 0)
+            {
+                long endBase = fileSize > 0 && fileSize <= plain.Length ? fileSize : plain.Length;
+                infoStart = (int)(endBase - infoStored);
+                dataStart = headerAlignedEnd;
+                if ((flags & BlockInfoNeedsPadding) != 0) dataStart = (dataStart + 15) & ~15;
+            }
+            else
+            {
+                infoStart = headerAlignedEnd;
+                dataStart = infoStart + (int)infoStored;
+                if ((flags & BlockInfoNeedsPadding) != 0) dataStart = (dataStart + 15) & ~15;
+            }
 
-            int dataStart = infoStart + (int)infoStored;
-            if ((flags & BlockInfoNeedsPadding) != 0) dataStart = (dataStart + 15) & ~15;
+            if (infoStart < 0 || infoStart + (long)infoStored > plain.Length) return null;
 
             byte[] info = Decode(plain, infoStart, (int)infoStored, (int)infoRaw,
                                  (int)(flags & CompressionMask));
@@ -182,15 +192,15 @@ namespace CGSSViewer.Assets
                 infoOut[w++] = 0;
             }
 
-            // --- header: same bytes, new sizes, no compression --------------
-            var header = new byte[infoStart];
-            Buffer.BlockCopy(plain, 0, header, 0, infoStart);
-            WriteI64(header, sizeOffset, infoStart + (long)infoOut.Length + data.Length);
+            // --- header: same bytes up to headerAlignedEnd, new sizes, uncompressed ---
+            var header = new byte[headerAlignedEnd];
+            Buffer.BlockCopy(plain, 0, header, 0, headerAlignedEnd);
+            WriteI64(header, sizeOffset, headerAlignedEnd + (long)infoOut.Length + data.Length);
             WriteU32(header, sizesOffset, infoOut.Length);
             WriteU32(header, sizesOffset + 4, infoOut.Length);
             WriteU32(header, sizesOffset + 8, 0x40);    // uncompressed, directory combined
 
-            var output = new byte[infoStart + infoOut.Length + data.Length];
+            var output = new byte[headerAlignedEnd + infoOut.Length + data.Length];
             Buffer.BlockCopy(header, 0, output, 0, header.Length);
             Buffer.BlockCopy(infoOut, 0, output, header.Length, infoOut.Length);
             Buffer.BlockCopy(data, 0, output, header.Length + infoOut.Length, data.Length);

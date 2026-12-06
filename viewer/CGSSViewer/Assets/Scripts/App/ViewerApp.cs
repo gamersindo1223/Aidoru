@@ -219,7 +219,7 @@ namespace CGSSViewer.App
             if (!string.IsNullOrEmpty(_wantStory))
             {
                 string wanted = StoryName(_wantStory);
-                if (wanted != null && LoadStory(wanted)) _storyMode = true;
+                if (wanted != null && LoadStory(wanted)) EnterStory();
                 else Debug.Log($"[story] no script like {_wantStory}");
             }
 

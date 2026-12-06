@@ -1,20 +1,13 @@
 using System;
 using System.Collections.Generic;
+using CGSSViewer.Generated;
 
 namespace CGSSViewer.Assets
 {
     /// <summary>
-    /// Read-only view of a plain UnityFS archive: the file table and the block
-    /// data with every block decompressed.
-    ///
-    /// <see cref="BundlePlatform"/> already parses this layout to retarget a
-    /// bundle, but it is verified and does its work inline; this class is the
-    /// read side the texture decoder needs and deliberately shares nothing with
-    /// it, so a change here cannot break the retarget.
-    ///
-    ///     "UnityFS\0" u32be version cstr unityVersion cstr unityRevision
-    ///     i64be size u32be infoStored u32be infoRaw u32be flags
-    ///     [ pad to 16 ] blocksInfo blockData...
+    /// Read-only view of a plain UnityFS archive (v6, v7, v8): the file table
+    /// and the decompressed block stream, supporting both front and end-placed
+    /// <c>blocksInfo</c> (<c>0x80</c>) and v8 16-byte block alignment (<c>0x200</c>).
     /// </summary>
     public sealed class BundleArchive
     {
@@ -27,6 +20,8 @@ namespace CGSSViewer.Assets
 
         public readonly List<Node> Nodes = new List<Node>();
         public byte[] Data;
+        public uint Version;
+        public string UnityRevision;
 
         /// <summary>Parses <paramref name="plain"/>; null if it is not a UnityFS archive.</summary>
         public static BundleArchive TryRead(byte[] plain)
@@ -48,21 +43,42 @@ namespace CGSSViewer.Assets
         static BundleArchive Read(byte[] d)
         {
             if (d == null || d.Length < 32) return null;
-            if (d[0] != 'U' || d[1] != 'n' || d[2] != 'i' || d[3] != 't' ||
-                d[4] != 'y' || d[5] != 'F' || d[6] != 'S') return null;
+            string sig = CgssFormat.UnityFsSignature;
+            for (int i = 0; i < sig.Length; i++)
+                if (d[i] != sig[i]) return null;
+            if (d[sig.Length] != 0) return null;
 
-            int p = 8;
+            int p = sig.Length + 1;
             uint version = ReadU32(d, ref p);
-            SkipCString(d, ref p);                      // unityVersion
-            SkipCString(d, ref p);                      // unityRevision
-            ReadI64(d, ref p);                          // size
+            SkipCString(d, ref p);                      // unityVersion ("5.x.x")
+            string unityRev = ReadCString(d, ref p);    // unityRevision ("2022.3.40f1")
+            long fileSize = ReadI64(d, ref p);
             uint infoStored = ReadU32(d, ref p);
             uint infoRaw = ReadU32(d, ref p);
             uint flags = ReadU32(d, ref p);
 
             if (version >= 7) p = (p + 15) & ~15;
-            int infoStart = p;
-            if (infoStart + (long)infoStored > d.Length) return null;
+            if (infoStored > int.MaxValue || infoRaw > int.MaxValue) return null;
+
+            int infoStart;
+            int dataStart;
+            if ((flags & CgssFormat.ArchiveBlocksAtEndFlag) != 0)
+            {
+                long endBase = fileSize > 0 && fileSize <= d.Length ? fileSize : d.Length;
+                infoStart = (int)(endBase - infoStored);
+                dataStart = p;
+                if ((flags & CgssFormat.ArchiveBlockAlignFlag) != 0)
+                    dataStart = (dataStart + 15) & ~15;
+            }
+            else
+            {
+                infoStart = p;
+                dataStart = infoStart + (int)infoStored;
+                if ((flags & CgssFormat.ArchiveBlockAlignFlag) != 0)
+                    dataStart = (dataStart + 15) & ~15;
+            }
+
+            if (infoStart < 0 || infoStart + (long)infoStored > d.Length) return null;
 
             byte[] info = Decode(d, infoStart, (int)infoStored, (int)infoRaw,
                                  (int)(flags & 0x3F));
@@ -70,7 +86,7 @@ namespace CGSSViewer.Assets
 
             int ip = 16;
             int blockCount = ReadI32(info, ref ip);
-            if (blockCount < 0 || blockCount > 4096) return null;
+            if (blockCount < 0 || blockCount > 16384) return null;
 
             var raw = new int[blockCount];
             var stored = new int[blockCount];
@@ -83,9 +99,9 @@ namespace CGSSViewer.Assets
             }
 
             int nodeCount = ReadI32(info, ref ip);
-            if (nodeCount < 0 || nodeCount > 4096) return null;
+            if (nodeCount < 0 || nodeCount > 16384) return null;
 
-            var archive = new BundleArchive();
+            var archive = new BundleArchive { Version = version, UnityRevision = unityRev };
             var offsets = new long[nodeCount];
             var sizes = new long[nodeCount];
             var paths = new string[nodeCount];
@@ -103,7 +119,7 @@ namespace CGSSViewer.Assets
 
             archive.Data = new byte[total];
             int at = 0;
-            int q = infoStart + (int)infoStored;
+            int q = dataStart;
             for (int i = 0; i < blockCount; i++)
             {
                 byte[] chunk = Decode(d, q, stored[i], raw[i], blockFlags[i] & 0x3F);
@@ -164,29 +180,23 @@ namespace CGSSViewer.Assets
             }
         }
 
+        static ushort ReadU16(byte[] d, ref int p)
+        {
+            if (p + 2 > d.Length) throw new ArgumentOutOfRangeException(nameof(p));
+            ushort v = (ushort)(d[p] << 8 | d[p + 1]);
+            p += 2;
+            return v;
+        }
+
         static uint ReadU32(byte[] d, ref int p)
         {
-            if (p < 0 || p + 4 > d.Length) throw new ArgumentOutOfRangeException(nameof(p));
+            if (p + 4 > d.Length) throw new ArgumentOutOfRangeException(nameof(p));
             uint v = (uint)(d[p] << 24 | d[p + 1] << 16 | d[p + 2] << 8 | d[p + 3]);
             p += 4;
             return v;
         }
 
-        static int ReadI32(byte[] d, ref int p)
-        {
-            if (p < 0 || p + 4 > d.Length) throw new ArgumentOutOfRangeException(nameof(p));
-            int v = d[p] << 24 | d[p + 1] << 16 | d[p + 2] << 8 | d[p + 3];
-            p += 4;
-            return v;
-        }
-
-        static int ReadU16(byte[] d, ref int p)
-        {
-            if (p < 0 || p + 2 > d.Length) throw new ArgumentOutOfRangeException(nameof(p));
-            int v = d[p] << 8 | d[p + 1];
-            p += 2;
-            return v;
-        }
+        static int ReadI32(byte[] d, ref int p) => (int)ReadU32(d, ref p);
 
         static long ReadI64(byte[] d, ref int p)
         {
@@ -206,8 +216,9 @@ namespace CGSSViewer.Assets
         {
             int start = p;
             SkipCString(d, ref p);
-            var chars = new char[p - 1 - start];
-            for (int i = 0; i < chars.Length; i++) chars[i] = (char)d[start + i];
+            int len = p - 1 - start;
+            var chars = new char[len];
+            for (int i = 0; i < len; i++) chars[i] = (char)d[start + i];
             return new string(chars);
         }
     }

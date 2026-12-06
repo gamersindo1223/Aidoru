@@ -1,0 +1,29 @@
+{
+  "rows": [
+    {
+      "args": [
+        "Episode 1"
+      ],
+      "command": 0
+    },
+    {
+      "args": [
+        "bgm/bgm_commu_regular"
+      ],
+      "command": 11
+    },
+    {
+      "args": [
+        "voice_1"
+      ],
+      "command": 14
+    },
+    {
+      "args": [
+        "卯月",
+        "おはようございます！\n今日も頑張りましょう！"
+      ],
+      "command": 8
+    }
+  ]
+}

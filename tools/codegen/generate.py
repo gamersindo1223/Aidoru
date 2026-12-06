@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import keyword
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -190,6 +191,11 @@ def _cs_ident(name: str) -> str:
     return cleaned
 
 
+def _py_ident(name: str) -> str:
+    cleaned = _cs_ident(name)
+    return cleaned + "_" if keyword.iskeyword(cleaned) else cleaned
+
+
 def _cs_escape(text: str) -> str:
     return (
         text.replace("\\", "\\\\")
@@ -233,14 +239,14 @@ def render_python_module(meta: Dict[str, Any], cfg: Dict[str, Any], schema: Dict
 
     for enum_key in sorted(schema["enums"].keys()):
         enum_info = schema["enums"][enum_key]
-        py_name = _cs_ident(enum_info["short_name"].replace(".", "_"))
+        py_name = _py_ident(enum_info["short_name"].replace(".", "_"))
         lines.append(f"class {py_name}(IntEnum):")
         lines.append(f'    """TypeDefIndex: {enum_info["typedef_index"]} ({enum_info["full_name"]})"""')
         if not enum_info["values"]:
             lines.append("    pass")
         else:
             for member, val in enum_info["values"].items():
-                lines.append(f"    {_cs_ident(member)} = {val}")
+                lines.append(f"    {_py_ident(member)} = {val}")
         lines.append("")
 
     plat_consts = schema["classes"].get("Plat.PlatAssetBundleName", {}).get("const_strings", {})

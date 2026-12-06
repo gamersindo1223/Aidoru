@@ -1,0 +1,15 @@
+{
+  "entries": [
+    {
+      "id": 101,
+      "name": "島村卯月",
+      "table": "chara_data"
+    },
+    {
+      "id": 1001,
+      "name": "お願い ! シンデレラ",
+      "table": "music_data"
+    }
+  ],
+  "version": 1
+}
