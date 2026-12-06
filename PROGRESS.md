@@ -162,3 +162,19 @@
 
 ### Blockers
 - None.
+
+## 2026-12-06 — Phase 6: Update Handling (`v0.6-update-handling`) & Phase 7 Post-MVP Status
+
+### What was done
+1. Implemented `tools/re/check_update.py`:
+   - Compares incoming version/config against `generated/run_manifest.json`.
+   - On version bump, runs `codegen` into `staging/update-<version>/` (never overwriting `/generated/`), computes `diff_schemas` (added/removed fields, changed offsets/types, changed enums, changed consts) + `diff_format_signals`, and writes `reports/update-<version>.md` without auto-promoting.
+2. Added `tests/test_update_handling.py` (3/3 passing: no-op on matching version, simulated version bump `11.8.0-sim`, and schema diff unit test).
+3. Verified all 5 test suites pass after final edits (`test_update_handling.py`, `test_exporters.py`, `test_parsers_golden.py`, `test_smoke.py`, `test_hardcode_lint.py`).
+4. Post-MVP (Phase 7) modes already verified on real assets in `CGSSViewer.exe`:
+   - **Scenes:** `LiveStage` (3D stages + dance + camera) and `RoomViewer` (`location 10000001`).
+   - **UI elements:** `CardGallery` (`4,314` cards), `SpriteViewer` (`581` idols, `2022.3.40f1` `RGBA32` fixed), `StoryScript` + `StoryVisuals` (`RGBA4444` titles + `story_art.json` + `ClHcaSharp` voice/BGM), `ComicViewer` (`383` panels).
+   - **Effects:** `LiveEffects` (UV movie flipbook screens, jackets, 120 cyalume quads).
+
+### Blockers
+- None.
