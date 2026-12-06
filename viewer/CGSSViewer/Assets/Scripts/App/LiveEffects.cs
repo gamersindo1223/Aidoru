@@ -886,11 +886,12 @@ namespace CGSSViewer.App
         static GameObject NewQuad(string name, Material material, Transform parent,
                                   Vector3 localPosition, Vector2 size)
         {
-            var go = GameObject.CreatePrimitive(PrimitiveType.Quad);
-            go.name = name;
-
-            var collider = go.GetComponent<Collider>();
-            if (collider != null) UnityEngine.Object.Destroy(collider);
+            // Built by hand rather than with CreatePrimitive: a primitive comes
+            // with a MeshCollider, and the viewer does not ship the Physics
+            // module just to delete it again.
+            var go = new GameObject(name);
+            go.AddComponent<MeshFilter>().sharedMesh = UnitQuad();
+            go.AddComponent<MeshRenderer>();
 
             go.transform.SetParent(parent, false);
             go.transform.localPosition = localPosition;
@@ -902,6 +903,28 @@ namespace CGSSViewer.App
             renderer.shadowCastingMode = ShadowCastingMode.Off;
             renderer.receiveShadows = false;
             return go;
+        }
+
+        static Mesh _unitQuad;
+
+        /// <summary>A 1x1 quad centred on the origin, facing -Z, shared by every screen.</summary>
+        static Mesh UnitQuad()
+        {
+            if (_unitQuad != null) return _unitQuad;
+            _unitQuad = new Mesh
+            {
+                name = "unit-quad",
+                vertices = new[]
+                {
+                    new Vector3(-0.5f, -0.5f, 0f), new Vector3(0.5f, -0.5f, 0f),
+                    new Vector3(-0.5f, 0.5f, 0f), new Vector3(0.5f, 0.5f, 0f),
+                },
+                uv = new[] { new Vector2(0, 0), new Vector2(1, 0), new Vector2(0, 1), new Vector2(1, 1) },
+                triangles = new[] { 0, 3, 1, 3, 0, 2 },
+            };
+            _unitQuad.RecalculateNormals();
+            _unitQuad.RecalculateBounds();
+            return _unitQuad;
         }
 
         // ------------------------------------------------------- song table
