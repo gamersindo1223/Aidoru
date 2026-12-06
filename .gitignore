@@ -1,0 +1,58 @@
+# --- game content: never commit (PLAN 1.1) ---------------------------------
+# content-addressed asset cache (75 GB, CDN/device copies)
+/cache/
+# device pulls, APKs, libil2cpp, metadata, dump.cs, unpacked bundles, exports
+/work/
+# decompiled pseudo-C of the game binary
+/decoded_cgss/
+/_backup_cgss/
+# decode toolkit output (textures, models, audio from the game)
+/decode/out/
+# viewer data derived from the game: bundle index, master dump, decoded audio
+/viewer/Data/
+# screenshots / renders of game assets
+/viewer/preview/
+/viewer/proto_out/
+/viewer/proto_out.unity3d
+*.unity3d
+*.acb
+*.awb
+*.usm
+*.bdb
+*.sqlite
+*.ogg
+*.wav
+
+# --- third-party binaries (fetched by the pipeline, not vendored) ----------
+/tools/frida/
+/tools/Il2CppDumper/
+/tools/vgmstream*/
+*.zip
+
+# --- secrets / local config ------------------------------------------------
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*CREDENTIALS*
+games/*.local.yaml
+
+# --- build output, caches, logs -------------------------------------------
+/viewer/Build/
+# batch-build copy of the Unity project (recreated from viewer/CGSSViewer)
+/viewer/CGSSViewer-build/
+/viewer/CGSSViewer/Library/
+/viewer/CGSSViewer/Temp/
+/viewer/CGSSViewer/Logs/
+/viewer/CGSSViewer/UserSettings/
+/viewer/CGSSViewer/obj/
+/viewer/CGSSViewer/Build/
+*.csproj
+*.sln
+__pycache__/
+*.pyc
+*.log
+/reports/perf-raw/
+/staging/
+/.re-cache/

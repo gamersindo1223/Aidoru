@@ -1,0 +1,354 @@
+using System;
+
+namespace CGSSViewer.Assets
+{
+    /// <summary>
+    /// Makes an Android bundle loadable by a Windows player, in memory, at load
+    /// time, so the viewer needs no offline conversion step.
+    ///
+    /// CGSS ships Android bundles. A player refuses one whose serialized file
+    /// says BuildTarget.Android (13) with "File's Build target is: 13", so the
+    /// int is rewritten to StandaloneWindows64 (19) before the bytes reach
+    /// AssetBundle.LoadFromMemory. The archive is rebuilt with every block
+    /// stored uncompressed, which needs no compressor -- only the LZ4 block
+    /// decoder the container already uses.
+    ///
+    /// Layout, big-endian from the signature on. The blocksInfo is big-endian
+    /// too, and for archive version >= 7 it starts at the next 16-byte boundary
+    /// after the header; both details cost a day of wrong offsets when guessed:
+    ///
+    ///     "UnityFS\0" u32 version cstr unityVersion cstr unityRevision
+    ///     i64 size u32 infoStored u32 infoRaw u32 flags
+    ///     [ pad to 16 ] blocksInfo blockData...
+    ///
+    ///     blocksInfo: 16-byte hash, i32 blockCount,
+    ///                 (u32 rawSize, u32 storedSize, u16 flags) * blockCount,
+    ///                 i32 nodeCount,
+    ///                 (i64 offset, i64 size, u32 flags, cstr path) * nodeCount
+    ///
+    ///     serialized file: the first 16 bytes and the version>=22 extended
+    ///     block are big-endian (read before the file's endian byte); the
+    ///     unityVersion string and the platform int that follows it are in the
+    ///     file's own endianness, little on Android.
+    ///
+    /// Everything here is best-effort: any structure it does not recognise
+    /// returns null and the caller loads the bytes untouched, which still works
+    /// in the Editor and fails only where the bundle would have failed anyway.
+    /// </summary>
+    public static class BundlePlatform
+    {
+        /// <summary>BuildTarget.StandaloneWindows64.</summary>
+        public const int Windows64 = 19;
+
+        const int CompressionMask = 0x3F;
+
+        /// <summary>Block data starts at the next 16-byte boundary.</summary>
+        const uint BlockInfoNeedsPadding = 0x200;
+
+        /// <summary>blocksInfo is stored at the end of the file instead.</summary>
+        const uint BlocksInfoAtEnd = 0x80;
+
+        const ushort BlockUncompressed = 0x40;
+
+        public static byte[] Retarget(byte[] plain, int platform)
+        {
+            try
+            {
+                return RetargetCore(plain, platform);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                return null;
+            }
+            catch (IndexOutOfRangeException)
+            {
+                return null;
+            }
+        }
+
+        static byte[] RetargetCore(byte[] plain, int platform)
+        {
+            if (plain == null || plain.Length < 32) return null;
+            if (plain[0] != 'U' || plain[1] != 'n' || plain[2] != 'i' || plain[3] != 't' ||
+                plain[4] != 'y' || plain[5] != 'F' || plain[6] != 'S') return null;
+
+            int p = 8;
+            uint version = ReadU32(plain, ref p);
+            SkipCString(plain, ref p);                  // unityVersion
+            SkipCString(plain, ref p);                  // unityRevision
+            int sizeOffset = p;
+            ReadI64(plain, ref p);                      // size, recomputed below
+            int sizesOffset = p;
+            uint infoStored = ReadU32(plain, ref p);
+            uint infoRaw = ReadU32(plain, ref p);
+            uint flags = ReadU32(plain, ref p);
+
+            if (version >= 7) p = (p + 15) & ~15;
+            int infoStart = p;
+
+            // Newer bundles (Unity 2022 writes archive version 8) keep the
+            // blocksInfo at the end of the file, or pad before the block data.
+            if ((flags & BlocksInfoAtEnd) != 0) return null;
+
+            if (infoStored > int.MaxValue || infoRaw > int.MaxValue ||
+                infoStart + (long)infoStored > plain.Length) return null;
+
+            int dataStart = infoStart + (int)infoStored;
+            if ((flags & BlockInfoNeedsPadding) != 0) dataStart = (dataStart + 15) & ~15;
+
+            byte[] info = Decode(plain, infoStart, (int)infoStored, (int)infoRaw,
+                                 (int)(flags & CompressionMask));
+            if (info == null || info.Length < 20) return null;
+
+            // --- blocksInfo -------------------------------------------------
+            int ip = 16;                                 // skip the 16-byte hash
+            int blockCount = ReadI32(info, ref ip);
+            if (blockCount < 0 || blockCount > 4096) return null;
+
+            var blocks = new Block[blockCount];
+            for (int i = 0; i < blockCount; i++)
+            {
+                blocks[i].raw = ReadU32(info, ref ip);
+                blocks[i].stored = ReadU32(info, ref ip);
+                blocks[i].flags = ReadU16(info, ref ip);
+                if (blocks[i].raw > int.MaxValue || blocks[i].stored > int.MaxValue) return null;
+            }
+
+            int nodeCount = ReadI32(info, ref ip);
+            if (nodeCount < 0 || nodeCount > 4096) return null;
+
+            var nodes = new Node[nodeCount];
+            for (int i = 0; i < nodeCount; i++)
+            {
+                nodes[i].offset = ReadI64(info, ref ip);
+                nodes[i].size = ReadI64(info, ref ip);
+                nodes[i].flags = ReadU32(info, ref ip);
+                nodes[i].path = ReadCString(info, ref ip);
+                if (nodes[i].offset < 0 || nodes[i].size < 0) return null;
+            }
+
+            // --- block data -------------------------------------------------
+            long total = 0;
+            foreach (var b in blocks) total += b.raw;
+            if (total > int.MaxValue) return null;
+
+            byte[] data = new byte[total];
+            int at = 0;
+            int q = dataStart;
+            foreach (var b in blocks)
+            {
+                if (q + (long)b.stored > plain.Length) return null;
+                byte[] chunk = Decode(plain, q, (int)b.stored, (int)b.raw, b.flags & CompressionMask);
+                if (chunk == null || chunk.Length != b.raw) return null;
+                Buffer.BlockCopy(chunk, 0, data, at, chunk.Length);
+                at += chunk.Length;
+                q += (int)b.stored;
+            }
+
+            // --- retarget every serialized file -----------------------------
+            foreach (var node in nodes)
+            {
+                if (node.path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase) ||
+                    node.path.EndsWith(".resource", StringComparison.OrdinalIgnoreCase)) continue;
+
+                int offset = PlatformOffset(data, (int)node.offset, (int)node.size, out bool little);
+                if (offset < 0) return null;
+                WriteI32(data, offset, platform, little);
+            }
+
+            // --- rebuild the blocksInfo with every block uncompressed -------
+            int pathBytes = 0;
+            foreach (var node in nodes) pathBytes += node.path.Length + 1;
+
+            var infoOut = new byte[16 + 4 + blockCount * 10 + 4 + nodeCount * 20 + pathBytes];
+            Buffer.BlockCopy(info, 0, infoOut, 0, 16);  // keep the hash
+            int w = WriteI32(infoOut, 16, blockCount);
+            foreach (var b in blocks)
+            {
+                w = WriteU32(infoOut, w, b.raw);
+                w = WriteU32(infoOut, w, b.raw);        // stored == raw
+                infoOut[w++] = 0x00;                    // flags, big-endian 0x40
+                infoOut[w++] = (byte)BlockUncompressed;
+            }
+
+            w = WriteI32(infoOut, w, nodeCount);
+            foreach (var node in nodes)
+            {
+                w = WriteI64(infoOut, w, node.offset);
+                w = WriteI64(infoOut, w, node.size);
+                w = WriteU32(infoOut, w, node.flags);
+                foreach (char c in node.path) infoOut[w++] = (byte)c;
+                infoOut[w++] = 0;
+            }
+
+            // --- header: same bytes, new sizes, no compression --------------
+            var header = new byte[infoStart];
+            Buffer.BlockCopy(plain, 0, header, 0, infoStart);
+            WriteI64(header, sizeOffset, infoStart + (long)infoOut.Length + data.Length);
+            WriteU32(header, sizesOffset, infoOut.Length);
+            WriteU32(header, sizesOffset + 4, infoOut.Length);
+            WriteU32(header, sizesOffset + 8, 0x40);    // uncompressed, directory combined
+
+            var output = new byte[infoStart + infoOut.Length + data.Length];
+            Buffer.BlockCopy(header, 0, output, 0, header.Length);
+            Buffer.BlockCopy(infoOut, 0, output, header.Length, infoOut.Length);
+            Buffer.BlockCopy(data, 0, output, header.Length + infoOut.Length, data.Length);
+            return output;
+        }
+
+        /// <summary>
+        /// Byte offset of the targetPlatform int inside the serialized file at
+        /// <paramref name="baseOffset"/>, or -1 if it is not one.
+        /// </summary>
+        static int PlatformOffset(byte[] d, int baseOffset, int length, out bool little)
+        {
+            little = true;
+            if (length < 32 || baseOffset < 0 || baseOffset + 32 > d.Length) return -1;
+
+            uint version = ReadU32At(d, baseOffset + 8);
+            if (version < 9 || version > 1000) return -1;   // older layouts differ
+
+            int p = baseOffset + 16;
+            little = d[p] == 0;
+            p += 4;
+            if (version >= 22) p += 28;                     // extended header
+
+            while (p < d.Length && d[p] != 0) p++;          // unityVersion
+            p++;
+            if (p + 4 > baseOffset + length || p + 4 > d.Length) return -1;
+            return p;
+        }
+
+        static byte[] Decode(byte[] src, int offset, int stored, int raw, int compression)
+        {
+            if (compression == 0)
+            {
+                var copy = new byte[stored];
+                Buffer.BlockCopy(src, offset, copy, 0, stored);
+                return copy;
+            }
+            if (compression != 2 && compression != 3) return null;  // LZ4 / LZ4HC
+            try
+            {
+                return Lz4Block.Decompress(src, offset, stored, raw);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        struct Block
+        {
+            public uint raw;
+            public uint stored;
+            public ushort flags;
+        }
+
+        struct Node
+        {
+            public long offset;
+            public long size;
+            public uint flags;
+            public string path;
+        }
+
+        // --- big-endian readers over a byte[] --------------------------------
+
+        static uint ReadU32(byte[] d, ref int p)
+        {
+            uint v = ReadU32At(d, p);
+            p += 4;
+            return v;
+        }
+
+        static uint ReadU32At(byte[] d, int p)
+        {
+            if (p < 0 || p + 4 > d.Length) throw new ArgumentOutOfRangeException(nameof(p));
+            return (uint)(d[p] << 24 | d[p + 1] << 16 | d[p + 2] << 8 | d[p + 3]);
+        }
+
+        static int ReadI32(byte[] d, ref int p)
+        {
+            if (p < 0 || p + 4 > d.Length) throw new ArgumentOutOfRangeException(nameof(p));
+            int v = d[p] << 24 | d[p + 1] << 16 | d[p + 2] << 8 | d[p + 3];
+            p += 4;
+            return v;
+        }
+
+        static ushort ReadU16(byte[] d, ref int p)
+        {
+            if (p < 0 || p + 2 > d.Length) throw new ArgumentOutOfRangeException(nameof(p));
+            ushort v = (ushort)(d[p] << 8 | d[p + 1]);
+            p += 2;
+            return v;
+        }
+
+        static long ReadI64(byte[] d, ref int p)
+        {
+            long hi = ReadU32(d, ref p);
+            long lo = ReadU32(d, ref p);
+            return (hi << 32) | lo;
+        }
+
+        static void SkipCString(byte[] d, ref int p)
+        {
+            while (p < d.Length && d[p] != 0) p++;
+            if (p >= d.Length) throw new ArgumentOutOfRangeException(nameof(p));
+            p++;
+        }
+
+        static string ReadCString(byte[] d, ref int p)
+        {
+            int start = p;
+            SkipCString(d, ref p);
+            var chars = new char[p - 1 - start];
+            for (int i = 0; i < chars.Length; i++) chars[i] = (char)d[start + i];
+            return new string(chars);
+        }
+
+        // --- big-endian writers ---------------------------------------------
+
+        static int WriteI32(byte[] d, int p, int v)
+        {
+            d[p] = (byte)(v >> 24);
+            d[p + 1] = (byte)(v >> 16);
+            d[p + 2] = (byte)(v >> 8);
+            d[p + 3] = (byte)v;
+            return p + 4;
+        }
+
+        static int WriteU32(byte[] d, int p, uint v)
+        {
+            d[p] = (byte)(v >> 24);
+            d[p + 1] = (byte)(v >> 16);
+            d[p + 2] = (byte)(v >> 8);
+            d[p + 3] = (byte)v;
+            return p + 4;
+        }
+
+        static int WriteU32(byte[] d, int p, long v) => WriteU32(d, p, (uint)v);
+
+        static int WriteI64(byte[] d, int p, long v)
+        {
+            WriteU32(d, p, (uint)(v >> 32));
+            WriteU32(d, p + 4, (uint)v);
+            return p + 8;
+        }
+
+        static void WriteI32(byte[] d, int p, int v, bool little)
+        {
+            if (little)
+            {
+                d[p] = (byte)v;
+                d[p + 1] = (byte)(v >> 8);
+                d[p + 2] = (byte)(v >> 16);
+                d[p + 3] = (byte)(v >> 24);
+            }
+            else
+            {
+                WriteI32(d, p, v);
+            }
+        }
+    }
+}

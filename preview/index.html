@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>IdolMaster asset preview — drag &amp; drop</title>
+<style>
+  :root { --bg:#101418; --panel:#1a2026; --line:#2a323b; --fg:#d7dee6; --dim:#8a97a3; --acc:#ff7a9c; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 "Segoe UI",system-ui,sans-serif; }
+  header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:baseline; flex-wrap:wrap; }
+  h1 { font-size:16px; margin:0; color:var(--acc); }
+  #counts { color:var(--dim); font-size:12px; }
+  #openBtn { margin-left:auto; }
+  button { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 12px; cursor:pointer; }
+  button:hover { border-color:var(--acc); }
+  main { padding:16px 20px 80px; }
+  section { margin-bottom:26px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:var(--dim); margin:0 0 10px; border-bottom:1px solid var(--line); padding-bottom:6px; }
+  #dropHint { border:2px dashed var(--line); border-radius:12px; padding:60px 20px; text-align:center; color:var(--dim); }
+  body.drag #dropHint, body.drag header { border-color:var(--acc); color:var(--acc); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:10px; }
+  .thumb { position:relative; background:var(--panel); border:1px solid var(--line); border-radius:8px; overflow:hidden; cursor:zoom-in; }
+  .thumb img { width:100%; display:block; }
+  .thumb .cap { position:absolute; left:0; right:0; bottom:0; padding:3px 6px; font-size:11px; background:rgba(0,0,0,.55); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 14px; margin-bottom:10px; }
+  .card b { color:var(--acc); }
+  .card .meta { color:var(--dim); font-size:12px; margin:2px 0 8px; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; }
+  .chip { font-size:11px; background:#232b33; border:1px solid var(--line); border-radius:20px; padding:2px 9px; }
+  audio { display:block; width:100%; max-width:520px; margin:4px 0; }
+  pre { background:#0c1013; border:1px solid var(--line); border-radius:8px; padding:10px 12px; max-height:420px; overflow:auto; font:12px/1.45 Consolas,monospace; white-space:pre-wrap; }
+  #lightbox { position:fixed; inset:0; background:rgba(0,0,0,.88); display:none; align-items:center; justify-content:center; cursor:zoom-out; z-index:9; }
+  #lightbox img { max-width:96vw; max-height:96vh; }
+  .name { font-family:Consolas,monospace; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>IdolMaster asset preview</h1>
+  <span id="counts">drop files or folders anywhere on this page</span>
+  <button id="openBtn">Open folder…</button>
+  <input id="dirInput" type="file" webkitdirectory multiple class="hidden">
+</header>
+<main>
+  <div id="dropHint">drop .png / .wav / .atlas / .txt / .json / .cysp / .skel — folders work too</div>
+  <section id="secSpine" class="hidden"><h2>Spine (cysp / skel)</h2><div id="listSpine"></div></section>
+  <section id="secImg" class="hidden"><h2>Images</h2><div id="listImg" class="grid"></div></section>
+  <section id="secAud" class="hidden"><h2>Audio</h2><div id="listAud"></div></section>
+  <section id="secTxt" class="hidden"><h2>Text / atlas / data</h2><div id="listTxt"></div></section>
+  <section id="secOth" class="hidden"><h2>Other</h2><div id="listOth"></div></section>
+</main>
+<div id="lightbox"><img id="lightboxImg" alt=""></div>
+
+<script>
+"use strict";
+const IMG = new Set(["png","jpg","jpeg","webp","gif","bmp"]);
+const AUD = new Set(["wav","ogg","mp3","m4a","opus"]);
+const TXT = new Set(["atlas","txt","json","csv","lua","md","xml","fnt"]);
+const counts = {img:0, aud:0, txt:0, spine:0, oth:0};
+
+/* ---------- intake ---------- */
+document.addEventListener("dragover", e => { e.preventDefault(); document.body.classList.add("drag"); });
+document.addEventListener("dragleave", e => { if (!e.relatedTarget) document.body.classList.remove("drag"); });
+document.addEventListener("drop", e => {
+  e.preventDefault(); document.body.classList.remove("drag");
+  const items = [...(e.dataTransfer.items || [])];
+  const entries = items.map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  if (entries.length) entries.forEach(walkEntry);
+  else handleFiles([...e.dataTransfer.files]);
+});
+document.getElementById("openBtn").onclick = () => document.getElementById("dirInput").click();
+document.getElementById("dirInput").onchange = e => handleFiles([...e.target.files]);
+
+function walkEntry(entry, path) {
+  path = path || "";
+  if (entry.isFile) entry.file(f => handleFile(f, path + entry.name));
+  else { const r = entry.createReader(); const base = path + entry.name + "/";
+         r.readEntries(list => { list.forEach(en => walkEntry(en, base)); recurse(r, base); }); }
+}
+function recurse(reader, base) { reader.readEntries(list => { if (list.length) { list.forEach(en => walkEntry(en, base)); recurse(reader, base); } }); }
+
+function handleFiles(files) { files.forEach(f => handleFile(f, f.name)); }
+
+function handleFile(file, displayPath) {
+  const ext = (file.name.split(".").pop() || "").toLowerCase();
+  if (IMG.has(ext)) return addImg(file, displayPath);
+  if (AUD.has(ext)) return addAud(file, displayPath);
+  if (ext === "cysp" || ext === "skel") return file.arrayBuffer().then(b => addSpine(file, displayPath, new Uint8Array(b)));
+  if (TXT.has(ext)) return file.text().then(t => addTxt(file, displayPath, t));
+  addOther(file, displayPath);
+}
+
+/* ---------- sections ---------- */
+function show(id, listId, node, kind) {
+  document.getElementById(id).classList.remove("hidden");
+  document.getElementById(listId).prepend(node);
+  counts[kind]++; refreshCounts();
+}
+function refreshCounts() {
+  document.getElementById("counts").textContent =
+    `${counts.img} images · ${counts.spine} spine · ${counts.aud} audio · ${counts.txt} text · ${counts.oth} other`;
+}
+
+/* ---------- images ---------- */
+function addImg(file, path) {
+  const url = URL.createObjectURL(file);
+  const d = document.createElement("div"); d.className = "thumb";
+  const img = new Image(); img.src = url; img.alt = path; d.appendChild(img);
+  const cap = document.createElement("div"); cap.className = "cap"; cap.textContent = file.name; d.appendChild(cap);
+  d.onclick = () => { document.getElementById("lightboxImg").src = url;
+                      document.getElementById("lightbox").style.display = "flex"; };
+  show("secImg", "listImg", d, "img");
+}
+document.getElementById("lightbox").onclick = () => document.getElementById("lightbox").style.display = "none";
+
+/* ---------- audio ---------- */
+function addAud(file, path) {
+  const d = document.createElement("div"); d.className = "card";
+  d.innerHTML = `<b class="name">${esc(file.name)}</b> <span class="meta">${fmt(file.size)}</span>`;
+  const a = document.createElement("audio"); a.controls = true; a.src = URL.createObjectURL(file);
+  d.appendChild(a);
+  show("secAud", "listAud", d, "aud");
+}
+
+/* ---------- text ---------- */
+function addTxt(file, path, text) {
+  const d = document.createElement("div"); d.className = "card";
+  d.innerHTML = `<b class="name">${esc(file.name)}</b> <span class="meta">${fmt(file.size)}</span>`;
+  const pre = document.createElement("pre"); pre.textContent = text.slice(0, 20000);
+  d.appendChild(pre);
+  show("secTxt", "listTxt", d, "txt");
+}
+
+/* ---------- other ---------- */
+function addOther(file, path) {
+  const d = document.createElement("div"); d.className = "card";
+  d.innerHTML = `<b class="name">${esc(file.name)}</b> <span class="meta">${fmt(file.size)}</span>`;
+  show("secOth", "listOth", d, "oth");
+}
+
+/* ---------- spine: cysp container & skel header ---------- */
+function varintAt(u8, i) { let v = 0, s = 0; for (;;) { const c = u8[i++]; v |= (c & 0x7f) << s; s += 7; if (!(c & 0x80)) return [v, i]; if (s > 35) return [0, i]; } }
+function strAt(u8, i) { const [n, j] = varintAt(u8, i); return [u8.slice(j, j + n), j + n]; }
+
+function addSpine(file, path, u8) {
+  const d = document.createElement("div"); d.className = "card";
+  let html = `<b class="name">${esc(file.name)}</b> <span class="meta">${fmt(file.size)}</span>`;
+  let anims = null;
+  if (u8.length > 4 && u8[0] === 0x63 && u8[1] === 0x79 && u8[2] === 0x73 && u8[3] === 0x70) {
+    const count = new DataView(u8.buffer, u8.byteOffset).getUint32(0x0C, true);
+    const te = 0x20 + count * 32;
+    const p = u8.subarray(te);
+    const dv = new DataView(u8.buffer, u8.byteOffset);
+    let skelLen = 0;
+    if (count > 0) {
+      const flag0 = dv.getBigUint64(0x20 + 16, true);
+      if (flag0 === 0n) skelLen = Number(dv.getBigUint64(0x20 + 8, true));
+    }
+    let off = skelLen; const anims = []; let bad = false;
+    for (let r = skelLen ? 1 : 0; r < count; r++) {
+      const size = Number(dv.getBigUint64(0x20 + r * 32 + 8, true));
+      if (off + size > p.length) { bad = true; break; }
+      const [nm] = strAt(p, off); anims.push(dec(nm)); off += size;
+    }
+    html += `<div class="meta">cysp container · ${count} chunks · ${skelLen ? "skeleton + " + (count - 1) + " animations" : count + " animations (pack)"}` +
+            (bad ? " · <span style='color:#e66'>truncated</span>" : "") + `</div>`;
+  } else {
+    // spine binary: hash + version strings
+    try {
+      const [hash, i] = strAt(u8, 0); const [ver] = strAt(u8, i);
+      html += `<div class="meta">spine binary · hash <span class="name">${esc(dec(hash).slice(0, 40))}</span> · version <b>${esc(dec(ver))}</b></div>`;
+    } catch (e) { html += `<div class="meta">spine binary (header unreadable)</div>`; }
+  }
+  if (anims && anims.length) {
+    const chips = document.createElement("div"); chips.className = "chips";
+    anims.slice(0, 60).forEach(a => { const c = document.createElement("span"); c.className = "chip"; c.textContent = a; chips.appendChild(c); });
+    d.appendChild(chips);
+  }
+  show("secSpine", "listSpine", d, "spine");
+}
+
+/* ---------- helpers ---------- */
+function esc(s) { return s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c])); }
+function fmt(n) { return n > 1048576 ? (n/1048576).toFixed(1) + " MB" : n > 1024 ? (n/1024).toFixed(1) + " KB" : n + " B"; }
+function dec(u8) { try { return new TextDecoder("utf-8", {fatal:false}).decode(u8); } catch (e) { return String.fromCharCode.apply(null, u8); } }
+</script>
+</body>
+</html>
