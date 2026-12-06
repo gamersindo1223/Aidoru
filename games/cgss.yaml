@@ -1,0 +1,136 @@
+# Per-game configuration for THE iDOLM@STER CINDERELLA GIRLS Starlight Stage.
+# Contains zero secrets; machine paths and keys belong in .env.
+
+game:
+  id: cgss
+  title: "THE iDOLM@STER CINDERELLA GIRLS Starlight Stage"
+  package_id: "jp.co.bandainamcoent.BNEI0242"
+  engine: "Unity"
+  engine_version: "2022.3.62f2"
+  viewer_unity_version: "2022.3.62f3"
+
+client:
+  version_name: "11.7.0"
+  version_code: 439
+  abi: "arm64-v8a"
+  metadata_version: 31
+  il2cpp_rva_file_bias: 0x4000
+  artifacts:
+    base_apk:
+      relpath: "apk/base.apk"
+      size: 106125246
+      sha256: "8f9cdf9eee5c0c78"
+    split_arm64_apk:
+      relpath: "apk/split_arm64.apk"
+      size: 55617315
+      sha256: "e1c206516fd0b9ab"
+    libil2cpp:
+      relpath: "lib/lib/arm64-v8a/libil2cpp.so"
+      size: 141921904
+      sha256: "f63aedebe820173c"
+    global_metadata:
+      relpath: "metadata/assets/bin/Data/Managed/Metadata/global-metadata.dat"
+      size: 29235804
+      sha256: "d32e58e68ee17aaf"
+
+cdn:
+  url_template: "https://asset-starlight-stage.akamaized.net/dl/resources/{asset_class}/{hash_prefix}/{hash}"
+  headers:
+    User-Agent: "Dalvik/2.1.0"
+    X-Unity-Version: "2020.3.8f1"
+  asset_classes:
+    unity3d: "AssetBundles"
+    acb: "Sound"
+    awb: "Sound"
+    bytes: "Sound"
+    usm: "Movie"
+  default_asset_class: "AssetBundles"
+
+formats:
+  lz4_container:
+    magic_u32_le: 100
+    header_size: 16
+    method_lz4_raw: 1
+  unityfs:
+    signature: "UnityFS"
+    android_target_platform: 13
+    standalone_win64_target_platform: 19
+    archive_block_align_flag: 0x200
+    serialized_class_texture2d: 28
+  bundle_index:
+    magic: "CGBI"
+    version: 1
+  label_index:
+    magic: "CGLB"
+    version: 1
+  sqlite:
+    magic_ascii: "SQLite format 3\u0000"
+  cysp:
+    header_size: 32
+    entry_size: 32
+  story_script:
+    command_header_bytes: 2
+    arg_len_bytes: 4
+    xor_stride: 3
+    xor_mask: 0xFF
+  cri_audio:
+    utf_magic: "@UTF"
+    afs2_magic: "AFS2"
+    hca_magic: "HCA"
+    default_subkey: 0
+
+skeleton:
+  neck_bone: "Neck"
+  head_bone: "Head"
+  default_attach_bone: "Head_Attach"
+  eye_bones: ["Eye_L", "Eye_R"]
+  attach_bones:
+    - "Head_Attach"
+    - "Head"
+    - "Temple_L_Attach"
+    - "Temple_R_Attach"
+    - "Hand_L_Attach"
+    - "Hand_R_Attach"
+
+bundles:
+  live_table_bundle: "3d_live.unity3d"
+  chara_head_prefix: "3d_chara_head_"
+  body_mesh_prefix: "3d_md_body"
+  body_tex_prefix: "3d_tx_body"
+  accessory_mesh_prefix: "3d_md_acc"
+  accessory_tex_prefix: "3d_tx_acc"
+  stage_prefix: "3d_stage_"
+  cutt_prefix: "3d_cutt_"
+  cutt_cam_prefix: "3d_cutt_ac_"
+  cutt_motion_prefix: "3d_cutt_an_"
+  uvm_prefix: "3d_uvm_"
+  cyalume_prefix: "3d_cyalume_"
+  comic_prefix: "comic_"
+  story_script_prefix: "story_storydata_"
+  story_title_prefix: "story_title_"
+  story_thumb_prefix: "story_thumbnail_"
+  bg_prefix: "bg_"
+  card_prefix: "card_"
+  sprite_prefix: "chara_"
+  jacket_prefix: "jacket_"
+  room_prefix: "room_"
+  spine_prefix: "spine_"
+  unity3d_ext: ".unity3d"
+
+shaders:
+  unlit_opaque: "Unlit/Texture"
+  unlit_transparent: "Unlit/Transparent"
+  sprites_default: "Sprites/Default"
+
+cache:
+  pipeline_version: "1"
+  disk_cache_subdir: "viewer/Data/decoded_cache"
+  disk_cache_max_mb: 2048
+  memory_lru_entries: 64
+  stream_threshold_bytes: 4194304
+
+performance_targets:
+  startup_metadata_max_sec: 3.0
+  first_model_load_max_sec: 3.0
+  steady_fps_min: 30.0
+  max_ui_frame_stall_ms: 100.0
