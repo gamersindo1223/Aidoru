@@ -54,18 +54,15 @@ namespace CGSSViewer.App
         CardGallery _cards;
         SpriteViewer _sprites;
         RoomViewer _room;
-        SpineViewer _spine;
         LiveEffects _liveEffects;
         Coroutine _audioPlayback;
         bool _jukebox;
         bool _wantCards;
         bool _wantSprites;
         bool _wantRoom;
-        bool _wantSpine;
         string _wantSprite;
         string _wantUv;
         int _wantRoomAt;
-        int _wantSpineAt;
         int _wantCardAt;
         string _storyName;
         int _songAt = -1;
@@ -160,7 +157,6 @@ namespace CGSSViewer.App
                 _index, _host, Path.Combine(master, "cards.json")), "cards");
             _sprites = Safe(() => new SpriteViewer(_index, _host, _labels), "sprites");
             _room = Safe(() => new RoomViewer(_index, _host), "room");
-            _spine = Safe(() => new SpineViewer(_index, _host), "spine");
 
             if (_wantStories)
             {
@@ -255,11 +251,6 @@ namespace CGSSViewer.App
             {
                 _room.Visible = true;
                 _room.Open(Mathf.Max(0, _wantRoomAt));
-            }
-            if (_wantSpine && _spine != null)
-            {
-                _spine.Visible = true;
-                _spine.Open(Mathf.Max(0, _wantSpineAt));
             }
         }
 
@@ -431,7 +422,6 @@ namespace CGSSViewer.App
                     case "--sprites": _wantSprites = true; break;
                     case "--sprite": _wantSprites = true; _wantSprite = Next(args, ref i); break;
                     case "--room": _wantRoom = true; _wantRoomAt = Int(Next(args, ref i)); break;
-                    case "--spine": _wantSpine = true; _wantSpineAt = Int(Next(args, ref i)); break;
                     case "--uv": _wantUv = Next(args, ref i); break;
                 }
             }
@@ -905,8 +895,7 @@ namespace CGSSViewer.App
             // not pull the bundles out from under it.
             bool overlay = (_cards != null && _cards.Visible) ||
                            (_sprites != null && _sprites.Visible) ||
-                           (_room != null && _room.Visible) ||
-                           (_spine != null && _spine.Visible);
+                           (_room != null && _room.Visible);
             if (!overlay) _host.UnloadAll();
         }
 
@@ -917,7 +906,6 @@ namespace CGSSViewer.App
             _cards?.Dispose();
             _sprites?.Dispose();
             _room?.Dispose();
-            _spine?.Dispose();
             _liveEffects?.Dispose();
         }
 
@@ -947,7 +935,6 @@ namespace CGSSViewer.App
             if (_cards != null) _cards.Visible = false;
             if (_sprites != null) _sprites.Visible = false;
             if (_room != null) _room.Visible = false;
-            if (_spine != null) _spine.Visible = false;
         }
 
         void Update()
@@ -968,11 +955,6 @@ namespace CGSSViewer.App
             {
                 _room.Tick();
                 if (_room.Visible) return;
-            }
-            if (_spine != null && _spine.Visible)
-            {
-                _spine.Tick();
-                if (_spine.Visible) return;
             }
 
             if (_storyMode && _story != null)
@@ -1067,12 +1049,6 @@ namespace CGSSViewer.App
                 _room.Visible = true;
                 _room.Open(0);
             }
-            if (Input.GetKeyDown(KeyCode.J) && _spine != null)
-            {
-                CloseOverlays();
-                _spine.Visible = true;
-                _spine.Open(0);
-            }
             if (Input.GetKeyDown(KeyCode.Escape)) Application.Quit();
 
             if (_live?.Current != null)
@@ -1106,7 +1082,7 @@ namespace CGSSViewer.App
         /// <summary>One row of buttons, so every mode is reachable with the mouse.</summary>
         void DrawModeBar()
         {
-            string[] labels = { "Idol", "Cards", "Sprites", "Room", "Spine", "Story", "Comic", "Jukebox" };
+            string[] labels = { "Idol", "Cards", "Sprites", "Room", "Story", "Comic", "Jukebox" };
             float x = 8f, y = 31f, w = 70f, h = 22f;
             GUI.color = new Color(0, 0, 0, 0.58f);
             GUI.DrawTexture(new Rect(0, y - 3, Screen.width, h + 6), Texture2D.whiteTexture);
@@ -1145,13 +1121,10 @@ namespace CGSSViewer.App
                         if (_room != null) { CloseOverlays(); _room.Visible = true; _room.Open(0); }
                         break;
                     case 4:
-                        if (_spine != null) { CloseOverlays(); _spine.Visible = true; _spine.Open(0); }
-                        break;
-                    case 5:
                         if (_story == null && _stories.Count > 0) LoadStory(_stories[0]);
                         EnterStory();
                         break;
-                    case 6:
+                    case 5:
                         if (_comics.Count > 0)
                         {
                             CloseOverlays();
@@ -1161,7 +1134,7 @@ namespace CGSSViewer.App
                             LoadComic(_comicAt < 0 ? 0 : _comicAt);
                         }
                         break;
-                    case 7:
+                    case 6:
                         CloseOverlays();
                         _storyMode = false;
                         _comicMode = false;
@@ -1198,11 +1171,6 @@ namespace CGSSViewer.App
             if (_room != null && _room.Visible)
             {
                 _room.Draw();
-                return;
-            }
-            if (_spine != null && _spine.Visible)
-            {
-                _spine.Draw();
                 return;
             }
 
