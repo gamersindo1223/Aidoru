@@ -250,3 +250,21 @@
    - Synthesized missing `Head_Attach_L01` / `Head_Attach_R01` locators on SSR solo heads from each idol's base head bundle (`EnsureHeadAttachLocators`), spawned paired `3d_md_accXXXX_sub01_hq.unity3d` sub-accessories automatically, and defaulted the UI to `Attach: Auto (AccParam)` while allowing manual bone cycling.
 
 
+## 2026-12-07 — Exhaustive 16,225-Material Deep-Scan Shader Port, Multi-Prefab `StageController` Assembly & 3D Room Shader Pipeline
+
+### What was done
+1. **Exhaustive Cache-Wide Shader Census (`10` shader bundles, `213` shaders, `16,225` materials across `2,204` 3D bundles):**
+   - Scanned `100%` of cached `3d_stage_*` (`504` bundles), `sector3d_*` (`191` 3D rooms & furniture), `3d_props_*` (`313`), `3d_md_acc*` (`169`), `3d_mirrorscan*` (`134`), `3d_charaeffect*` (`7`), plus `1,075` sampled heads & bodies.
+   - Confirmed `100%` (`16,224 / 16,225`) of materials embed local `ClassID 48` `Shader` objects (`m_FileID == 0`), and extracted compiled GLSL for every uncovered shader family.
+2. **Ported All Remaining Stage, Terrain, Ocean, Prop & Character Special Shaders (`CGSSStageSplat.shader`, `CGSSStageWater.shader`, `CGSSStageOpaque.shader`, `CGSSAdditive.shader`, `CGSSStageSplitAlpha.shader`, `CharacterBuilder.cs`, `BuildApp.cs`):**
+   - **`StageBeamLight` (`460` materials), `StageBlinkLight` (`12`), `StageNeonBack` (`9`), `StageCircuitLight` (`4`)**: routed to `CGSS/Additive` with `Cull Off`, cone UV-Y & view-normal Fresnel softening, scrolling `_NoiseTex`, and `_BaseColor` neon tinting.
+   - **`StageSubTexAdditive` / `NoAmbient` (`156` materials)**: excluded from transparent additive classification and implemented opaque `_MainTex` + UV1/UV2 (`_UseUV2` / `USE_SUBTEX_UV2`) `_SubTexture * _MulColor0 * _ColorPower` glow in `CGSS/StageOpaque`.
+   - **`StageMirrorBall` / `StageMirrorGlass` / `StageCubemap` (`124` materials) & `StageNeonLight` (`9`)**: added view-normal `_DiscoTex` sphere-map reflection (`_Bias`, `_CubemapBlendAlpha`), untextured dark-slate `FX/MirrorReflection` (`273` floor/wall mirrors), and `lerp(_BaseColor, _BrightColor, v.color.r)` neon tube shading.
+   - **`CGSS/StageSplat` (`64` materials) & `CGSS/StageWater` (`179` materials)**: ported `StageSplatting` (`_CtrlTex` + `_TileTexR/G/B`), `StageSplatTexture` (`_SplatMap` at `v.color.xy`), `StageSeaLite*` / `StageSeaSunrise*` / `StageUnderSea` (`_BumpMap` dual waves + `_ColorMapSea` Fresnel reflection), `StageCaustics*` (`Blend DstColor SrcColor`), and `StageSeaSurf` (`Blend One SrcAlpha` shoreline foam).
+   - **`StageWaterfall` (`20`), `StageTraceparentUV` (`10`), `StageAlphaTestNoCull`, `PropsTransparent`, & `CharaTex*` (`51` character materials)**: added configurable `[_Cull]`/`[_SrcBlend]`/`[_DstBlend]` on `CGSS/StageSplitAlpha`, hid unbound `StageProjector*` (`38`) & `StageSilhouette` (`4`) quads, and suppressed non-existent outline passes on `CharaTexAnim` / `CharaTexDistortion` / `CharaTexColorBlend` / `CharaTexLuminous` / `CharaTexScroll` (with additive/alpha-scroll routing when flagged).
+3. **Multi-Prefab `StageController._stageObjects` Assembly & 3D Room Pipeline (`CuttTimeline.cs`, `LiveStage.cs`, `RoomViewer.cs`):**
+   - Parsed local `GameObject` names from `StageController._stageObjects` so multi-prefab modern stages (`1040`, `1023`, `1026`, `2043`, `3012`) instantiate their full architectural/landscape prefab sets instead of only `.FirstOrDefault()`.
+   - Selected the longest `AnimationClip` in multi-clip motion bundles (`LoadMotionClipForSlot`), shared `LiveStage.RemapSceneGeometry` with `RoomViewer` (`92` `StageShadow` multiply drop shadows, `26` `_MainTexAlpha` cutouts, `15` additive window sunbeams), and framed `sector3d_location_*` cameras inside the room opening.
+
+
+

@@ -59,6 +59,8 @@ namespace CGSSViewer.App
         static Shader _shStageMultiply;
         static Shader _shStageSplitAlpha;
         static Shader _shStageAdditive;
+        static Shader _shStageSplat;
+        static Shader _shStageWater;
         static Texture2D _darkScreenTex;
 
         static readonly string[] StandSlotNames = { "Center", "Left1", "Right1", "Left2", "Right2" };
@@ -423,7 +425,9 @@ namespace CGSSViewer.App
                 try
                 {
                     var bundle = _host.Load(bundleName);
-                    var clip = bundle?.LoadAllAssets().OfType<AnimationClip>().FirstOrDefault();
+                    var clip = bundle?.LoadAllAssets().OfType<AnimationClip>()
+                        .OrderByDescending(c => c != null ? c.length : 0f)
+                        .FirstOrDefault();
                     if (clip != null) return clip;
                     err ??= bundleName + ": no AnimationClip inside";
                 }
@@ -594,23 +598,87 @@ namespace CGSSViewer.App
             string stageName = _host.Has(hqStage) ? hqStage : (_host.Has(sdStage) ? sdStage : rawStage);
 
             var stageBundle = TryLoad(stageName);
-            var stagePrefab = stageBundle?.LoadAllAssets().OfType<GameObject>()
-                .FirstOrDefault(go => go != null && go.GetComponentInChildren<Renderer>(true) != null)
-                ?? stageBundle?.LoadAllAssets().OfType<GameObject>().FirstOrDefault();
-            if (stagePrefab != null)
+            if (stageBundle != null)
             {
-                var geometry = UnityEngine.Object.Instantiate(stagePrefab);
-                geometry.name = "live stage " + song.Background;
+                Dictionary<string, CuttTimeline.StageMatInfo> matInfos;
+                try
+                {
+                    matInfos = CuttTimeline.ReadStageMaterials(_host.ReadPlainUnityFs(stageName), out _stageSceneInfo);
+                }
+                catch (Exception)
+                {
+                    _stageSceneInfo = default;
+                    matInfos = new Dictionary<string, CuttTimeline.StageMatInfo>(StringComparer.OrdinalIgnoreCase);
+                }
 
-                RemapStageMaterials(geometry, stageName);
+                var allGos = stageBundle.LoadAllAssets().OfType<GameObject>()
+                    .Where(go => go != null && go.transform.parent == null)
+                    .ToList();
+                var prefabsToSpawn = PickStagePrefabs(allGos, _stageSceneInfo.StageObjectNames);
 
-                if (_stage == null) _stage = geometry;
-                else geometry.transform.SetParent(_stage.transform, false);
+                if (prefabsToSpawn.Count > 0)
+                {
+                    var stageContainer = new GameObject("live stage " + song.Background);
+                    foreach (var prefab in prefabsToSpawn)
+                    {
+                        var part = UnityEngine.Object.Instantiate(prefab, stageContainer.transform, false);
+                        part.name = prefab.name;
+                    }
+
+                    RemapStageMaterials(stageContainer, stageName, matInfos);
+
+                    if (_stage == null) _stage = stageContainer;
+                    else stageContainer.transform.SetParent(_stage.transform, false);
+                }
             }
 
             TickStageLighting(0f);
             SyncFormationToStage();
             return _stage != null;
+        }
+
+        static List<GameObject> PickStagePrefabs(List<GameObject> rootGos, List<string> stageObjNames)
+        {
+            var chosen = new List<GameObject>();
+            if (rootGos == null || rootGos.Count == 0) return chosen;
+
+            if (stageObjNames != null && stageObjNames.Count > 0)
+            {
+                var wanted = new HashSet<string>(stageObjNames, StringComparer.OrdinalIgnoreCase);
+                foreach (var go in rootGos)
+                {
+                    if (!wanted.Contains(go.name)) continue;
+                    string low = go.name.ToLowerInvariant();
+                    if (low.Contains("cyalume") || low.Contains("mob_shadow") || low.Contains("_arial_")) continue;
+                    chosen.Add(go);
+                }
+            }
+
+            if (chosen.Count == 0)
+            {
+                foreach (var go in rootGos)
+                {
+                    string low = go.name.ToLowerInvariant();
+                    if (low.Contains("cyalume") || low.Contains("mob_shadow") || low.Contains("_arial_")) continue;
+                    if (go.GetComponentInChildren<Renderer>(true) != null)
+                        chosen.Add(go);
+                }
+            }
+
+            // When a multi-time-of-day stage bundles both _noon_ and _evening_ variants, default to _noon_
+            bool hasNoon = chosen.Any(g => g.name.IndexOf("_noon", StringComparison.OrdinalIgnoreCase) >= 0);
+            if (hasNoon)
+                chosen.RemoveAll(g => g.name.IndexOf("_evening", StringComparison.OrdinalIgnoreCase) >= 0);
+
+            // When a multi-scene stage bundles _church_/_garden_ plus an alternate _space_ void, default to main scene
+            bool hasMainArch = chosen.Any(g => g.name.IndexOf("_church", StringComparison.OrdinalIgnoreCase) >= 0);
+            if (hasMainArch)
+                chosen.RemoveAll(g => g.name.IndexOf("_space", StringComparison.OrdinalIgnoreCase) >= 0);
+
+            if (chosen.Count == 0 && rootGos.Count > 0)
+                chosen.Add(rootGos[0]);
+
+            return chosen;
         }
 
         static void EnsureStageShaders()
@@ -620,6 +688,8 @@ namespace CGSSViewer.App
             _shStageMultiply ??= Resources.Load<Shader>("CGSSStageMultiply") ?? Shader.Find("CGSS/StageMultiply");
             _shStageSplitAlpha ??= Resources.Load<Shader>("CGSSStageSplitAlpha") ?? Shader.Find("CGSS/StageSplitAlpha");
             _shStageAdditive ??= Resources.Load<Shader>("CGSSAdditive") ?? Shader.Find("CGSS/Additive");
+            _shStageSplat ??= Resources.Load<Shader>("CGSSStageSplat") ?? Shader.Find("CGSS/StageSplat");
+            _shStageWater ??= Resources.Load<Shader>("CGSSStageWater") ?? Shader.Find("CGSS/StageWater");
 
             if (_darkScreenTex == null)
             {
@@ -634,24 +704,75 @@ namespace CGSSViewer.App
             }
         }
 
-        void RemapStageMaterials(GameObject stageGeometry, string stageBundleName)
+        Texture2D ResolveCommonEnvTex()
+        {
+            if (_host == null) return null;
+            foreach (string common in new[]
+            {
+                CgssBundles.StagePrefix + "common_hq" + CgssBundles.Unity3dExt,
+                CgssBundles.StagePrefix + "common" + CgssBundles.Unity3dExt,
+            })
+            {
+                if (!_host.Has(common)) continue;
+                try
+                {
+                    var found = _host.Textures(common).FirstOrDefault(t =>
+                        t != null && t.name.IndexOf("env_common", StringComparison.OrdinalIgnoreCase) >= 0);
+                    if (found != null) return found;
+                }
+                catch (Exception) { }
+            }
+            return null;
+        }
+
+        void RemapStageMaterials(GameObject stageGeometry, string stageBundleName,
+                                 Dictionary<string, CuttTimeline.StageMatInfo> matInfos)
+        {
+            var textures = _host.Textures(stageBundleName);
+
+            RemapSceneGeometry(
+                stageGeometry,
+                textures,
+                matInfos,
+                ResolveCommonEnvTex(),
+                _stageMaterials,
+                _ambientMaterials,
+                (mat, matLow, rendererLow) =>
+                {
+                    string washTrack = ResolveWashTrackName(matLow, rendererLow);
+                    if (washTrack != null)
+                        _washLights.Add(new WashLightBinding { Material = mat, TrackName = washTrack });
+                },
+                (mat, matLow, rendererLow, baseCol) =>
+                {
+                    string color1Track = ResolveColor1TrackName(matLow, rendererLow);
+                    if (color1Track != null)
+                    {
+                        _color1Bindings.Add(new Color1Binding
+                        {
+                            Material = mat,
+                            TrackName = color1Track,
+                            BaseColor = baseCol,
+                        });
+                    }
+                });
+        }
+
+        public static int RemapSceneGeometry(
+            GameObject rootGeometry,
+            IReadOnlyList<Texture2D> textures,
+            Dictionary<string, CuttTimeline.StageMatInfo> matInfos,
+            Texture2D fallbackEnvTex,
+            List<Material> outAllMaterials,
+            List<Material> outAmbientMaterials = null,
+            Action<Material, string, string> onAdditiveBound = null,
+            Action<Material, string, string, Color> onOpaqueBound = null)
         {
             EnsureStageShaders();
-            var textures = _host.Textures(stageBundleName);
-            Dictionary<string, CuttTimeline.StageMatInfo> matInfos;
-            try
-            {
-                matInfos = CuttTimeline.ReadStageMaterials(_host.ReadPlainUnityFs(stageBundleName), out _stageSceneInfo);
-            }
-            catch (Exception)
-            {
-                _stageSceneInfo = default;
-                matInfos = new Dictionary<string, CuttTimeline.StageMatInfo>(StringComparer.OrdinalIgnoreCase);
-            }
+            int remappedRenderers = 0;
 
-            foreach (var renderer in stageGeometry.GetComponentsInChildren<Renderer>(true))
+            foreach (var renderer in rootGeometry.GetComponentsInChildren<Renderer>(true))
             {
-                // Disable particle placeholder renderers or renderers with no serialized material slots (e.g. light_01..05)
                 string rType = renderer.GetType().Name;
                 var origMats = renderer.sharedMaterials;
                 if (rType.IndexOf("Particle", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -661,6 +782,7 @@ namespace CGSSViewer.App
                     continue;
                 }
 
+                remappedRenderers++;
                 int count = origMats.Length;
                 var rebuilt = new Material[count];
                 bool hideRenderer = false;
@@ -673,14 +795,16 @@ namespace CGSSViewer.App
                     {
                         hideRenderer = true;
                         rebuilt[i] = CharacterBuilder.NewTintedMaterial(null, new Color(1, 1, 1, 0), true);
-                        _stageMaterials.Add(rebuilt[i]);
+                        outAllMaterials.Add(rebuilt[i]);
                         continue;
                     }
 
                     string matName = CleanMatName(orig.name);
-                    matInfos.TryGetValue(matName, out var info);
+                    CuttTimeline.StageMatInfo info = default;
+                    if (matInfos != null) matInfos.TryGetValue(matName, out info);
 
                     string shaderLow = (info.ShaderName ?? "").ToLowerInvariant();
+                    string kwLow = (info.ShaderKeywords ?? "").ToLowerInvariant();
                     string matLow = matName.ToLowerInvariant();
 
                     // 1. Confetti placeholders
@@ -688,27 +812,34 @@ namespace CGSSViewer.App
                     {
                         hideRenderer = true;
                         rebuilt[i] = CharacterBuilder.NewTintedMaterial(null, new Color(1, 1, 1, 0), true);
-                        _stageMaterials.Add(rebuilt[i]);
+                        outAllMaterials.Add(rebuilt[i]);
                         continue;
                     }
 
-                    // 2. Unbound additive UV / secondary crossfade monitor overlays (e.g. Movie_D/E/I/J, Movie_A_2)
+                    // 2. Unbound additive UV / crossfade monitor overlays / dynamic projectors / stencil silhouettes
+                    bool isSubTexAdditive = shaderLow.Contains("subtexadditive");
                     bool isUnboundOverlay = string.IsNullOrEmpty(info.MainTexName) &&
-                        (shaderLow.Contains("additive") || shaderLow.Contains("stagemonitoroverlay")
+                        ((shaderLow.Contains("additive") && !isSubTexAdditive)
+                         || shaderLow.Contains("stagemonitoroverlay")
+                         || shaderLow.Contains("stageprojector")
+                         || shaderLow.Contains("stagesilhouette")
+                         || shaderLow.Contains("invmuladd")
+                         || shaderLow.Contains("vertexalphablenduv")
                          || matLow.EndsWith("_movie_a_2", StringComparison.Ordinal)
                          || matLow.Contains("movie_d"));
                     if (isUnboundOverlay)
                     {
                         hideRenderer = true;
                         rebuilt[i] = CharacterBuilder.NewTintedMaterial(null, new Color(1, 1, 1, 0), true);
-                        _stageMaterials.Add(rebuilt[i]);
+                        outAllMaterials.Add(rebuilt[i]);
                         continue;
                     }
 
-                    // 3. Stage LED Monitors & Runway UV Screens (ONLY materials with no static _MainTex, e.g. Movie_A, Movie_B, Movie_C)
+                    // 3. Stage LED Monitors & Runway UV Screens (ONLY materials with no static _MainTex)
                     bool isMonitor = string.IsNullOrEmpty(info.MainTexName) &&
                         (shaderLow.Contains("stagemonitor")
                          || shaderLow.Contains("stagedefaultuv")
+                         || shaderLow.Contains("stagealphatestuv")
                          || matLow.EndsWith("_movie_a", StringComparison.Ordinal)
                          || matLow.EndsWith("_movie_b", StringComparison.Ordinal)
                          || matLow.EndsWith("_movie_c", StringComparison.Ordinal)
@@ -738,18 +869,18 @@ namespace CGSSViewer.App
                         if (info.Name != null) monMat.SetVector("_UVAdjust", info.UvAdjust);
                         if (info.RenderQueue > 0) monMat.renderQueue = info.RenderQueue;
                         monMat.name = matName;
-                        _stageMaterials.Add(monMat);
+                        outAllMaterials.Add(monMat);
                         rebuilt[i] = monMat;
                         continue;
                     }
 
-                    // 4. Multiply Stage Shadows (StageShadow / StageMultiplyBlendUV -> Blend DstColor Zero)
+                    // 4. Multiply Stage & Room Shadows (StageShadow / StageMultiplyBlendUV / MobShadow -> Blend DstColor Zero)
                     bool isShadow = shaderLow.Contains("shadow") || shaderLow.Contains("multiply")
                         || matLow.EndsWith("_shadow", StringComparison.Ordinal);
                     if (isShadow && _shStageMultiply != null)
                     {
                         Texture2D shTex = ExactStageTexture(textures, info.MainTexName)
-                            ?? MatchStageTexture(textures, orig, info, matName);
+                            ?? (orig.mainTexture != null ? ExactStageTexture(textures, orig.mainTexture.name) : null);
                         if (shTex == null)
                         {
                             hideRenderer = true;
@@ -767,18 +898,150 @@ namespace CGSSViewer.App
                             shMat.name = matName;
                             rebuilt[i] = shMat;
                         }
-                        _stageMaterials.Add(rebuilt[i]);
+                        outAllMaterials.Add(rebuilt[i]);
                         continue;
                     }
 
-                    // 5. Additive Volumetric Spotlights / WashLights / Lasers (StageAddLight1, StageAddLightV, StageLaser, additive StageUVScroll)
-                    bool isUvScrollAdd = shaderLow.Contains("uvscroll") && info.HasBlendMode && info.BlendDst >= 0.5f && info.BlendDst <= 1.5f;
-                    bool isAdditive = shaderLow.Contains("addlight") || shaderLow.Contains("additive")
-                        || shaderLow.Contains("laser") || isUvScrollAdd
-                        || matLow.Contains("washlight") || matLow.Contains("footlight")
-                        || matLow.Contains("mirrorscan") || matLow.Contains("cilinglight")
-                        || matLow.Contains("ceilinglight") || matLow.Contains("laser")
-                        || matLow.Contains("flare") || matLow.Contains("shaft");
+                    // 5. Special Ocean / Sea / UnderSea / Caustics / Surf Water Shaders (StageSea*, StageUnderSea, StageCaustics*, StageWaterflow)
+                    bool isCaustics = shaderLow.Contains("caustics");
+                    bool isSeaSurf = shaderLow.Contains("seasurf");
+                    bool isSeaWater = isCaustics || isSeaSurf
+                        || shaderLow.Contains("sealite") || shaderLow.Contains("seasunrise")
+                        || shaderLow.Contains("undersea") || shaderLow.Contains("waterflow");
+                    if (isSeaWater && _shStageWater != null)
+                    {
+                        var wMat = new Material(_shStageWater);
+                        if (isCaustics)
+                        {
+                            wMat.SetFloat("_WaterMode", 1f);
+                            wMat.SetFloat("_ZWrite", 0f);
+                            wMat.SetFloat("_SrcBlend", 2f); // DstColor
+                            wMat.SetFloat("_DstBlend", 3f); // SrcColor
+                            wMat.renderQueue = 3010;
+                            wMat.mainTexture = ExactStageTexture(textures, info.MainTexName);
+                            var subT = ExactStageTexture(textures, info.SubTexName);
+                            if (subT != null) wMat.SetTexture("_SubTex", subT);
+                            if (info.Name != null)
+                            {
+                                wMat.SetColor("_MulColor0", info.HasMulColor0 ? info.MulColor0 : Color.white);
+                                wMat.SetFloat("_ColorPower", info.HasColorPower ? info.ColorPower : 1f);
+                            }
+                        }
+                        else if (isSeaSurf)
+                        {
+                            wMat.SetFloat("_WaterMode", 2f);
+                            wMat.SetFloat("_ZWrite", 0f);
+                            wMat.SetFloat("_SrcBlend", 1f); // One
+                            wMat.SetFloat("_DstBlend", 5f); // SrcAlpha (exact StageSeaSurf GLSL blend=(1,5))
+                            wMat.renderQueue = 3005;
+                            wMat.mainTexture = ExactStageTexture(textures, info.MainTexName);
+                        }
+                        else
+                        {
+                            wMat.SetFloat("_WaterMode", 0f);
+                            bool transWater = shaderLow.Contains("transparent");
+                            wMat.SetFloat("_ZWrite", transWater ? 0f : 1f);
+                            wMat.SetFloat("_SrcBlend", transWater ? 5f : 1f);
+                            wMat.SetFloat("_DstBlend", transWater ? 10f : 0f);
+                            if (transWater) wMat.renderQueue = 2990;
+
+                            var bump = ExactStageTexture(textures, info.BumpMapName);
+                            if (bump != null)
+                            {
+                                bump.wrapMode = TextureWrapMode.Repeat;
+                                wMat.SetTexture("_BumpMap", bump);
+                            }
+                            var seaRamp = ExactStageTexture(textures, info.ColorMapSeaName);
+                            if (seaRamp != null)
+                            {
+                                wMat.SetTexture("_ColorMapSea", seaRamp);
+                                wMat.SetFloat("_HasColorMapSea", 1f);
+                            }
+                            if (info.Name != null)
+                            {
+                                if (info.HasUnderSeaColor) wMat.SetColor("_UnderSeaColor", info.UnderSeaColor);
+                                if (info.HasReflColor) wMat.SetColor("_ReflColor", info.ReflColor);
+                                wMat.SetFloat("_WaveScale", info.WaveScale);
+                                wMat.SetVector("_WaveSpeed", info.WaveSpeed);
+                                wMat.SetFloat("_ReflectionBias", info.ReflectionBias);
+                            }
+                        }
+                        wMat.name = matName;
+                        outAllMaterials.Add(wMat);
+                        rebuilt[i] = wMat;
+                        continue;
+                    }
+
+                    // 6. Terrain Splatting Shaders (StageSplatting & StageSplatTexture)
+                    bool isSplatTex = shaderLow.Contains("splattexture");
+                    bool isSplatting = isSplatTex || shaderLow.Contains("stagesplatting");
+                    if (isSplatting && _shStageSplat != null)
+                    {
+                        var spMat = new Material(_shStageSplat)
+                        {
+                            mainTexture = ExactStageTexture(textures, info.MainTexName)
+                                       ?? ExactStageTexture(textures, info.TileRName),
+                        };
+                        spMat.SetFloat("_IsSplatTexture", isSplatTex ? 1f : 0f);
+                        if (info.Name != null)
+                        {
+                            spMat.mainTextureScale = info.MainTexScale;
+                            spMat.mainTextureOffset = info.MainTexOffset;
+                        }
+                        var ctrl = ExactStageTexture(textures, info.CtrlTexName);
+                        if (ctrl != null)
+                        {
+                            spMat.SetTexture("_CtrlTex", ctrl);
+                            spMat.SetTextureScale("_CtrlTex", info.CtrlTexScale);
+                            spMat.SetTextureOffset("_CtrlTex", info.CtrlTexOffset);
+                        }
+                        var tr = ExactStageTexture(textures, info.TileRName);
+                        if (tr != null)
+                        {
+                            tr.wrapMode = TextureWrapMode.Repeat;
+                            spMat.SetTexture("_TileTexR", tr);
+                            spMat.SetTextureScale("_TileTexR", info.TileRScale);
+                            spMat.SetTextureOffset("_TileTexR", info.TileROffset);
+                        }
+                        var tg = ExactStageTexture(textures, info.TileGName);
+                        if (tg != null)
+                        {
+                            tg.wrapMode = TextureWrapMode.Repeat;
+                            spMat.SetTexture("_TileTexG", tg);
+                            spMat.SetTextureScale("_TileTexG", info.TileGScale);
+                            spMat.SetTextureOffset("_TileTexG", info.TileGOffset);
+                        }
+                        var tb = ExactStageTexture(textures, info.TileBName);
+                        if (tb != null)
+                        {
+                            tb.wrapMode = TextureWrapMode.Repeat;
+                            spMat.SetTexture("_TileTexB", tb);
+                            spMat.SetTextureScale("_TileTexB", info.TileBScale);
+                            spMat.SetTextureOffset("_TileTexB", info.TileBOffset);
+                        }
+                        outAmbientMaterials?.Add(spMat);
+                        spMat.name = matName;
+                        outAllMaterials.Add(spMat);
+                        rebuilt[i] = spMat;
+                        continue;
+                    }
+
+                    // 7. Additive Volumetric Spotlights / BeamLights / WashLights / Lasers / BlinkLights / NeonBack
+                    //    (IMPORTANT: exclude StageSubTexAdditive, which is an opaque surface shader!)
+                    bool isUvScrollAdd = shaderLow.Contains("uvscroll") &&
+                        ((info.HasBlendMode && info.BlendDst >= 0.5f && info.BlendDst <= 1.5f) ||
+                         kwLow.Contains("blendmodesubpreset_additive"));
+                    bool isBeamLight = shaderLow.Contains("beamlight");
+                    bool isNeonBack = shaderLow.Contains("neonback");
+                    bool isAdditive = !isSubTexAdditive &&
+                        (shaderLow.Contains("addlight") || shaderLow.Contains("additive")
+                         || shaderLow.Contains("laser") || isBeamLight || isNeonBack
+                         || shaderLow.Contains("blinklight") || shaderLow.Contains("circuitlight")
+                         || shaderLow.Contains("starlight") || isUvScrollAdd
+                         || matLow.Contains("washlight") || matLow.Contains("footlight")
+                         || matLow.Contains("mirrorscan") || matLow.Contains("cilinglight")
+                         || matLow.Contains("ceilinglight") || matLow.Contains("laser")
+                         || matLow.Contains("beamlight") || matLow.Contains("flare") || matLow.Contains("shaft"));
                     if (isAdditive)
                     {
                         Texture2D beamTex = ExactStageTexture(textures, info.MainTexName)
@@ -787,7 +1050,7 @@ namespace CGSSViewer.App
                         {
                             hideRenderer = true;
                             rebuilt[i] = CharacterBuilder.NewTintedMaterial(null, new Color(1, 1, 1, 0), true);
-                            _stageMaterials.Add(rebuilt[i]);
+                            outAllMaterials.Add(rebuilt[i]);
                             continue;
                         }
 
@@ -796,10 +1059,30 @@ namespace CGSSViewer.App
                         {
                             addMat.mainTextureScale = info.MainTexScale;
                             addMat.mainTextureOffset = info.MainTexOffset;
-                            addMat.SetColor("_MulColor0", info.HasMulColor0 ? info.MulColor0 : Color.white);
+                            Color c0 = isNeonBack && info.HasBaseColor ? info.BaseColor
+                                     : (info.HasMulColor0 ? info.MulColor0 : info.Tint);
+                            addMat.SetColor("_MulColor0", c0);
                             addMat.SetColor("_MulColor1", info.HasMulColor1 ? info.MulColor1 : Color.white);
                             addMat.SetFloat("_ColorPower", info.HasColorPower ? info.ColorPower : 1f);
+                            addMat.SetFloat("_ColorPowerMultiply", Mathf.Max(0.1f, info.ColorPowerMultiply));
                             addMat.SetVector("_ScrollSpeed", info.DiffuseScroll);
+                        }
+
+                        // StageBeamLight uses Cull Off (cull=0) + cone/edge Fresnel attenuation + scrolling _NoiseTex
+                        if (isBeamLight)
+                        {
+                            addMat.SetFloat("_Cull", 0f);
+                            addMat.SetFloat("_IsBeamLight", 1f);
+                            var noiseTex = ExactStageTexture(textures, info.NoiseTexName);
+                            if (noiseTex != null)
+                            {
+                                noiseTex.wrapMode = TextureWrapMode.Repeat;
+                                addMat.SetTexture("_NoiseTex", noiseTex);
+                                addMat.SetTextureScale("_NoiseTex", info.NoiseTexScale);
+                                addMat.SetTextureOffset("_NoiseTex", info.NoiseTexOffset);
+                                addMat.SetFloat("_HasNoiseTex", 1f);
+                                addMat.SetVector("_NoiseSpeed", new Vector4(info.NoiseSpeed.x, info.NoiseSpeed.y, 0f, 0f));
+                            }
                         }
 
                         // Cygames StageLaser uses Soft Additive (OneMinusDstColor=4, One=1)
@@ -811,22 +1094,25 @@ namespace CGSSViewer.App
 
                         bool isDual = shaderLow.Contains("addlightv") || matLow.Contains("washlight") || matLow.Contains("footlight");
                         addMat.SetFloat("_UseDualColor", isDual ? 1f : 0f);
+                        if (info.RenderQueue > 0) addMat.renderQueue = info.RenderQueue;
                         addMat.name = matName;
-                        _stageMaterials.Add(addMat);
+                        outAllMaterials.Add(addMat);
                         rebuilt[i] = addMat;
 
-                        string washTrack = ResolveWashTrackName(matLow, rendererLow);
-                        if (washTrack != null)
-                            _washLights.Add(new WashLightBinding { Material = addMat, TrackName = washTrack });
+                        onAdditiveBound?.Invoke(addMat, matLow, rendererLow);
                         continue;
                     }
 
-                    // 6. Split-Alpha / AlphaTest / Transparent / Transparent UVScroll stage elements
-                    bool isUvScrollTrans = shaderLow.Contains("uvscroll") && info.HasBlendMode && info.BlendDst > 4.5f;
+                    // 8. Split-Alpha / AlphaTest / Waterfall / TraceparentUV / Transparent StageMirrorGlass / PropsTransparent
+                    bool isMirrorGlass = shaderLow.Contains("mirrorglass");
+                    bool isUvScrollTrans = shaderLow.Contains("uvscroll") &&
+                        ((info.HasBlendMode && info.BlendDst > 4.5f) ||
+                         kwLow.Contains("blendmodesubpreset_alphablend"));
                     bool isSplitAlpha = !string.IsNullOrEmpty(info.AlphaTexName)
-                        || shaderLow.Contains("trasparentalpha") || shaderLow.Contains("transparentalpha")
-                        || shaderLow.Contains("alphatest") || shaderLow.Contains("transparent")
-                        || shaderLow.Contains("mirrorglass") || isUvScrollTrans;
+                        || shaderLow.Contains("trasparent") || shaderLow.Contains("transparent")
+                        || shaderLow.Contains("traceparent") // Cygames StageTraceparentUV spelling
+                        || shaderLow.Contains("alphatest") || shaderLow.Contains("waterfall")
+                        || shaderLow.Contains("vertexcoloranimation") || isMirrorGlass || isUvScrollTrans;
                     if (isSplitAlpha && _shStageSplitAlpha != null)
                     {
                         Texture2D mainTex = MatchStageTexture(textures, orig, info, matName);
@@ -837,33 +1123,65 @@ namespace CGSSViewer.App
                             spMat.SetTexture("_MainTexAlpha", alphaTex);
                             spMat.SetFloat("_HasAlphaTex", 1f);
                         }
+                        if (isMirrorGlass)
+                        {
+                            var disco = ExactStageTexture(textures, info.DiscoTexName) ?? fallbackEnvTex;
+                            if (disco != null)
+                            {
+                                spMat.SetTexture("_DiscoTex", disco);
+                                spMat.SetFloat("_HasDiscoTex", 1f);
+                                spMat.SetFloat("_DiscoBias", Mathf.Max(0.1f, info.DiscoBias));
+                            }
+                            // StageMirrorGlass compiled pass uses blend=(3,1) SrcColor One unless _Mode=3 premultiplied
+                            if (info.StdDstBlend > 5f)
+                            {
+                                spMat.SetFloat("_SrcBlend", 1f);
+                                spMat.SetFloat("_DstBlend", 10f);
+                                spMat.SetFloat("_ZWrite", 0f);
+                            }
+                            else
+                            {
+                                spMat.SetFloat("_SrcBlend", 3f);
+                                spMat.SetFloat("_DstBlend", 1f);
+                                spMat.SetFloat("_ZWrite", 1f);
+                            }
+                        }
                         if (info.Name != null)
                         {
                             spMat.mainTextureScale = info.MainTexScale;
                             spMat.mainTextureOffset = info.MainTexOffset;
-                            spMat.SetColor("_Color", info.HasMulColor0 ? info.MulColor0 : Color.white);
-                            spMat.SetVector("_ScrollSpeed", new Vector4(
-                                info.DiffuseScroll.x, info.DiffuseScroll.y,
-                                info.AlphaScroll.x, info.AlphaScroll.y));
+                            Color tint = info.HasPropsColor ? info.PropsColor
+                                       : (info.HasMulColor0 ? info.MulColor0 : Color.white);
+                            spMat.SetColor("_Color", tint);
+                            Vector4 scroll = shaderLow.Contains("waterfall") && info.DiffuseScroll.sqrMagnitude < 1e-5f
+                                ? new Vector4(0f, -0.65f, 0f, -0.65f)
+                                : new Vector4(info.DiffuseScroll.x, info.DiffuseScroll.y, info.AlphaScroll.x, info.AlphaScroll.y);
+                            spMat.SetVector("_ScrollSpeed", scroll);
                         }
                         if (shaderLow.Contains("alphatest"))
                         {
                             spMat.SetFloat("_Cutoff", info.Cutoff > 0f ? info.Cutoff : 0.35f);
-                            spMat.SetFloat("_ZWrite", 1f);
+                            bool noDepth = shaderLow.Contains("nodepth");
+                            spMat.SetFloat("_ZWrite", noDepth ? 0f : 1f);
+                            spMat.SetFloat("_Cull", shaderLow.Contains("nocull") ? 0f : 2f);
                             spMat.renderQueue = 2450;
                         }
                         bool useAmb = !shaderLow.Contains("noambient");
                         spMat.SetFloat("_UseAmbient", useAmb ? 1f : 0f);
-                        if (useAmb) _ambientMaterials.Add(spMat);
+                        if (useAmb) outAmbientMaterials?.Add(spMat);
+                        if (info.RenderQueue > 0) spMat.renderQueue = info.RenderQueue;
                         spMat.name = matName;
-                        _stageMaterials.Add(spMat);
+                        outAllMaterials.Add(spMat);
                         rebuilt[i] = spMat;
                         continue;
                     }
 
-                    // 7. Stage Mirror & Standard Stage Opaque (vertex color + Cutt BgBL ambient)
+                    // 9. Stage Mirror, StageNeonLight, StageMirrorBall, StageCubemap, StageSubTexAdditive, and Standard StageOpaque
                     bool isMirror = shaderLow.Contains("mirrorreflection") || matLow.EndsWith("_mirror", StringComparison.Ordinal);
-                    Texture2D opTex = MatchStageTexture(textures, orig, info, matName);
+                    bool isNeonLight = shaderLow.Contains("neonlight");
+                    Texture2D opTex = (isMirror || isNeonLight)
+                        ? null
+                        : MatchStageTexture(textures, orig, info, matName);
                     Material opMat;
                     if (_shStageOpaque != null)
                     {
@@ -875,28 +1193,72 @@ namespace CGSSViewer.App
                             opMat.SetVector("_UVAdjust", info.UvAdjust);
                             opMat.SetVector("_ScrollSpeed", info.DiffuseScroll);
                         }
+
+                        if (shaderLow.Contains("novcolor"))
+                            opMat.SetFloat("_UseVertexColor", 0f);
+
+                        if (isNeonLight)
+                        {
+                            opMat.SetFloat("_NeonMode", 1f);
+                            opMat.SetColor("_Color", info.HasBaseColor ? info.BaseColor : Color.white);
+                            opMat.SetColor("_BrightColor", info.HasBrightColor ? info.BrightColor : Color.white);
+                            opMat.SetFloat("_ColorPower", info.HasColorPower ? info.ColorPower : 1f);
+                        }
+
+                        // StageSubTexAdditive / StageSubTexAdditiveNoAmbient: opaque _MainTex + UV1/UV2 _SubTexture * _MulColor0 * _ColorPower
+                        if (isSubTexAdditive && !string.IsNullOrEmpty(info.SubTexName))
+                        {
+                            var subTex = ExactStageTexture(textures, info.SubTexName);
+                            if (subTex != null)
+                            {
+                                opMat.SetTexture("_SubTexture", subTex);
+                                opMat.SetTextureScale("_SubTexture", info.SubTexScale);
+                                opMat.SetTextureOffset("_SubTexture", info.SubTexOffset);
+                                opMat.SetFloat("_HasSubTex", 1f);
+                                bool useUv2 = info.UseUv2 > 0.5f || kwLow.Contains("use_subtex_uv2");
+                                opMat.SetFloat("_UseUV2", useUv2 ? 1f : 0f);
+                                Color subC = info.HasMulColor0 ? info.MulColor0 : Color.white;
+                                float subP = info.HasColorPower ? info.ColorPower : 1f;
+                                opMat.SetColor("_SubColor", new Color(subC.r * subP, subC.g * subP, subC.b * subP, 1f));
+                            }
+                        }
+
+                        // StageMirrorBall / StageMirrorBallShine / StageCubemap sphere-map reflection
+                        if (shaderLow.Contains("mirrorball"))
+                        {
+                            var disco = ExactStageTexture(textures, info.DiscoTexName) ?? fallbackEnvTex;
+                            if (disco != null)
+                            {
+                                opMat.SetTexture("_DiscoTex", disco);
+                                opMat.SetFloat("_HasDiscoTex", 1f);
+                                opMat.SetFloat("_DiscoBias", Mathf.Max(0.2f, info.DiscoBias));
+                                opMat.SetFloat("_DiscoBlend", 1f);
+                            }
+                        }
+                        else if (shaderLow.Contains("stagecubemap") && fallbackEnvTex != null)
+                        {
+                            opMat.SetTexture("_DiscoTex", fallbackEnvTex);
+                            opMat.SetFloat("_HasDiscoTex", 1f);
+                            opMat.SetFloat("_DiscoBias", 1f);
+                            opMat.SetFloat("_DiscoBlend", info.HasCubemapBlend ? Mathf.Clamp01(info.CubemapBlendAlpha) : 0.15f);
+                        }
+
                         // StageDefault / StageDefaultNoAmbient have NO _Color uniform in Cygames GLSL
                         // (Unity leaves unused _Color=(0.5,0.5,0.5) in m_SavedProperties).
-                        // StageDefaultUVColorNoAmbient uses _MulColor0 (driven by MovieColor* tracks).
                         Color c = isMirror
                             ? new Color(0.18f, 0.20f, 0.26f, 1f)
-                            : (info.HasMulColor0 ? info.MulColor0 : Color.white);
-                        opMat.SetColor("_Color", c);
+                            : (isNeonLight
+                                ? (info.HasBaseColor ? info.BaseColor : Color.white)
+                                : (info.HasPropsColor
+                                    ? info.PropsColor
+                                    : (!isSubTexAdditive && info.HasMulColor0 ? info.MulColor0 : Color.white)));
+                        if (!isNeonLight) opMat.SetColor("_Color", c);
                         if (info.RenderQueue > 0) opMat.renderQueue = info.RenderQueue;
-                        bool useAmb = !isMirror && !shaderLow.Contains("noambient");
+                        bool useAmb = !isMirror && !isNeonLight && !shaderLow.Contains("noambient");
                         opMat.SetFloat("_UseAmbient", useAmb ? 1f : 0f);
-                        if (useAmb) _ambientMaterials.Add(opMat);
+                        if (useAmb) outAmbientMaterials?.Add(opMat);
 
-                        string color1Track = ResolveColor1TrackName(matLow, rendererLow);
-                        if (color1Track != null)
-                        {
-                            _color1Bindings.Add(new Color1Binding
-                            {
-                                Material = opMat,
-                                TrackName = color1Track,
-                                BaseColor = c,
-                            });
-                        }
+                        onOpaqueBound?.Invoke(opMat, matLow, rendererLow, c);
                     }
                     else
                     {
@@ -904,13 +1266,15 @@ namespace CGSSViewer.App
                     }
 
                     opMat.name = matName;
-                    _stageMaterials.Add(opMat);
+                    outAllMaterials.Add(opMat);
                     rebuilt[i] = opMat;
                 }
 
                 renderer.sharedMaterials = rebuilt;
                 if (hideRenderer) renderer.enabled = false;
             }
+
+            return remappedRenderers;
         }
 
         static string ResolveWashTrackName(string matLow, string rendererLow)

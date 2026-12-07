@@ -19,6 +19,7 @@ namespace CGSSViewer.App
         static Shader _cheek;
         static Shader _transparent;
         static Shader _additive;
+        static Shader _stageSplitAlpha;
 
         struct LocatorPose
         {
@@ -72,10 +73,12 @@ namespace CGSSViewer.App
             _cheek ??= Resources.Load<Shader>("CGSSCheek");
             _transparent ??= Resources.Load<Shader>("CGSSTransparent");
             _additive ??= Resources.Load<Shader>("CGSSAdditive");
+            _stageSplitAlpha ??= Resources.Load<Shader>("CGSSStageSplitAlpha");
             if (_opaque == null) _opaque = Shader.Find("CGSS/Opaque") ?? Shader.Find(CgssShaders.UnlitOpaque);
             if (_cheek == null) _cheek = Shader.Find("CGSS/Cheek") ?? _transparent;
             if (_transparent == null) _transparent = Shader.Find("CGSS/Transparent") ?? Shader.Find(CgssShaders.UnlitTransparent);
             if (_additive == null) _additive = Shader.Find("CGSS/Additive") ?? _transparent;
+            if (_stageSplitAlpha == null) _stageSplitAlpha = Shader.Find("CGSS/StageSplitAlpha") ?? _transparent;
         }
 
         public static Material NewMaterial(Texture texture, bool transparent = false)
@@ -628,6 +631,7 @@ namespace CGSSViewer.App
 
             string combinedLow = NameOf(renderer, origMat).ToLowerInvariant();
             string shaderLow = (info.ShaderName ?? "").ToLowerInvariant();
+            string kwLow = (info.ShaderKeywords ?? "").ToLowerInvariant();
 
             // 1. Cygames Transparent2Tex / Transparent2TexRich split-alpha cheek blush (cheek_C + cheek_A)
             if (combinedLow.Contains("cheek") || shaderLow.Contains("transparent2tex"))
@@ -659,7 +663,40 @@ namespace CGSSViewer.App
                 return cheekMat;
             }
 
-            // 2. Explicit glass / translucent parts
+            // 2. Additive CharaTexDistortion aura/wave overlays (_BLENDMODE_ADDITIVE / _BLENDMODE_SOFT_ADDITIVE)
+            if (shaderLow.Contains("charatexdistortion") &&
+                (kwLow.Contains("blendmode_additive") || kwLow.Contains("blendmode_soft_additive")))
+            {
+                Texture auraTex = FindExact(textures, info.MainTexName) ?? PickTexture(renderer, origMat, textures);
+                var addMat = new Material(_additive) { mainTexture = auraTex };
+                if (info.Name != null && addMat.HasProperty("_Color"))
+                    addMat.SetColor("_Color", info.Tint);
+                if (kwLow.Contains("soft_additive"))
+                {
+                    addMat.SetFloat("_SrcBlend", 4f);
+                    addMat.SetFloat("_DstBlend", 1f);
+                }
+                bucket.Add(addMat);
+                return addMat;
+            }
+
+            // 3. Alpha-blended CharaTexScroll ribbons (_ALPHABLEND_ON)
+            if (shaderLow.Contains("charatexscroll") && (kwLow.Contains("alphablend_on") || info.StdDstBlend > 5f))
+            {
+                Texture scrTex = FindExact(textures, info.MainTexName) ?? PickTexture(renderer, origMat, textures);
+                var scrMat = new Material(_stageSplitAlpha ?? _transparent) { mainTexture = scrTex };
+                if (info.Name != null)
+                {
+                    if (scrMat.HasProperty("_Color")) scrMat.SetColor("_Color", info.Tint);
+                    if (scrMat.HasProperty("_ScrollSpeed"))
+                        scrMat.SetVector("_ScrollSpeed", new Vector4(info.CharaScroll.x, info.CharaScroll.y, 0f, 0f));
+                    if (scrMat.HasProperty("_UseAmbient")) scrMat.SetFloat("_UseAmbient", 0f);
+                }
+                bucket.Add(scrMat);
+                return scrMat;
+            }
+
+            // 4. Explicit glass / translucent parts
             if (combinedLow.Contains("glass") || combinedLow.Contains("_alpha"))
             {
                 Texture glassTex = FindExact(textures, info.MainTexName) ?? PickTexture(renderer, origMat, textures);
@@ -732,9 +769,12 @@ namespace CGSSViewer.App
             }
 
             bool isMayu = combinedLow.Contains("mayu") || shaderLow.Contains("mayu");
+            // CharaTexAnim, CharaTexColorBlend, CharaTexDistortion, CharaTexLuminous, CharaTexScroll have NO Outline pass in Cygames GLSL!
+            bool isCharaTexSpecial = shaderLow.Contains("charatex");
             bool isExplicitSdOrUnlit = isMayu
                 || shaderLow.Contains("unlit")
-                || (!string.IsNullOrEmpty(shaderLow) && !shaderLow.Contains("rich") && shaderLow.Contains("charadefault"));
+                || (!string.IsNullOrEmpty(shaderLow) && !shaderLow.Contains("rich") && shaderLow.Contains("charadefault"))
+                || (isCharaTexSpecial && !kwLow.Contains("enable_rich") && (!info.HasCharaIsRich || info.CharaIsRich < 0.5f) && !shaderLow.Contains("charatexdistortion"));
 
             var mesh = MeshOf(renderer);
             bool hasBakedColors = mesh == null || !mesh.isReadable || mesh.colors32.Length > 0;
@@ -742,7 +782,7 @@ namespace CGSSViewer.App
             if (material.HasProperty("_IsRich"))
                 material.SetFloat("_IsRich", isExplicitSdOrUnlit ? 0f : 1f);
 
-            if (isMayu || shaderLow.Contains("nooutline") || shaderLow.Contains("unlit") || !hasBakedColors)
+            if (isMayu || isCharaTexSpecial || shaderLow.Contains("nooutline") || shaderLow.Contains("unlit") || !hasBakedColors)
             {
                 if (material.HasProperty("_OutlineWidth")) material.SetFloat("_OutlineWidth", 0f);
                 if (material.HasProperty("_DefaultRimMask")) material.SetFloat("_DefaultRimMask", 0f);

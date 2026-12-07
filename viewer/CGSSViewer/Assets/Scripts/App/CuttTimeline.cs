@@ -26,6 +26,7 @@ namespace CGSSViewer.App
         {
             public string Name;
             public string ShaderName;
+            public string ShaderKeywords;
             public string MainTexName;
             public Vector2 MainTexScale;
             public Vector2 MainTexOffset;
@@ -36,19 +37,54 @@ namespace CGSSViewer.App
             public string FilterTexName;
             public Vector2 FilterTexScale;
             public Vector2 FilterTexOffset;
+            public string SubTexName;
+            public Vector2 SubTexScale;
+            public Vector2 SubTexOffset;
+            public string DiscoTexName;
+            public string NoiseTexName;
+            public Vector2 NoiseTexScale;
+            public Vector2 NoiseTexOffset;
+            public string BumpMapName;
+            public string ColorMapSeaName;
+            public string CtrlTexName;
+            public Vector2 CtrlTexScale;
+            public Vector2 CtrlTexOffset;
+            public string TileRName;
+            public Vector2 TileRScale;
+            public Vector2 TileROffset;
+            public string TileGName;
+            public Vector2 TileGScale;
+            public Vector2 TileGOffset;
+            public string TileBName;
+            public Vector2 TileBScale;
+            public Vector2 TileBOffset;
             public Color Tint;
             public Color MulColor0;
             public Color MulColor1;
             public bool HasMulColor0;
             public bool HasMulColor1;
+            public Color BaseColor;
+            public bool HasBaseColor;
+            public Color BrightColor;
+            public bool HasBrightColor;
+            public Color PropsColor;
+            public bool HasPropsColor;
+            public Color UnderSeaColor;
+            public bool HasUnderSeaColor;
+            public Color ReflColor;
+            public bool HasReflColor;
             public Color SpecColor;
             public Color RimColor;
             public Color RimColorMulti;
             public Vector4 UvAdjust;
             public Vector4 DiffuseScroll;
             public Vector4 AlphaScroll;
+            public Vector4 WaveSpeed;
+            public Vector4 CharaScroll;
+            public Vector2 NoiseSpeed;
             public float ColorPower;
             public bool HasColorPower;
+            public float ColorPowerMultiply;
             public float MonitorColorPower;
             public bool HasMonitorColorPower;
             public float Cutoff;
@@ -62,11 +98,23 @@ namespace CGSSViewer.App
             public float RimSpecRate;
             public float EnvRate;
             public float EnvBias;
+            public float DiscoBias;
+            public float CubemapBlendAlpha;
+            public bool HasCubemapBlend;
+            public float UseUv2;
+            public float WaveScale;
+            public float ReflectionBias;
+            public float CharaIsRich;
+            public bool HasCharaIsRich;
             public float OutlineZOffset;
             public Vector4 OutlineParam;
             public float BlendSrc;
             public float BlendDst;
             public bool HasBlendMode;
+            public float StdMode;
+            public float StdSrcBlend;
+            public float StdDstBlend;
+            public float StdZWrite;
             public int RenderQueue;
         }
 
@@ -112,6 +160,7 @@ namespace CGSSViewer.App
             public Vector3 CyalumeOffset;
             public bool IsRoundCyalume;
             public bool HasCyalumeController;
+            public List<string> StageObjectNames;
         }
 
         public struct MonitorKey
@@ -697,11 +746,23 @@ namespace CGSSViewer.App
 
                 var texNames = new Dictionary<long, string>();
                 var shaderNames = new Dictionary<long, string>();
+                var goNames = new Dictionary<long, string>();
+                var stageObjPids = new List<long>();
 
                 foreach (var obj in sf.Objects)
                 {
                     int cid = sf.ClassIdOf(obj.TypeId);
-                    if (cid == SerializedFile.ClassTexture2D && sf.TryReadTexture(bytes, obj, out var ti) && !string.IsNullOrEmpty(ti.Name))
+                    if (cid == 1)
+                    {
+                        var tree = sf.TypeTreeOf(obj.TypeId);
+                        if (tree != null)
+                        {
+                            var d = ReadDynamicObject(bytes, obj.Offset, obj.Offset + obj.Size, tree);
+                            string gName = GetString(d, "m_Name");
+                            if (!string.IsNullOrEmpty(gName)) goNames[obj.PathId] = gName;
+                        }
+                    }
+                    else if (cid == SerializedFile.ClassTexture2D && sf.TryReadTexture(bytes, obj, out var ti) && !string.IsNullOrEmpty(ti.Name))
                     {
                         texNames[obj.PathId] = ti.Name;
                     }
@@ -731,7 +792,11 @@ namespace CGSSViewer.App
                                 {
                                     int fid = GetInt(ptr, "m_FileID");
                                     long pid = GetLong(ptr, "m_PathID");
-                                    if (fid != 0 && pid != 0)
+                                    if (fid == 0 && pid != 0)
+                                    {
+                                        stageObjPids.Add(pid);
+                                    }
+                                    else if (fid != 0 && pid != 0)
                                     {
                                         // Round stage cyalume prefabs in 3d_stage_common(_hq)
                                         if (pid == -9082111803995568090L || pid == -7624714859584669747L)
@@ -750,6 +815,25 @@ namespace CGSSViewer.App
                     }
                 }
 
+                if (stageObjPids.Count > 0)
+                {
+                    sceneInfo.StageObjectNames ??= new List<string>();
+                    foreach (long pid in stageObjPids)
+                    {
+                        if (!goNames.TryGetValue(pid, out string gName)) continue;
+                        string low = gName.ToLowerInvariant();
+                        if (low.Contains("cyalume"))
+                        {
+                            sceneInfo.HasCyalumeController = true;
+                            if (low.Contains("_r_") || low.EndsWith("_r", StringComparison.Ordinal))
+                                sceneInfo.IsRoundCyalume = true;
+                            continue;
+                        }
+                        if (!sceneInfo.StageObjectNames.Contains(gName))
+                            sceneInfo.StageObjectNames.Add(gName);
+                    }
+                }
+
                 foreach (var obj in sf.Objects)
                 {
                     if (sf.ClassIdOf(obj.TypeId) != 21) continue;
@@ -764,19 +848,39 @@ namespace CGSSViewer.App
                     var info = new StageMatInfo
                     {
                         Name = matName,
+                        ShaderKeywords = ReadShaderKeywords(d),
                         RenderQueue = GetInt(d, "m_CustomRenderQueue", -1),
                         MainTexScale = Vector2.one,
                         MainTexOffset = Vector2.zero,
                         FilterTexScale = Vector2.one,
                         FilterTexOffset = Vector2.zero,
+                        SubTexScale = Vector2.one,
+                        SubTexOffset = Vector2.zero,
+                        NoiseTexScale = Vector2.one,
+                        NoiseTexOffset = Vector2.zero,
+                        CtrlTexScale = Vector2.one,
+                        CtrlTexOffset = Vector2.zero,
+                        TileRScale = Vector2.one,
+                        TileROffset = Vector2.zero,
+                        TileGScale = Vector2.one,
+                        TileGOffset = Vector2.zero,
+                        TileBScale = Vector2.one,
+                        TileBOffset = Vector2.zero,
                         Tint = Color.white,
                         MulColor0 = Color.white,
                         MulColor1 = Color.white,
+                        BaseColor = Color.white,
+                        BrightColor = Color.white,
+                        PropsColor = Color.white,
+                        UnderSeaColor = new Color(0.08f, 0.34f, 0.56f, 1f),
+                        ReflColor = new Color(0.58f, 0.82f, 0.98f, 1f),
                         SpecColor = Color.white,
                         RimColor = Color.white,
                         RimColorMulti = Color.white,
                         UvAdjust = new Vector4(1f, 1f, 0f, 0f),
+                        WaveSpeed = new Vector4(1.2f, 0.8f, -0.9f, -1.1f),
                         ColorPower = 1f,
+                        ColorPowerMultiply = 1f,
                         MonitorColorPower = 1f,
                         Cutoff = -1f,
                         SpecPower = 32f,
@@ -788,10 +892,16 @@ namespace CGSSViewer.App
                         RimSpecRate = 0f,
                         EnvRate = 0.5f,
                         EnvBias = 1.5f,
+                        DiscoBias = 1f,
+                        WaveScale = 0.06f,
+                        ReflectionBias = 0.35f,
                         OutlineZOffset = 0.0015f,
                         OutlineParam = new Vector4(0.7f, 0.65f, 0f, 0f),
                         BlendSrc = 1f,
                         BlendDst = 0f,
+                        StdSrcBlend = 1f,
+                        StdDstBlend = 0f,
+                        StdZWrite = 1f,
                     };
 
                     if (d.TryGetValue("m_Shader", out object shObj) && shObj is Dictionary<string, object> shDict)
@@ -814,15 +924,49 @@ namespace CGSSViewer.App
 
                                 Vector2 scale = GetVec2(env, "m_Scale", Vector2.one);
                                 Vector2 offset = GetVec2(env, "m_Offset", Vector2.zero);
-                                if (prop == "_MainTex" || prop == "_BaseMap" || prop == "_diffuseTex")
+                                switch (prop)
                                 {
-                                    info.MainTexScale = scale;
-                                    info.MainTexOffset = offset;
-                                }
-                                else if (prop == "_FilterTex")
-                                {
-                                    info.FilterTexScale = scale;
-                                    info.FilterTexOffset = offset;
+                                    case "_MainTex":
+                                    case "_BaseMap":
+                                    case "_diffuseTex":
+                                    case "_Diffuse":
+                                    case "_SurfTex":
+                                        info.MainTexScale = scale;
+                                        info.MainTexOffset = offset;
+                                        break;
+                                    case "_FilterTex":
+                                        info.FilterTexScale = scale;
+                                        info.FilterTexOffset = offset;
+                                        break;
+                                    case "_SubTexture":
+                                    case "_SubTex":
+                                        info.SubTexScale = scale;
+                                        info.SubTexOffset = offset;
+                                        break;
+                                    case "_NoiseTex":
+                                        info.NoiseTexScale = scale;
+                                        info.NoiseTexOffset = offset;
+                                        break;
+                                    case "_CtrlTex":
+                                    case "_SplatMap":
+                                        info.CtrlTexScale = scale;
+                                        info.CtrlTexOffset = offset;
+                                        break;
+                                    case "_TileTexR":
+                                    case "_ChannelR":
+                                        info.TileRScale = scale;
+                                        info.TileROffset = offset;
+                                        break;
+                                    case "_TileTexG":
+                                    case "_ChannelG":
+                                        info.TileGScale = scale;
+                                        info.TileGOffset = offset;
+                                        break;
+                                    case "_TileTexB":
+                                    case "_ChannelB":
+                                        info.TileBScale = scale;
+                                        info.TileBOffset = offset;
+                                        break;
                                 }
 
                                 if (env.TryGetValue("m_Texture", out object tPtr) && tPtr is Dictionary<string, object> ptrDict)
@@ -835,13 +979,18 @@ namespace CGSSViewer.App
                                             case "_MainTex":
                                             case "_BaseMap":
                                             case "_diffuseTex":
+                                            case "_Diffuse":
+                                            case "_SurfTex":
                                                 if (string.IsNullOrEmpty(info.MainTexName) || prop == "_MainTex")
                                                     info.MainTexName = tName;
                                                 break;
                                             case "_MainTexAlpha":
                                             case "_AlphaTex":
                                             case "_alphaTex":
-                                                info.AlphaTexName = tName;
+                                            case "_Alpha":
+                                            case "_MaskTex":
+                                                if (string.IsNullOrEmpty(info.AlphaTexName) || prop == "_MainTexAlpha")
+                                                    info.AlphaTexName = tName;
                                                 break;
                                             case "_ControlMap":
                                                 info.ControlMapName = tName;
@@ -854,6 +1003,39 @@ namespace CGSSViewer.App
                                                 break;
                                             case "_FilterTex":
                                                 info.FilterTexName = tName;
+                                                break;
+                                            case "_SubTexture":
+                                            case "_SubTex":
+                                                info.SubTexName = tName;
+                                                break;
+                                            case "_DiscoTex":
+                                                info.DiscoTexName = tName;
+                                                break;
+                                            case "_NoiseTex":
+                                                info.NoiseTexName = tName;
+                                                break;
+                                            case "_BumpMap":
+                                                info.BumpMapName = tName;
+                                                break;
+                                            case "_ColorMapSea":
+                                            case "_ColorMap":
+                                                info.ColorMapSeaName = tName;
+                                                break;
+                                            case "_CtrlTex":
+                                            case "_SplatMap":
+                                                info.CtrlTexName = tName;
+                                                break;
+                                            case "_TileTexR":
+                                            case "_ChannelR":
+                                                info.TileRName = tName;
+                                                break;
+                                            case "_TileTexG":
+                                            case "_ChannelG":
+                                                info.TileGName = tName;
+                                                break;
+                                            case "_TileTexB":
+                                            case "_ChannelB":
+                                                info.TileBName = tName;
                                                 break;
                                         }
                                     }
@@ -923,6 +1105,48 @@ namespace CGSSViewer.App
                                         info.BlendDst = val;
                                         info.HasBlendMode = true;
                                         break;
+                                    case "_ColorPowerMultiply":
+                                        info.ColorPowerMultiply = val;
+                                        break;
+                                    case "_NoiseSpeedU":
+                                        info.NoiseSpeed.x = val;
+                                        break;
+                                    case "_NoiseSpeedV":
+                                        info.NoiseSpeed.y = val;
+                                        break;
+                                    case "_Bias":
+                                        info.DiscoBias = val;
+                                        break;
+                                    case "_CubemapBlendAlpha":
+                                        info.CubemapBlendAlpha = val;
+                                        info.HasCubemapBlend = true;
+                                        break;
+                                    case "_UseUV2":
+                                        info.UseUv2 = val;
+                                        break;
+                                    case "_WaveScale":
+                                        info.WaveScale = val;
+                                        break;
+                                    case "_ReflectionBias":
+                                        info.ReflectionBias = val;
+                                        break;
+                                    case "_bRich":
+                                    case "_isRich":
+                                        info.CharaIsRich = val;
+                                        info.HasCharaIsRich = true;
+                                        break;
+                                    case "_Mode":
+                                        info.StdMode = val;
+                                        break;
+                                    case "_SrcBlend":
+                                        info.StdSrcBlend = val;
+                                        break;
+                                    case "_DstBlend":
+                                        info.StdDstBlend = val;
+                                        break;
+                                    case "_ZWrite":
+                                        info.StdZWrite = val;
+                                        break;
                                 }
                             }
                         }
@@ -973,6 +1197,34 @@ namespace CGSSViewer.App
                                         break;
                                     case "_outlineParam":
                                         info.OutlineParam = new Vector4(c.r, c.g, c.b, c.a);
+                                        break;
+                                    case "_BaseColor":
+                                        info.BaseColor = c;
+                                        info.HasBaseColor = true;
+                                        break;
+                                    case "_BrightColor":
+                                        info.BrightColor = c;
+                                        info.HasBrightColor = true;
+                                        break;
+                                    case "_PropsColor":
+                                        info.PropsColor = c;
+                                        info.HasPropsColor = true;
+                                        break;
+                                    case "_UnderSeaColor":
+                                        info.UnderSeaColor = c;
+                                        info.HasUnderSeaColor = true;
+                                        break;
+                                    case "_ReflColor":
+                                        info.ReflColor = c;
+                                        info.HasReflColor = true;
+                                        break;
+                                    case "WaveSpeed":
+                                        info.WaveSpeed = new Vector4(c.r, c.g, c.b, c.a);
+                                        break;
+                                    case "scrollSpeed":
+                                    case "_scroll":
+                                        if (info.CharaScroll.sqrMagnitude < 1e-6f || prop == "scrollSpeed")
+                                            info.CharaScroll = new Vector4(c.r, c.g, c.b, c.a);
                                         break;
                                 }
                             }
@@ -1039,6 +1291,20 @@ namespace CGSSViewer.App
                 }
             }
             return res;
+        }
+
+        static string ReadShaderKeywords(Dictionary<string, object> matDict)
+        {
+            if (matDict == null) return "";
+            if (matDict.TryGetValue("m_ShaderKeywords", out object kwObj))
+            {
+                if (kwObj is string s) return s;
+                if (kwObj is List<object> list)
+                    return string.Join(" ", list);
+            }
+            if (matDict.TryGetValue("m_ValidKeywords", out object vkObj) && vkObj is List<object> vlist)
+                return string.Join(" ", vlist);
+            return "";
         }
 
         static bool HasField(SerializedFile.TypeNode[] tree, string name)

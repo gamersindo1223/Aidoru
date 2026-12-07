@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using CGSSViewer.Assets;
+using CGSSViewer.Generated;
 using UnityEngine;
 
 namespace CGSSViewer.App
@@ -142,6 +143,17 @@ namespace CGSSViewer.App
                     return;
                 }
 
+                Dictionary<string, CuttTimeline.StageMatInfo> matInfos;
+                try
+                {
+                    matInfos = CuttTimeline.ReadStageMaterials(_host.ReadPlainUnityFs(bundle));
+                }
+                catch (Exception)
+                {
+                    matInfos = new Dictionary<string, CuttTimeline.StageMatInfo>(StringComparer.OrdinalIgnoreCase);
+                }
+                Texture2D envTex = ResolveCommonEnvTex();
+
                 var primaryPrefab = Primary(parts, bundle);
                 GameObject primary = null;
                 int renderers = 0;
@@ -151,13 +163,13 @@ namespace CGSSViewer.App
                     instance.name = prefab.name;
                     SetLayer(instance, Layer);
                     _instances.Add(instance);
-                    renderers += Dress(instance, textures);
+                    renderers += LiveStage.RemapSceneGeometry(instance, textures, matInfos, envTex, _materials);
                     if (prefab == primaryPrefab) primary = instance;
                 }
 
-                // Frame the room itself, not its sky dome: the outdoor parts are
-                // a hundred times the room's size and would shrink it to a dot.
-                Frame(CharacterBuilder.WorldBounds(primary ?? _instances[0]));
+                // Frame interior room shells from inside the room opening; frame props by tight bounds.
+                bool isLocation = bundle.StartsWith("sector3d_location_", StringComparison.Ordinal);
+                Frame(CharacterBuilder.WorldBounds(primary ?? _instances[0]), isLocation);
 
                 _status = $"{Label(bundle)} · {parts.Count} prefab(s) · {renderers} renderer(s) · " +
                           $"{textures.Count} texture(s)";
@@ -214,7 +226,7 @@ namespace CGSSViewer.App
             float wheel = Input.mouseScrollDelta.y;
             if (!overList && Mathf.Abs(wheel) > 0.01f)
             {
-                _distance = Mathf.Clamp(_distance * (1f - wheel * 0.12f), _fit * 0.25f, _fit * 4f);
+                _distance = Mathf.Clamp(_distance * (1f - wheel * 0.12f), _fit * 0.15f, _fit * 4f);
                 PlaceCamera();
             }
         }
@@ -474,92 +486,39 @@ namespace CGSSViewer.App
             foreach (Transform child in go.transform) SetLayer(child.gameObject, layer);
         }
 
-        /// <summary>Rebuilds every mesh material of <paramref name="root"/>; returns the renderer count.</summary>
-        int Dress(GameObject root, IReadOnlyList<Texture2D> textures)
+        Texture2D ResolveCommonEnvTex()
         {
-            int count = 0;
-            foreach (var renderer in root.GetComponentsInChildren<MeshRenderer>(true))
+            foreach (string common in new[]
             {
-                Dress(renderer, textures);
-                count++;
-            }
-            foreach (var renderer in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                CgssBundles.StagePrefix + "common_hq" + CgssBundles.Unity3dExt,
+                CgssBundles.StagePrefix + "common" + CgssBundles.Unity3dExt,
+            })
             {
-                Dress(renderer, textures);
-                count++;
+                if (!_index.TryGet(common, out var info) || !info.Present) continue;
+                try
+                {
+                    var found = _host.Textures(common).FirstOrDefault(t =>
+                        t != null && t.name.IndexOf("env_common", StringComparison.OrdinalIgnoreCase) >= 0);
+                    if (found != null) return found;
+                }
+                catch (Exception) { }
             }
-            return count;
+            return null;
         }
 
-        void Dress(Renderer renderer, IReadOnlyList<Texture2D> textures)
+        void Frame(Bounds bounds, bool isLocation = false)
         {
-            var source = renderer.sharedMaterials;
-            if (source == null || source.Length == 0)
+            if (isLocation)
             {
-                renderer.sharedMaterial = Rebuild(null, textures);
+                _pivot = new Vector3(0f, 1.45f, -1.2f);
+                _fit = 8.5f;
+                _distance = 7.2f;
+                _yaw = 180f;
+                _pitch = 9f;
+                PlaceCamera();
                 return;
             }
 
-            var rebuilt = new Material[source.Length];
-            for (int i = 0; i < source.Length; i++) rebuilt[i] = Rebuild(source[i], textures);
-            renderer.sharedMaterials = rebuilt;
-        }
-
-        Material Rebuild(Material source, IReadOnlyList<Texture2D> textures)
-        {
-            var material = CharacterBuilder.NewMaterial(ChooseTexture(source, textures), IsTransparent(source));
-            material.name = source != null ? source.name : "room";
-            _materials.Add(material);
-            return material;
-        }
-
-        /// <summary>
-        /// The texture the source material itself points at, or the largest one
-        /// in the bundle when it has none (mirrors and lights do not).
-        /// </summary>
-        static Texture ChooseTexture(Material source, IReadOnlyList<Texture2D> textures)
-        {
-            Texture2D own = null;
-            if (source != null)
-            {
-                own = source.mainTexture as Texture2D;
-                if (own == null)
-                {
-                    foreach (string property in source.GetTexturePropertyNames())
-                    {
-                        own = source.GetTexture(property) as Texture2D;
-                        if (own != null) break;
-                    }
-                }
-            }
-
-            if (own != null)
-            {
-                // BundleHost's decoded copy wins when it has the same name.
-                foreach (var texture in textures)
-                    if (texture != null && texture.name == own.name) return texture;
-                return own;
-            }
-
-            Texture2D largest = null;
-            foreach (var texture in textures)
-                if (texture != null &&
-                    (largest == null || (long)texture.width * texture.height >
-                                        (long)largest.width * largest.height))
-                    largest = texture;
-            return largest;
-        }
-
-        static bool IsTransparent(Material source)
-        {
-            if (source == null) return false;
-            string name = source.name.ToLowerInvariant();
-            return name.Contains("alp") || name.Contains("shadow") ||
-                   name.Contains("glass") || name.Contains("trans");
-        }
-
-        void Frame(Bounds bounds)
-        {
             _pivot = bounds.center;
             float radius = Mathf.Max(bounds.extents.magnitude, 0.02f);
 
@@ -567,8 +526,8 @@ namespace CGSSViewer.App
             float halfFov = _camera.fieldOfView * 0.5f * Mathf.Deg2Rad;
             _fit = radius / Mathf.Sin(halfFov) * 1.05f;
             _distance = _fit;
-            _yaw = 135f;                                // three-quarter view
-            _pitch = 15f;
+            _yaw = 145f;                                // three-quarter view
+            _pitch = 16f;
             PlaceCamera();
         }
 
