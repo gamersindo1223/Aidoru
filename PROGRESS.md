@@ -214,3 +214,20 @@
    - Added vertex-color + `BgBL` ambient `CGSS/StageOpaque`, LED dot-matrix reticulated `CGSS/StageMonitor` (`_FilterTex` + `m_Scale` + `_MonitorColorPower`), `Blend DstColor Zero` `CGSS/StageMultiply` stage shadows, `CGSS/StageSplitAlpha`, and dual-color `StageAddLight1`/`StageAddLightV` `CGSS/Additive`.
    - Stopped assigning fallback stage atlases to untextured `ParticleSystemRenderer`s (`light_01..05`), `StageVertexAlphaAdditiveUVNoAmbient` (`Light_001` / `Movie_D`), and UV monitor meshes (`movie_A`, `movie_B`, `movie_C`).
    - Extended `CuttTimeline` to merge `bgColor1List` (`BgBL`, `CharaCenter`, `CharaOther`), `bgColor2List` (`BgWashA..F`, `BgFootA`), and `monitorControlList` (`MonitorA`, `MonitorB`, `MonitorC` 1-based `dispID` switching across `uvmovie00..uvmovie15`) across all `LiveTimelineWorkSheet` objects in `3d_cutt_*.unity3d`, and bound all stage monitors in-place in `LiveEffects`.
+
+
+## 2026-12-07 — Authentic 3D Stadium Audience Cyalume, Stage Material/Movie Fixes & Song-Switch Playback Fix
+
+### What was done
+1. **Song-Switch Playback Freeze Fix (`ViewerApp.cs`, `LiveStage.cs`):**
+   - Root-caused the `00:00` freeze when switching between songs with different center idols (e.g. Song `1` -> Song `203` `ステップ！`): `StartSong` previously called `LoadIdol` before `_live.Stop()`, causing `Load()` to recursively re-enter `StartSong(oldSong)` and attach an `Animation` component that outer `StopDancers()` then scheduled for deferred `Object.Destroy(d.Anim)` in the same frame.
+   - Stopped `_liveEffects`, `_live`, and unit followers at the start of `StartSong` before `LoadIdol`, removed `Object.Destroy(d.Anim)` from `StopDancers()`, added `PlayableGraph` fallback for non-legacy clips, and drove `LiveStage.Time` deterministically in `Tick(float delta)` with explicit lockstep `SampleAllDancers(Time)` across all 5 dancers.
+2. **Exact Cygames Stage Shader Uniforms, Pillar `MovieColor*` Tracks & Multi-Sheet UV Movies (`LiveStage.cs`, `LiveEffects.cs`, `CuttTimeline.cs`, `CGSSStageOpaque.shader`):**
+   - Verified from `Cygames/3DLive/Stage/StageDefault` GLSL that `StageDefault` has no `_Color` uniform (Unity leaves an unused serialized `_Color=(0.5,0.5,0.5)` on materials like `mt_stg_3012_Default_A`/`_B`), and stopped multiplying non-`_MulColor0` stage materials by `info.Tint` — restoring full brightness on `3d_stage_3012_hq` and similar stages.
+   - Restricted `CGSS/StageMonitor` classification strictly to materials with no static `_MainTex` (`Movie_A`, `Movie_B`, `Movie_C`), keeping static-textured `StageDefaultUVColorNoAmbient` props (`Movie_F`, `Movie_G`, `Movie_H` candy-striped pillars on Stage `3012`) on `CGSS/StageOpaque` animated by `Cutt` `bgColor1List` tracks `MovieColorA..Z` (`half4 _Color` for HDR multipliers), and hiding unbound additive/crossfade overlays (`Movie_A_2`, `Movie_E`, `Movie_I`, `Movie_J`).
+   - Preserved `speed = 0.0` keyframes in `CuttTimeline.EvaluateMonitor` and added multi-sheet (`ImageCount > 1`, `tex_00`/`tex_01`) UV movie indexing in `LiveEffects` without distorting `8x8` cell row counts.
+3. **Full Import of Real CGSS 3D Stadium Audience Cyalume (`CGSSCyalume.shader`, `LiveEffects.cs`, `CuttTimeline.cs`, `BuildApp.cs`):**
+   - Removed the procedural `BuildCyalumeMesh` quads that floated at `Z = 7.8..10.2` in front of the idols during wide shots.
+   - Imported CGSS's actual 3D stadium audience cyalume prefabs (`pf_stg_cyalume_r_001_hq` / `pf_stg_cyalume_r_002_hq` for round stages, `2,432` vertices) from `3d_stage_common_hq.unity3d` / `3d_stage_common.unity3d` at each stage's `StageController._cyalumeOffsetPosition`, paired with each song's Rich pre-colored `3d_cyalume_m<id>_hq.unity3d` 16-frame wave texture sheets (`tx_stg_cyalume_m*`).
+   - Ported `Cygames/3DLive/Cyalume/CyalumeDefault_hq` to `CGSS/Cyalume` (`Blend OneMinusDstColor One` soft additive, 16-frame `_MainTex_ST` wave animation, and camera-to-stage hemisphere + `_AudienceZposMargin` culling so audience rows never occlude wide front shots while illuminating the entire stadium seating bowl on reverse/arena shots).
+

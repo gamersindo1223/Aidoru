@@ -77,6 +77,13 @@ namespace CGSSViewer.App
             public float Power;
         }
 
+        public struct StageSceneInfo
+        {
+            public Vector3 CyalumeOffset;
+            public bool IsRoundCyalume;
+            public bool HasCyalumeController;
+        }
+
         public struct MonitorKey
         {
             public int Frame;
@@ -84,6 +91,8 @@ namespace CGSSViewer.App
             public float Speed;
             public int PlayStartOffsetFrame;
             public float ColorPower;
+            public Vector2 Position;
+            public Vector2 Size;
         }
 
         public struct CurvePoint
@@ -293,7 +302,7 @@ namespace CGSSViewer.App
                 else break;
             }
             activeKey = chosen;
-            float speed = chosen.Speed > 0.01f ? chosen.Speed : 1f;
+            float speed = Mathf.Max(0f, chosen.Speed);
             float localFrames = Mathf.Max(0f, (frame - chosen.Frame) * speed + chosen.PlayStartOffsetFrame);
             clipTimeSeconds = localFrames / TargetFps;
             return true;
@@ -635,7 +644,11 @@ namespace CGSSViewer.App
         }
 
         public static Dictionary<string, StageMatInfo> ReadStageMaterials(byte[] plainUnityFs)
+            => ReadStageMaterials(plainUnityFs, out _);
+
+        public static Dictionary<string, StageMatInfo> ReadStageMaterials(byte[] plainUnityFs, out StageSceneInfo sceneInfo)
         {
+            sceneInfo = default;
             var map = new Dictionary<string, StageMatInfo>(StringComparer.OrdinalIgnoreCase);
             if (plainUnityFs == null) return map;
             var archive = BundleArchive.TryRead(plainUnityFs);
@@ -672,6 +685,36 @@ namespace CGSSViewer.App
                                 && pfd.TryGetValue("m_Name", out object sn) && sn is string sName && !string.IsNullOrEmpty(sName))
                             {
                                 shaderNames[obj.PathId] = sName;
+                            }
+                        }
+                    }
+                    else if (cid == 114)
+                    {
+                        var tree = sf.TypeTreeOf(obj.TypeId);
+                        if (tree != null && HasField(tree, "_cyalumeOffsetPosition"))
+                        {
+                            var d = ReadDynamicObject(bytes, obj.Offset, obj.Offset + obj.Size, tree);
+                            if (d != null)
+                            {
+                                sceneInfo.CyalumeOffset = GetVec3(d, "_cyalumeOffsetPosition");
+                                foreach (var ptr in GetObjectArray(d, "_stageObjects"))
+                                {
+                                    int fid = GetInt(ptr, "m_FileID");
+                                    long pid = GetLong(ptr, "m_PathID");
+                                    if (fid != 0 && pid != 0)
+                                    {
+                                        // Round stage cyalume prefabs in 3d_stage_common(_hq)
+                                        if (pid == -9082111803995568090L || pid == -7624714859584669747L)
+                                        {
+                                            sceneInfo.IsRoundCyalume = true;
+                                            sceneInfo.HasCyalumeController = true;
+                                        }
+                                        else if (pid == -1071259935860038828L || pid == -75560858876982913L)
+                                        {
+                                            sceneInfo.HasCyalumeController = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -985,6 +1028,8 @@ namespace CGSSViewer.App
                         Speed = GetFloat(kd, "speed", 1f),
                         PlayStartOffsetFrame = GetInt(kd, "playStartOffsetFrame", 0),
                         ColorPower = GetFloat(kd, "colorPower", 1f),
+                        Position = GetVec2(kd, "position", Vector2.zero),
+                        Size = GetVec2(kd, "size", Vector2.one),
                     });
                 }
                 if (keys.Count > 0) tl.MonitorTracks[trackName] = keys;

@@ -85,6 +85,8 @@ namespace CGSSViewer.App
         bool _wantRoom;
         string _wantSprite;
         string _wantUv;
+        string _switchSong;
+        float _captureWait = 0.8f;
         int _wantRoomAt;
         int _wantCardAt;
 
@@ -518,6 +520,10 @@ namespace CGSSViewer.App
                 return;
             }
 
+            _liveEffects?.Detach();
+            _live.Stop();
+            ClearUnitFollowers();
+
             if (_autoCast)
                 ApplySongLineupToUnit(song.Id);
 
@@ -540,10 +546,6 @@ namespace CGSSViewer.App
                 Debug.LogWarning("[live] no body to dance");
                 return;
             }
-
-            _liveEffects?.Detach();
-            _live.Stop();
-            ClearUnitFollowers();
 
             // Load 3D stage & Cutt camera timeline first so stand locators exist
             _live.LoadStage(song);
@@ -589,7 +591,7 @@ namespace CGSSViewer.App
                 if (_live.Songs[i].Id == song.Id) { _songAt = i; break; }
 
             if (_liveEffects != null && _live.StageRoot != null)
-                _liveEffects.Attach(_live.StageRoot, song.Id, song.MusicId, _live.Timeline);
+                _liveEffects.Attach(_live.StageRoot, song.Id, song.MusicId, _live.Timeline, _live.StageInfo);
 
             SyncLiveCharaLighting();
 
@@ -598,7 +600,12 @@ namespace CGSSViewer.App
 
             // Engage the authentic 60fps Cutt director camera automatically!
             _liveCam = _live.HasDirectorCamera;
-            if (!_liveCam)
+            if (_liveCam && _live.CameraPose(out Vector3 initPos, out Quaternion initRot, out float initFov))
+            {
+                _cam.transform.SetPositionAndRotation(initPos, initRot);
+                _cam.fieldOfView = initFov;
+            }
+            else if (!_liveCam)
             {
                 _cam.fieldOfView = 32f;
                 _pivot = new Vector3(0f, 1.05f, -0.4f);
@@ -644,6 +651,12 @@ namespace CGSSViewer.App
                     case "--acc": _wantAcc = Next(args, ref i); break;
                     case "--accs": _accsDir = Next(args, ref i); break;
                     case "--song": _wantSong = Next(args, ref i); break;
+                    case "--switch-song": _switchSong = Next(args, ref i); break;
+                    case "--wait":
+                        if (float.TryParse(Next(args, ref i), System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out float wt) && wt > 0f)
+                            _captureWait = wt;
+                        break;
                     case "--seek":
                         if (float.TryParse(Next(args, ref i), System.Globalization.NumberStyles.Float,
                             System.Globalization.CultureInfo.InvariantCulture, out float sk))
@@ -2167,7 +2180,12 @@ namespace CGSSViewer.App
 
         IEnumerator CaptureWithGui()
         {
-            yield return new WaitForSeconds(0.8f);
+            if (!string.IsNullOrEmpty(_switchSong) && int.TryParse(_switchSong, out int nextSongId))
+            {
+                yield return new WaitForSeconds(0.5f);
+                StartSong(nextSongId);
+            }
+            yield return new WaitForSeconds(_captureWait);
             yield return new WaitForEndOfFrame();
             var tex = new Texture2D(Screen.width, Screen.height, TextureFormat.RGB24, false);
             tex.ReadPixels(new Rect(0, 0, Screen.width, Screen.height), 0, 0);
@@ -2175,7 +2193,7 @@ namespace CGSSViewer.App
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_shotGui)));
             File.WriteAllBytes(_shotGui, tex.EncodeToPNG());
             DestroyImmediate(tex);
-            Debug.Log($"[shot-gui] wrote {_shotGui}");
+            Debug.Log($"[shot-gui] wrote {_shotGui} (liveTime={(_live != null ? _live.Time : 0f):F2}s playing={(_live != null && _live.Playing)})");
             yield return new WaitForSeconds(0.15f);
             Application.Quit();
         }

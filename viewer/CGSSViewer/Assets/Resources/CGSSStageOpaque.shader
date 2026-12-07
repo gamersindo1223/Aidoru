@@ -37,8 +37,8 @@ Shader "CGSS/StageOpaque"
 
             sampler2D _MainTex;
             float4 _MainTex_ST;
-            fixed4 _Color;
-            fixed4 _AmbientColor;
+            half4 _Color;
+            half4 _AmbientColor;
             half _UseAmbient;
             float4 _UVAdjust;
 

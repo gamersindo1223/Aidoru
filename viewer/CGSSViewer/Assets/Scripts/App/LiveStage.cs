@@ -37,12 +37,21 @@ namespace CGSSViewer.App
             public Animation Anim;
             public AnimationState State;
             public AnimationClip Clip;
+            public PlayableGraph Graph;
+            public AnimationClipPlayable Playable;
         }
 
         struct WashLightBinding
         {
             public Material Material;
             public string TrackName;
+        }
+
+        struct Color1Binding
+        {
+            public Material Material;
+            public string TrackName;
+            public Color BaseColor;
         }
 
         static Shader _shStageOpaque;
@@ -70,6 +79,8 @@ namespace CGSSViewer.App
         readonly List<Material> _stageMaterials = new List<Material>();
         readonly List<Material> _ambientMaterials = new List<Material>();
         readonly List<WashLightBinding> _washLights = new List<WashLightBinding>();
+        readonly List<Color1Binding> _color1Bindings = new List<Color1Binding>();
+        CuttTimeline.StageSceneInfo _stageSceneInfo;
 
         AnimationClip _primaryClip;
         bool _playing;
@@ -89,6 +100,7 @@ namespace CGSSViewer.App
         public bool HasDirectorCamera => _cuttTimeline != null && _cuttTimeline.HasCamera;
         public CuttTimeline Timeline => _cuttTimeline;
         public GameObject StageRoot => _stage;
+        public CuttTimeline.StageSceneInfo StageInfo => _stageSceneInfo;
         public int ActiveDancerCount => _dancers.Count;
 
         public IReadOnlyList<Song> Songs { get; private set; } = Array.Empty<Song>();
@@ -274,18 +286,46 @@ namespace CGSSViewer.App
                 body.transform.localPosition = Vector3.zero;
                 body.transform.localRotation = Quaternion.identity;
 
-                var anim = body.GetComponent<Animation>();
-                if (anim == null) anim = body.AddComponent<Animation>();
-                anim.playAutomatically = false;
-                anim.wrapMode = Loop ? WrapMode.Loop : WrapMode.ClampForever;
-                string stateName = "live_" + i;
-                anim.AddClip(clip, stateName);
-                anim.Play(stateName);
+                Animation anim = null;
+                AnimationState state = null;
+                PlayableGraph graph = default;
+                AnimationClipPlayable playable = default;
 
-                var state = anim[stateName];
-                state.time = 0f;
-                state.speed = Mathf.Clamp(Speed, 0.1f, 4f);
-                anim.Sample();
+                if (clip.legacy)
+                {
+                    anim = body.GetComponent<Animation>();
+                    if (anim == null) anim = body.AddComponent<Animation>();
+                    anim.Stop();
+                    anim.playAutomatically = false;
+                    anim.wrapMode = Loop ? WrapMode.Loop : WrapMode.ClampForever;
+                    string stateName = "live_" + i;
+                    if (anim.GetClip(stateName) != null)
+                        anim.RemoveClip(stateName);
+                    anim.AddClip(clip, stateName);
+                    anim.Play(stateName);
+
+                    state = anim[stateName];
+                    if (state != null)
+                    {
+                        state.time = 0f;
+                        state.weight = 1f;
+                        state.enabled = true;
+                        state.speed = 0f;
+                    }
+                    anim.Sample();
+                }
+                else
+                {
+                    var animator = body.GetComponent<Animator>();
+                    if (animator == null) animator = body.AddComponent<Animator>();
+                    graph = PlayableGraph.Create("live_dancer_" + i);
+                    playable = AnimationClipPlayable.Create(graph, clip);
+                    var output = AnimationPlayableOutput.Create(graph, "dance", animator);
+                    output.SetSourcePlayable(playable);
+                    graph.Play();
+                    playable.SetTime(0.0);
+                    graph.Evaluate(0f);
+                }
 
                 // Determine whether multi-slot clip already bakes world X offset into Position bone
                 bool worldBaked = false;
@@ -308,6 +348,8 @@ namespace CGSSViewer.App
                     Anim = anim,
                     State = state,
                     Clip = clip,
+                    Graph = graph,
+                    Playable = playable,
                 });
                 _dancerRoots.Add(body.transform);
             }
@@ -416,13 +458,7 @@ namespace CGSSViewer.App
         {
             if (_dancers.Count == 0 || _primaryClip == null) return;
             Time = Mathf.Clamp(time, 0f, _primaryClip.length);
-            for (int i = 0; i < _dancers.Count; i++)
-            {
-                var d = _dancers[i];
-                if (d.Anim == null || d.State == null) continue;
-                d.State.time = Mathf.Clamp(Time, 0f, d.Clip != null ? d.Clip.length : Time);
-                d.Anim.Sample();
-            }
+            SampleAllDancers(Time);
             TickCamera();
             TickStageLighting(Time);
         }
@@ -431,35 +467,52 @@ namespace CGSSViewer.App
         {
             if (_dancers.Count == 0 || _primaryClip == null) return;
 
-            var wrap = Loop ? WrapMode.Loop : WrapMode.ClampForever;
-            float spd = _playing ? Mathf.Clamp(Speed, 0.1f, 4f) : 0f;
-
-            var primary = _dancers[0];
-            if (primary.Anim != null && primary.State != null)
+            float clipLen = Mathf.Max(0.01f, _primaryClip.length);
+            if (_playing && delta > 0f)
             {
-                primary.Anim.wrapMode = wrap;
-                primary.State.speed = spd;
-                if (!Loop && _playing && primary.State.time >= _primaryClip.length)
+                float spd = Mathf.Clamp(Speed, 0.1f, 4f);
+                Time += delta * spd;
+                if (Loop)
                 {
-                    _playing = false;
-                    spd = 0f;
-                    primary.State.speed = 0f;
+                    Time = Mathf.Repeat(Time, clipLen);
                 }
-                Time = primary.State.time;
+                else if (Time >= clipLen)
+                {
+                    Time = clipLen;
+                    _playing = false;
+                }
             }
 
-            for (int i = 1; i < _dancers.Count; i++)
-            {
-                var d = _dancers[i];
-                if (d.Anim == null || d.State == null) continue;
-                d.Anim.wrapMode = wrap;
-                d.State.speed = spd;
-                if (Mathf.Abs(d.State.time - Time) > 0.04f)
-                    d.State.time = Mathf.Repeat(Time, Mathf.Max(0.01f, d.Clip.length));
-            }
-
+            SampleAllDancers(Time);
             TickCamera();
             TickStageLighting(Time);
+        }
+
+        void SampleAllDancers(float time)
+        {
+            var wrap = Loop ? WrapMode.Loop : WrapMode.ClampForever;
+            for (int i = 0; i < _dancers.Count; i++)
+            {
+                var d = _dancers[i];
+                if (d.Clip == null) continue;
+                float dLen = Mathf.Max(0.01f, d.Clip.length);
+                float sampleT = Loop ? Mathf.Repeat(time, dLen) : Mathf.Min(time, dLen);
+
+                if (d.Graph.IsValid())
+                {
+                    d.Playable.SetTime(sampleT);
+                    d.Graph.Evaluate(0f);
+                }
+                else if (d.Anim != null && d.State != null)
+                {
+                    d.Anim.wrapMode = wrap;
+                    d.State.enabled = true;
+                    d.State.weight = 1f;
+                    d.State.speed = 0f;
+                    d.State.time = sampleT;
+                    d.Anim.Sample();
+                }
+            }
         }
 
         void StopDancers()
@@ -467,16 +520,15 @@ namespace CGSSViewer.App
             for (int i = 0; i < _dancers.Count; i++)
             {
                 var d = _dancers[i];
+                if (d.Graph.IsValid())
+                    d.Graph.Destroy();
+                if (d.Anim != null)
+                    d.Anim.Stop();
                 if (d.Body != null && d.Anchor != null && d.Body.transform.parent == d.Anchor)
                 {
                     d.Body.transform.SetParent(null, false);
                     d.Body.transform.position = Vector3.zero;
                     d.Body.transform.rotation = Quaternion.identity;
-                }
-                if (d.Anim != null)
-                {
-                    d.Anim.Stop();
-                    UnityEngine.Object.Destroy(d.Anim);
                 }
             }
             _dancers.Clear();
@@ -589,10 +641,11 @@ namespace CGSSViewer.App
             Dictionary<string, CuttTimeline.StageMatInfo> matInfos;
             try
             {
-                matInfos = CuttTimeline.ReadStageMaterials(_host.ReadPlainUnityFs(stageBundleName));
+                matInfos = CuttTimeline.ReadStageMaterials(_host.ReadPlainUnityFs(stageBundleName), out _stageSceneInfo);
             }
             catch (Exception)
             {
+                _stageSceneInfo = default;
                 matInfos = new Dictionary<string, CuttTimeline.StageMatInfo>(StringComparer.OrdinalIgnoreCase);
             }
 
@@ -639,9 +692,12 @@ namespace CGSSViewer.App
                         continue;
                     }
 
-                    // 2. Additive UV overlay monitor (e.g. Movie_D / Light_001 with StageVertexAlphaAdditiveUVNoAmbient)
-                    bool isAdditiveUv = shaderLow.Contains("vertexalphaadditiveuv") || matLow.Contains("movie_d");
-                    if (isAdditiveUv && string.IsNullOrEmpty(info.MainTexName))
+                    // 2. Unbound additive UV / secondary crossfade monitor overlays (e.g. Movie_D/E/I/J, Movie_A_2)
+                    bool isUnboundOverlay = string.IsNullOrEmpty(info.MainTexName) &&
+                        (shaderLow.Contains("additive") || shaderLow.Contains("stagemonitoroverlay")
+                         || matLow.EndsWith("_movie_a_2", StringComparison.Ordinal)
+                         || matLow.Contains("movie_d"));
+                    if (isUnboundOverlay)
                     {
                         hideRenderer = true;
                         rebuilt[i] = CharacterBuilder.NewTintedMaterial(null, new Color(1, 1, 1, 0), true);
@@ -649,15 +705,18 @@ namespace CGSSViewer.App
                         continue;
                     }
 
-                    // 3. Stage LED Monitors & Runway UV Screens (movie_A, movie_A_2, movie_B, movie_C)
-                    bool isMonitor = shaderLow.Contains("stagemonitor")
-                        || matLow.Contains("movie") || rendererLow.Contains("movie")
-                        || matLow.Contains("monitor") || rendererLow.Contains("monitor")
-                        || (shaderLow.Contains("stagedefaultuv") && string.IsNullOrEmpty(info.MainTexName));
+                    // 3. Stage LED Monitors & Runway UV Screens (ONLY materials with no static _MainTex, e.g. Movie_A, Movie_B, Movie_C)
+                    bool isMonitor = string.IsNullOrEmpty(info.MainTexName) &&
+                        (shaderLow.Contains("stagemonitor")
+                         || shaderLow.Contains("stagedefaultuv")
+                         || matLow.EndsWith("_movie_a", StringComparison.Ordinal)
+                         || matLow.EndsWith("_movie_b", StringComparison.Ordinal)
+                         || matLow.EndsWith("_movie_c", StringComparison.Ordinal)
+                         || rendererLow == "movie_a" || rendererLow == "movie_b" || rendererLow == "movie_c");
 
                     if (isMonitor && _shStageMonitor != null)
                     {
-                        Texture2D initFeed = ExactStageTexture(textures, info.MainTexName) ?? _darkScreenTex;
+                        Texture2D initFeed = _darkScreenTex;
                         Texture2D filterTex = ExactStageTexture(textures, info.FilterTexName);
                         var monMat = new Material(_shStageMonitor) { mainTexture = initFeed };
 
@@ -674,10 +733,10 @@ namespace CGSSViewer.App
                             monMat.SetFloat("_MonitorColorPower", pwr);
                         }
 
-                        // StageMonitor uses _MulColor0; StageDefaultUV ignores Unity's legacy _Color=(0.5,0.5,0.5)
                         Color monColor = info.HasMulColor0 ? info.MulColor0 : Color.white;
                         monMat.SetColor("_Color", monColor);
                         if (info.Name != null) monMat.SetVector("_UVAdjust", info.UvAdjust);
+                        if (info.RenderQueue > 0) monMat.renderQueue = info.RenderQueue;
                         monMat.name = matName;
                         _stageMaterials.Add(monMat);
                         rebuilt[i] = monMat;
@@ -703,7 +762,7 @@ namespace CGSSViewer.App
                             {
                                 shMat.mainTextureScale = info.MainTexScale;
                                 shMat.mainTextureOffset = info.MainTexOffset;
-                                shMat.SetColor("_Color", info.Tint);
+                                shMat.SetColor("_Color", info.HasMulColor0 ? info.MulColor0 : Color.white);
                             }
                             shMat.name = matName;
                             rebuilt[i] = shMat;
@@ -771,7 +830,7 @@ namespace CGSSViewer.App
                         {
                             spMat.mainTextureScale = info.MainTexScale;
                             spMat.mainTextureOffset = info.MainTexOffset;
-                            spMat.SetColor("_Color", info.Tint);
+                            spMat.SetColor("_Color", info.HasMulColor0 ? info.MulColor0 : Color.white);
                         }
                         if (shaderLow.Contains("alphatest"))
                         {
@@ -801,17 +860,32 @@ namespace CGSSViewer.App
                             opMat.mainTextureOffset = info.MainTexOffset;
                             opMat.SetVector("_UVAdjust", info.UvAdjust);
                         }
+                        // StageDefault / StageDefaultNoAmbient have NO _Color uniform in Cygames GLSL
+                        // (Unity leaves unused _Color=(0.5,0.5,0.5) in m_SavedProperties).
+                        // StageDefaultUVColorNoAmbient uses _MulColor0 (driven by MovieColor* tracks).
                         Color c = isMirror
                             ? new Color(0.18f, 0.20f, 0.26f, 1f)
-                            : (info.Name != null ? info.Tint : Color.white);
+                            : (info.HasMulColor0 ? info.MulColor0 : Color.white);
                         opMat.SetColor("_Color", c);
+                        if (info.RenderQueue > 0) opMat.renderQueue = info.RenderQueue;
                         bool useAmb = !isMirror && !shaderLow.Contains("noambient");
                         opMat.SetFloat("_UseAmbient", useAmb ? 1f : 0f);
                         if (useAmb) _ambientMaterials.Add(opMat);
+
+                        string color1Track = ResolveColor1TrackName(matLow, rendererLow);
+                        if (color1Track != null)
+                        {
+                            _color1Bindings.Add(new Color1Binding
+                            {
+                                Material = opMat,
+                                TrackName = color1Track,
+                                BaseColor = c,
+                            });
+                        }
                     }
                     else
                     {
-                        opMat = CharacterBuilder.NewTintedMaterial(opTex, info.Name != null ? info.Tint : Color.white, false);
+                        opMat = CharacterBuilder.NewTintedMaterial(opTex, info.HasMulColor0 ? info.MulColor0 : Color.white, false);
                     }
 
                     opMat.name = matName;
@@ -827,13 +901,28 @@ namespace CGSSViewer.App
         static string ResolveWashTrackName(string matLow, string rendererLow)
         {
             string s = matLow + " " + rendererLow;
-            if (s.Contains("washlight_a")) return "BgWashA";
-            if (s.Contains("washlight_b")) return "BgWashB";
-            if (s.Contains("washlight_c")) return "BgWashC";
-            if (s.Contains("washlight_d")) return "BgWashD";
-            if (s.Contains("washlight_e")) return "BgWashE";
-            if (s.Contains("washlight_f")) return "BgWashF";
+            for (char ch = 'a'; ch <= 'z'; ch++)
+            {
+                if (s.Contains("washlight_" + ch))
+                    return "BgWash" + char.ToUpperInvariant(ch);
+            }
+            for (char ch = 'a'; ch <= 'z'; ch++)
+            {
+                if (s.Contains("footlight_" + ch))
+                    return "BgFoot" + char.ToUpperInvariant(ch);
+            }
             if (s.Contains("footlight")) return "BgFootA";
+            return null;
+        }
+
+        static string ResolveColor1TrackName(string matLow, string rendererLow)
+        {
+            for (char ch = 'a'; ch <= 'z'; ch++)
+            {
+                string suffix = "_movie_" + ch;
+                if (matLow.EndsWith(suffix, StringComparison.Ordinal) || rendererLow == "movie_" + ch)
+                    return "MovieColor" + char.ToUpperInvariant(ch);
+            }
             return null;
         }
 
@@ -844,13 +933,24 @@ namespace CGSSViewer.App
             if (_ambientMaterials.Count > 0 &&
                 _cuttTimeline.EvaluateColor1("BgBL", timeSeconds, out Color ambCol, out float ambPow))
             {
-                float gain = Mathf.Clamp(ambPow + 0.35f, 0.62f, 1.05f);
-                Color balanced = Color.Lerp(Color.white, ambCol * gain, 0.68f);
+                float gain = Mathf.Clamp(ambPow + 0.35f, 0.58f, 1.08f);
+                Color balanced = Color.Lerp(Color.white, ambCol * gain, 0.72f);
                 balanced.a = 1f;
                 for (int i = 0; i < _ambientMaterials.Count; i++)
                 {
                     var m = _ambientMaterials[i];
                     if (m != null) m.SetColor("_AmbientColor", balanced);
+                }
+            }
+
+            for (int i = 0; i < _color1Bindings.Count; i++)
+            {
+                var b = _color1Bindings[i];
+                if (b.Material == null) continue;
+                if (_cuttTimeline.EvaluateColor1(b.TrackName, timeSeconds, out Color mc, out float mp))
+                {
+                    float pwr = Mathf.Max(0.45f, mp);
+                    b.Material.SetColor("_Color", new Color(mc.r * pwr, mc.g * pwr, mc.b * pwr, 1f));
                 }
             }
 
@@ -1033,6 +1133,8 @@ namespace CGSSViewer.App
             _stageMaterials.Clear();
             _ambientMaterials.Clear();
             _washLights.Clear();
+            _color1Bindings.Clear();
+            _stageSceneInfo = default;
 
             if (_stage != null) UnityEngine.Object.Destroy(_stage);
             _stage = null;

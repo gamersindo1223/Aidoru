@@ -19,15 +19,23 @@ namespace CGSSViewer.App
     public sealed class LiveEffects : IDisposable
     {
         const string SongTableBundle = "3d_live.unity3d";
-        const string CyalumeBundle = "3d_cyalume_m000.unity3d";
+        const string StageCommonHqBundle = "3d_stage_common_hq.unity3d";
+        const string StageCommonBundle = "3d_stage_common.unity3d";
+        const string CyalumeFallbackHqBundle = "3d_cyalume_m000_hq.unity3d";
+        const string CyalumeFallbackBundle = "3d_cyalume_m000.unity3d";
         const string UvBundlePrefix = "3d_uvm_";
         const string OwnPrefix = "live fx";
+        const int CyalumeAnimFrames = 16;
+        const float CyalumeWaveFps = 20f;
+        const float CyalumePatternIntervalSec = 16f;
 
         sealed class UvClip
         {
             public string BundleName;
-            public Texture2D Texture;
+            public Texture2D[] Sheets;
+            public Texture2D Texture => Sheets != null && Sheets.Length > 0 ? Sheets[0] : null;
             public int Frames;
+            public int FramesPerImage;
             public int Columns;
             public int Rows;
             public float Fps;
@@ -74,16 +82,13 @@ namespace CGSSViewer.App
         Texture2D _jacketTexture;
         GameObject _jacketBoard;
 
-        // Audience cyalume penlights
+        // Authentic 3D audience cyalume penlights (pf_stg_cyalume_r_001_hq / r_002_hq)
         Material _cyalumeMaterial;
-        Texture2D _cyalumeTexture;
-        bool _cyalumeTextureOwned;
+        Texture2D[] _cyalumeSheets = Array.Empty<Texture2D>();
         GameObject _cyalumeRoot;
-        Mesh _cyalumeMesh;
-        Vector3[] _cyalumeVertices;
-        Color32[] _cyalumeColors;
-        Pen[] _pens;
-        bool _cyalumeVertexColors;
+        int _cyalumeVertexCount;
+        int _lastCyalumeFrame = -1;
+        int _lastCyalumeSheet = -1;
 
         bool _songTableTried;
         List<SongRow> _songs;
@@ -185,7 +190,8 @@ namespace CGSSViewer.App
             return false;
         }
 
-        public void Attach(GameObject stageRoot, int songId, int musicId, CuttTimeline timeline = null)
+        public void Attach(GameObject stageRoot, int songId, int musicId,
+                           CuttTimeline timeline = null, CuttTimeline.StageSceneInfo stageInfo = default)
         {
             if (_disposed) return;
 
@@ -228,8 +234,8 @@ namespace CGSSViewer.App
                 jacket = true;
             parts.Add(jacket ? "jacket " + musicId : "no jacket");
 
-            bool cyalume = AttachCyalume();
-            parts.Add(cyalume ? "cyalume " + (_pens != null ? _pens.Length : 0) : "no cyalume");
+            bool cyalume = AttachCyalume(songId, musicId, stageInfo);
+            parts.Add(cyalume ? $"cyalume 3d ({_cyalumeVertexCount}v, {_cyalumeSheets.Length} sheets)" : "no cyalume");
 
             _status = string.Join(" | ", parts);
             Debug.Log($"[fx] attach song={songId} music={musicId}: {_status}");
@@ -241,7 +247,7 @@ namespace CGSSViewer.App
             if (float.IsNaN(time) || float.IsInfinity(time)) return;
 
             TickMonitors(time);
-            if (playing) AnimateCyalume(time);
+            AnimateCyalume(time);
         }
 
         public void Detach()
@@ -336,7 +342,7 @@ namespace CGSSViewer.App
             }
 
             UvMovieInfo movie;
-            Texture2D texture;
+            Texture2D[] sheets;
             try
             {
                 var bundle = _host.Load(name);
@@ -351,10 +357,10 @@ namespace CGSSViewer.App
 
                 movie = JsonUtility.FromJson<UvMovieInfo>(text.text);
                 var textures = _host.Textures(name);
-                texture = (movie != null && !string.IsNullOrEmpty(movie.Name)
-                        ? textures.FirstOrDefault(t => t != null && t.name == movie.Name)
-                        : null) ??
-                    textures.FirstOrDefault(t => t != null);
+                sheets = textures
+                    .Where(t => t != null)
+                    .OrderBy(t => t.name, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
             }
             catch (Exception e)
             {
@@ -363,13 +369,15 @@ namespace CGSSViewer.App
                 return null;
             }
 
-            if (movie == null || movie.FrameInfo == null || movie.FrameInfo.Count <= 0 || texture == null)
+            if (movie == null || movie.FrameInfo == null || movie.FrameInfo.Count <= 0 ||
+                sheets == null || sheets.Length == 0)
             {
                 error = "uv " + name + ": empty frame table or texture";
                 return null;
             }
 
-            texture.wrapMode = TextureWrapMode.Clamp;
+            for (int i = 0; i < sheets.Length; i++)
+                sheets[i].wrapMode = TextureWrapMode.Clamp;
 
             int columns = movie.FremePerWidth;
             int rows = movie.FremePerImage > 0 && columns > 0 ? movie.FremePerImage / columns : 0;
@@ -381,17 +389,18 @@ namespace CGSSViewer.App
                 rows = cellHeight > 0f ? Mathf.Max(1, Mathf.RoundToInt(1f / cellHeight)) : columns;
             }
 
-            int frames = movie.FrameInfo.Count;
-            if (frames > columns * rows)
-                rows = Mathf.CeilToInt((float)frames / columns);
-            frames = Mathf.Clamp(frames, 1, columns * rows);
+            int framesPerImage = movie.FremePerImage > 0 ? movie.FremePerImage : (columns * rows);
+            framesPerImage = Mathf.Max(1, framesPerImage);
+            int maxCapacity = framesPerImage * Mathf.Max(1, sheets.Length);
+            int frames = Mathf.Clamp(movie.FrameInfo.Count, 1, maxCapacity);
             float fps = movie.FrameInfo.Fps > 0f ? movie.FrameInfo.Fps : 30f;
 
             var loaded = new UvClip
             {
                 BundleName = name,
-                Texture = texture,
+                Sheets = sheets,
                 Frames = frames,
+                FramesPerImage = framesPerImage,
                 Columns = columns,
                 Rows = rows,
                 Fps = fps,
@@ -543,7 +552,8 @@ namespace CGSSViewer.App
 
         static void ApplyClipToMaterial(Material mat, UvClip clip, float time, ref int lastFrame)
         {
-            if (mat == null || clip == null || clip.Frames <= 0) return;
+            if (mat == null || clip == null || clip.Frames <= 0 ||
+                clip.Sheets == null || clip.Sheets.Length == 0) return;
 
             int frame = Mathf.FloorToInt(Mathf.Max(0f, time) * clip.Fps);
             if (clip.IsLoop)
@@ -551,13 +561,23 @@ namespace CGSSViewer.App
             else
                 frame = Mathf.Clamp(frame, 0, clip.Frames - 1);
 
+            int perSheet = Mathf.Max(1, clip.FramesPerImage);
+            int sheetIdx = Mathf.Clamp(frame / perSheet, 0, clip.Sheets.Length - 1);
+            var wantedSheet = clip.Sheets[sheetIdx];
+            if (mat.mainTexture != wantedSheet)
+            {
+                mat.mainTexture = wantedSheet;
+                lastFrame = -1;
+            }
+
             if (frame == lastFrame) return;
             lastFrame = frame;
 
+            int localFrame = frame % perSheet;
             int columns = Mathf.Max(1, clip.Columns);
             int rows = Mathf.Max(1, clip.Rows);
-            int column = frame % columns;
-            int row = frame / columns;
+            int column = localFrame % columns;
+            int row = localFrame / columns;
             float cellW = 1f / columns;
             float cellH = 1f / rows;
 
@@ -603,19 +623,11 @@ namespace CGSSViewer.App
 
                 var mat = renderer.sharedMaterial;
                 string shaderName = mat != null && mat.shader != null ? mat.shader.name : "";
-                string matName = mat != null ? mat.name : "";
-                string combined = (objectName + " " + matName).ToLowerInvariant();
 
-                // Skip additive overlay Movie_D
-                if (combined.Contains("movie_d")) continue;
-
-                bool isStageMonitor = shaderName.IndexOf("StageMonitor", StringComparison.OrdinalIgnoreCase) >= 0
-                    || combined.Contains("movie_a")
-                    || combined.Contains("movie_b")
-                    || combined.Contains("movie_c")
-                    || combined.Contains("movie")
-                    || combined.Contains("monitor")
-                    || combined.Contains("screen");
+                // LiveStage.RemapStageMaterials promotes true video screens (Movie_A, Movie_B, Movie_C)
+                // to CGSS/StageMonitor while keeping static-textured stage props (e.g. Movie_F/G/H pillars)
+                // on CGSS/StageOpaque. Match CGSS/StageMonitor strictly to avoid hijacking stage props!
+                bool isStageMonitor = shaderName.IndexOf("StageMonitor", StringComparison.OrdinalIgnoreCase) >= 0;
 
                 if (isStageMonitor)
                     result.Add(renderer);
@@ -683,32 +695,27 @@ namespace CGSSViewer.App
 
         // ----------------------------------------------------------- cyalume
 
-        bool AttachCyalume()
+        bool AttachCyalume(int songId, int musicId, CuttTimeline.StageSceneInfo stageInfo)
         {
             ClearCyalume();
 
-            var source = CyalumeSource();
-            if (source == null)
+            _cyalumeSheets = LoadSongCyalumeSheets(songId, musicId);
+            if (_cyalumeSheets.Length == 0)
             {
                 Debug.LogWarning("[fx] cyalume: no audience texture in the cache");
                 return false;
             }
 
-            try
+            var prefab = LoadStageCyalumePrefab(stageInfo.IsRoundCyalume);
+            if (prefab == null)
             {
-                _cyalumeTexture = MaskedCyalume(source);
-                _cyalumeTextureOwned = true;
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning($"[fx] cyalume mask: {e.Message}");
-                _cyalumeTexture = source;
-                _cyalumeTextureOwned = false;
+                Debug.LogWarning("[fx] cyalume: no 3d_stage_common(_hq) cyalume prefab in the cache");
+                return false;
             }
 
             try
             {
-                _cyalumeMaterial = NewCyalumeMaterial(_cyalumeTexture);
+                _cyalumeMaterial = NewCyalumeMaterial(_cyalumeSheets[0]);
             }
             catch (Exception e)
             {
@@ -722,190 +729,138 @@ namespace CGSSViewer.App
                 return false;
             }
 
-            BuildCyalumeMesh();
-
-            _cyalumeRoot = new GameObject(OwnPrefix + " cyalume");
+            _cyalumeRoot = UnityEngine.Object.Instantiate(prefab);
+            _cyalumeRoot.name = OwnPrefix + " cyalume";
             _cyalumeRoot.transform.SetParent(
                 _stageRoot != null ? _stageRoot.transform : null, false);
-            _cyalumeRoot.transform.localPosition = Vector3.zero;
+            _cyalumeRoot.transform.localPosition = stageInfo.CyalumeOffset;
+            _cyalumeRoot.transform.localRotation = Quaternion.identity;
+            _cyalumeRoot.transform.localScale = Vector3.one;
 
-            var filter = _cyalumeRoot.AddComponent<MeshFilter>();
-            filter.sharedMesh = _cyalumeMesh;
+            _cyalumeVertexCount = 0;
+            var renderers = _cyalumeRoot.GetComponentsInChildren<MeshRenderer>(true);
+            bool hasRichSubmesh = renderers.Any(r => r != null &&
+                r.gameObject.name.IndexOf("_r_", StringComparison.OrdinalIgnoreCase) >= 0);
 
-            var renderer = _cyalumeRoot.AddComponent<MeshRenderer>();
-            renderer.sharedMaterial = _cyalumeMaterial;
-            renderer.shadowCastingMode = ShadowCastingMode.Off;
-            renderer.receiveShadows = false;
-            renderer.lightProbeUsage = LightProbeUsage.Off;
-            renderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
-
-            return true;
-        }
-
-        Texture2D CyalumeSource()
-        {
-            string name = CyalumeBundle;
-            if (!_index.TryGet(name, out var info) || !info.Present)
+            foreach (var r in renderers)
             {
-                name = null;
-                foreach (string candidate in _index.Names)
+                if (r == null) continue;
+                // When instantiating a controller prefab containing both _d_ (index-colored) and _r_ (white vertex color for pre-colored song sheets), keep _r_ only
+                if (hasRichSubmesh && r.gameObject.name.IndexOf("_d_", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    if (!candidate.StartsWith("3d_cyalume_m", StringComparison.Ordinal)) continue;
-                    if (candidate.IndexOf("_hq", StringComparison.Ordinal) >= 0) continue;
-                    if (!_index.TryGet(candidate, out info) || !info.Present) continue;
-                    name = candidate;
-                    break;
+                    r.enabled = false;
+                    continue;
                 }
-                if (name == null) return null;
+
+                r.sharedMaterial = _cyalumeMaterial;
+                r.enabled = true;
+                r.shadowCastingMode = ShadowCastingMode.Off;
+                r.receiveShadows = false;
+                r.lightProbeUsage = LightProbeUsage.Off;
+                r.reflectionProbeUsage = ReflectionProbeUsage.Off;
+
+                var mf = r.GetComponent<MeshFilter>();
+                if (mf != null && mf.sharedMesh != null)
+                    _cyalumeVertexCount += mf.sharedMesh.vertexCount;
             }
 
-            try
-            {
-                var textures = _host.Textures(name);
-                return textures.FirstOrDefault(t => t != null &&
-                           t.name.EndsWith("_001", StringComparison.Ordinal)) ??
-                       textures.FirstOrDefault(t => t != null);
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning($"[fx] cyalume {name}: {e.Message}");
-                return null;
-            }
+            _lastCyalumeFrame = -1;
+            _lastCyalumeSheet = 0;
+            AnimateCyalume(0f);
+            return _cyalumeVertexCount > 0;
         }
 
-        static Texture2D MaskedCyalume(Texture2D source)
+        GameObject LoadStageCyalumePrefab(bool isRound)
         {
-            var pixels = source.GetPixels32();
-            for (int i = 0; i < pixels.Length; i++)
+            string wantedRich = isRound ? "pf_stg_cyalume_r_002_hq" : "pf_stg_cyalume_r_001_hq";
+            string wantedSd = isRound ? "pf_stg_cyalume_r_002" : "pf_stg_cyalume_r_001";
+            string ctrlRich = isRound ? "pf_stg_cyalume_controller_round_hq" : "pf_stg_cyalume_controller_hq";
+            string ctrlSd = isRound ? "pf_stg_cyalume_controller_round" : "pf_stg_cyalume_controller";
+
+            foreach (string bundleName in new[] { StageCommonHqBundle, StageCommonBundle })
             {
-                Color32 pixel = pixels[i];
-                int brightness = Mathf.Max(pixel.r, Mathf.Max(pixel.g, pixel.b));
-                pixel.a = (byte)Mathf.Clamp(brightness, 0, 255);
-                pixels[i] = pixel;
-            }
-
-            var texture = new Texture2D(source.width, source.height,
-                TextureFormat.RGBA32, false)
-            {
-                name = source.name + "_mask",
-                wrapMode = TextureWrapMode.Clamp,
-                filterMode = FilterMode.Bilinear,
-            };
-            texture.SetPixels32(pixels);
-            texture.Apply(false, false);
-            return texture;
-        }
-
-        void BuildCyalumeMesh()
-        {
-            const int rows = 3;
-            const int perRow = 40;
-            const int atlasColumns = 8;
-            const int atlasRows = 16;
-            const float penWidth = 0.14f;
-            const float penHeight = 0.6f;
-
-            int count = rows * perRow;
-            _pens = new Pen[count];
-            _cyalumeVertices = new Vector3[count * 4];
-            _cyalumeColors = new Color32[count * 4];
-            var uvs = new Vector2[count * 4];
-            var triangles = new int[count * 6];
-
-            var random = new System.Random(12345);
-            int at = 0;
-            for (int row = 0; row < rows; row++)
-            {
-                for (int i = 0; i < perRow; i++)
+                if (!_index.TryGet(bundleName, out var info) || !info.Present) continue;
+                try
                 {
-                    var pen = new Pen
+                    var bundle = _host.Load(bundleName);
+                    if (bundle == null) continue;
+                    var gos = bundle.LoadAllAssets().OfType<GameObject>().Where(g => g != null).ToArray();
+                    var found =
+                        gos.FirstOrDefault(g => string.Equals(g.name, wantedRich, StringComparison.OrdinalIgnoreCase)) ??
+                        gos.FirstOrDefault(g => string.Equals(g.name, wantedSd, StringComparison.OrdinalIgnoreCase)) ??
+                        gos.FirstOrDefault(g => string.Equals(g.name, ctrlRich, StringComparison.OrdinalIgnoreCase)) ??
+                        gos.FirstOrDefault(g => string.Equals(g.name, ctrlSd, StringComparison.OrdinalIgnoreCase));
+                    if (found != null) return found;
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"[fx] {bundleName}: {e.Message}");
+                }
+            }
+            return null;
+        }
+
+        Texture2D[] LoadSongCyalumeSheets(int songId, int musicId)
+        {
+            int modMusic = musicId > 0 ? (musicId % 1000) : 0;
+            var candidates = new List<string>(8);
+            if (songId > 0) candidates.Add($"3d_cyalume_m{songId:D3}_hq.unity3d");
+            if (modMusic > 0) candidates.Add($"3d_cyalume_m{modMusic:D3}_hq.unity3d");
+            if (musicId > 0) candidates.Add($"3d_cyalume_m{musicId}_hq.unity3d");
+            if (songId > 0) candidates.Add($"3d_cyalume_m{songId:D3}.unity3d");
+            if (modMusic > 0) candidates.Add($"3d_cyalume_m{modMusic:D3}.unity3d");
+            candidates.Add(CyalumeFallbackHqBundle);
+            candidates.Add(CyalumeFallbackBundle);
+
+            foreach (string name in candidates)
+            {
+                if (!_index.TryGet(name, out var info) || !info.Present) continue;
+                try
+                {
+                    var sheets = _host.Textures(name)
+                        .Where(t => t != null)
+                        .OrderBy(t => t.name, StringComparer.OrdinalIgnoreCase)
+                        .ToArray();
+                    if (sheets.Length == 0) continue;
+                    for (int i = 0; i < sheets.Length; i++)
                     {
-                        X = -8.8f + i * 0.45f + row * 0.22f,
-                        Y = 0.20f + row * 0.16f,
-                        Z = 7.8f + row * 1.2f,
-                        Phase = i * 0.55f + row * 1.7f,
-                        Color = PenColors[random.Next(PenColors.Length)],
-                    };
-                    _pens[at] = pen;
-
-                    int cell = random.Next(atlasColumns * atlasRows);
-                    int cellColumn = cell % atlasColumns;
-                    int cellRow = cell / atlasColumns;
-                    float u0 = cellColumn / (float)atlasColumns;
-                    float u1 = (cellColumn + 1) / (float)atlasColumns;
-                    float v0 = 1f - (cellRow + 1) / (float)atlasRows;
-                    float v1 = 1f - cellRow / (float)atlasRows;
-
-                    int v = at * 4;
-                    _cyalumeVertices[v + 0] = new Vector3(pen.X - penWidth * 0.5f, pen.Y, pen.Z);
-                    _cyalumeVertices[v + 1] = new Vector3(pen.X - penWidth * 0.5f, pen.Y + penHeight, pen.Z);
-                    _cyalumeVertices[v + 2] = new Vector3(pen.X + penWidth * 0.5f, pen.Y + penHeight, pen.Z);
-                    _cyalumeVertices[v + 3] = new Vector3(pen.X + penWidth * 0.5f, pen.Y, pen.Z);
-
-                    uvs[v + 0] = new Vector2(u0, v0);
-                    uvs[v + 1] = new Vector2(u0, v1);
-                    uvs[v + 2] = new Vector2(u1, v1);
-                    uvs[v + 3] = new Vector2(u1, v0);
-
-                    _cyalumeColors[v + 0] = pen.Color;
-                    _cyalumeColors[v + 1] = pen.Color;
-                    _cyalumeColors[v + 2] = pen.Color;
-                    _cyalumeColors[v + 3] = pen.Color;
-
-                    triangles[at * 6 + 0] = v + 0;
-                    triangles[at * 6 + 1] = v + 1;
-                    triangles[at * 6 + 2] = v + 2;
-                    triangles[at * 6 + 3] = v + 0;
-                    triangles[at * 6 + 4] = v + 2;
-                    triangles[at * 6 + 5] = v + 3;
-                    at++;
+                        sheets[i].wrapMode = TextureWrapMode.Repeat;
+                        sheets[i].filterMode = FilterMode.Bilinear;
+                    }
+                    return sheets;
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"[fx] cyalume {name}: {e.Message}");
                 }
             }
-
-            _cyalumeMesh = new Mesh { name = "live cyalume" };
-            _cyalumeMesh.MarkDynamic();
-            _cyalumeMesh.vertices = _cyalumeVertices;
-            _cyalumeMesh.uv = uvs;
-            _cyalumeMesh.colors32 = _cyalumeColors;
-            _cyalumeMesh.triangles = triangles;
-            _cyalumeMesh.bounds = new Bounds(
-                new Vector3(0f, 1f, 9f), new Vector3(26f, 4f, 8f));
+            return Array.Empty<Texture2D>();
         }
 
         void AnimateCyalume(float time)
         {
-            if (_cyalumeMesh == null || _pens == null) return;
+            if (_cyalumeMaterial == null || _cyalumeSheets == null || _cyalumeSheets.Length == 0)
+                return;
 
-            var vertices = _cyalumeVertices;
-            var colors = _cyalumeColors;
-            for (int i = 0; i < _pens.Length; i++)
+            float t = Mathf.Max(0f, time);
+            if (_cyalumeSheets.Length > 1)
             {
-                Pen pen = _pens[i];
-                float sway = Mathf.Sin(time * 2.1f + pen.Phase) * 0.09f;
-                float bob = Mathf.Sin(time * 3.7f + pen.Phase * 1.3f) * 0.035f;
-                float pulse = 0.72f + 0.28f * Mathf.Sin(time * 4.6f + pen.Phase);
-
-                float half = 0.07f;
-                float bottom = pen.Y + bob * 0.3f;
-                float top = pen.Y + 0.6f + bob;
-                int v = i * 4;
-                vertices[v + 0] = new Vector3(pen.X - half + sway * 0.25f, bottom, pen.Z);
-                vertices[v + 1] = new Vector3(pen.X - half + sway, top, pen.Z);
-                vertices[v + 2] = new Vector3(pen.X + half + sway, top, pen.Z);
-                vertices[v + 3] = new Vector3(pen.X + half + sway * 0.25f, bottom, pen.Z);
-
-                if (_cyalumeVertexColors)
+                int sheetIdx = Mathf.FloorToInt(t / CyalumePatternIntervalSec) % _cyalumeSheets.Length;
+                if (sheetIdx != _lastCyalumeSheet)
                 {
-                    Color32 color = Scale(pen.Color, pulse);
-                    colors[v + 0] = color;
-                    colors[v + 1] = color;
-                    colors[v + 2] = color;
-                    colors[v + 3] = color;
+                    _lastCyalumeSheet = sheetIdx;
+                    _cyalumeMaterial.mainTexture = _cyalumeSheets[sheetIdx];
                 }
             }
 
-            _cyalumeMesh.vertices = vertices;
-            if (_cyalumeVertexColors) _cyalumeMesh.colors32 = colors;
+            // 16 vertical frames stored in V=[0..1], base mesh UVs occupy top strip V=[15/16..1]
+            int frame = Mathf.FloorToInt(t * CyalumeWaveFps) % CyalumeAnimFrames;
+            if (frame != _lastCyalumeFrame)
+            {
+                _lastCyalumeFrame = frame;
+                _cyalumeMaterial.mainTextureScale = Vector2.one;
+                _cyalumeMaterial.mainTextureOffset = new Vector2(0f, -frame / (float)CyalumeAnimFrames);
+            }
         }
 
         void ClearCyalume()
@@ -913,29 +868,13 @@ namespace CGSSViewer.App
             if (_cyalumeRoot != null) UnityEngine.Object.Destroy(_cyalumeRoot);
             _cyalumeRoot = null;
 
-            if (_cyalumeMesh != null) UnityEngine.Object.Destroy(_cyalumeMesh);
-            _cyalumeMesh = null;
-
             if (_cyalumeMaterial != null) UnityEngine.Object.Destroy(_cyalumeMaterial);
             _cyalumeMaterial = null;
 
-            if (_cyalumeTexture != null && _cyalumeTextureOwned)
-                UnityEngine.Object.Destroy(_cyalumeTexture);
-            _cyalumeTexture = null;
-            _cyalumeTextureOwned = false;
-
-            _pens = null;
-            _cyalumeVertices = null;
-            _cyalumeColors = null;
-        }
-
-        static Color32 Scale(Color32 color, float scale)
-        {
-            return new Color32(
-                (byte)Mathf.Clamp(color.r * scale, 0f, 255f),
-                (byte)Mathf.Clamp(color.g * scale, 0f, 255f),
-                (byte)Mathf.Clamp(color.b * scale, 0f, 255f),
-                color.a);
+            _cyalumeSheets = Array.Empty<Texture2D>();
+            _cyalumeVertexCount = 0;
+            _lastCyalumeFrame = -1;
+            _lastCyalumeSheet = -1;
         }
 
         static Material NewScreenMaterial(Texture texture)
@@ -947,18 +886,18 @@ namespace CGSSViewer.App
             return CharacterBuilder.NewMaterial(texture);
         }
 
-        Material NewCyalumeMaterial(Texture texture)
+        static Material NewCyalumeMaterial(Texture texture)
         {
-            var sprites = Shader.Find("Sprites/Default");
-            if (sprites != null)
+            var cyaShader = Resources.Load<Shader>("CGSSCyalume") ?? Shader.Find("CGSS/Cyalume");
+            if (cyaShader != null)
             {
-                _cyalumeVertexColors = true;
-                return new Material(sprites) { mainTexture = texture };
+                var mat = new Material(cyaShader) { mainTexture = texture };
+                mat.SetColor("_Color", new Color(1.05f, 1.05f, 1.05f, 1f));
+                return mat;
             }
 
-            _cyalumeVertexColors = false;
-            var transparent = Shader.Find("Unlit/Transparent");
-            if (transparent != null) return new Material(transparent) { mainTexture = texture };
+            var sprites = Shader.Find("Sprites/Default");
+            if (sprites != null) return new Material(sprites) { mainTexture = texture };
             return CharacterBuilder.NewMaterial(texture, true);
         }
 
@@ -1147,25 +1086,5 @@ namespace CGSSViewer.App
             public int MusicId;
             public readonly List<string> Uv = new List<string>();
         }
-
-        struct Pen
-        {
-            public float X;
-            public float Y;
-            public float Z;
-            public float Phase;
-            public Color32 Color;
-        }
-
-        static readonly Color32[] PenColors =
-        {
-            new Color32(255, 255, 255, 255),
-            new Color32(160, 240, 255, 255),
-            new Color32(255, 170, 230, 255),
-            new Color32(255, 240, 170, 255),
-            new Color32(180, 255, 190, 255),
-            new Color32(255, 200, 150, 255),
-            new Color32(170, 190, 255, 255),
-        };
     }
 }

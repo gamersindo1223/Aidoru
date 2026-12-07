@@ -36,6 +36,7 @@ namespace CGSSViewer.EditorTools
                     "CGSS/StageMonitor",
                     "CGSS/StageMultiply",
                     "CGSS/StageSplitAlpha",
+                    "CGSS/Cyalume",
                     CgssShaders.UnlitOpaque,
                     CgssShaders.UnlitTransparent,
                     CgssShaders.SpritesDefault,
