@@ -28,6 +28,9 @@ namespace CGSSViewer.EditorTools
             try
             {
                 EnsureAlwaysIncludedShaders(
+                    "CGSS/Opaque",
+                    "CGSS/Transparent",
+                    "CGSS/Additive",
                     CgssShaders.UnlitOpaque,
                     CgssShaders.UnlitTransparent,
                     CgssShaders.SpritesDefault,

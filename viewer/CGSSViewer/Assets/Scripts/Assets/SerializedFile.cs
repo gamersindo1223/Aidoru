@@ -164,7 +164,7 @@ namespace CGSSViewer.Assets
                     int blobEnd = stringsStart + stringSize;
                     if (blobEnd < 0 || blobEnd > d.Length) return null;
 
-                    if (classId == ClassTexture2D)
+                    if (classId == ClassTexture2D || classId == 21 || classId == 48 || classId == 114)
                         nodes = ParseTypeTreeBlob(d, nodesStart, nodeCount, stride, stringsStart, stringSize);
 
                     p = blobEnd;

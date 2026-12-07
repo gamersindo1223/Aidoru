@@ -698,13 +698,12 @@ namespace CGSSViewer.App
             {
                 for (int i = 0; i < perRow; i++)
                 {
-                    // The stage floor ends near z=-10.5; the audience stands
-                    // just beyond it, three staggered rows deep.
+                    // The audience stands in front of the stage (+Z), three staggered rows deep.
                     var pen = new Pen
                     {
                         X = -8.8f + i * 0.45f + row * 0.22f,
-                        Y = 0.32f + row * 0.18f,
-                        Z = -10.8f - row * 1.2f,
+                        Y = 0.20f + row * 0.16f,
+                        Z = 7.8f + row * 1.2f,
                         Phase = i * 0.55f + row * 1.7f,
                         Color = PenColors[random.Next(PenColors.Length)],
                     };
@@ -753,7 +752,7 @@ namespace CGSSViewer.App
             // A fixed bound covers the sway; recalculating it every frame
             // would be wasted work for 120 quads.
             _cyalumeMesh.bounds = new Bounds(
-                new Vector3(0f, 1f, -12f), new Vector3(26f, 4f, 6f));
+                new Vector3(0f, 1f, 9f), new Vector3(26f, 4f, 8f));
         }
 
         void AnimateCyalume(float time)
@@ -837,16 +836,18 @@ namespace CGSSViewer.App
             int bestScore = 0;
             foreach (var renderer in root.GetComponentsInChildren<Renderer>(true))
             {
-                if (renderer == null || renderer == excludeA || renderer == excludeB)
+                if (renderer == null || !renderer.enabled || renderer == excludeA || renderer == excludeB)
                     continue;
 
                 string objectName = renderer.gameObject.name;
                 if (objectName.StartsWith(OwnPrefix, StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                string name = objectName.ToLowerInvariant();
+                string matName = renderer.sharedMaterial != null ? renderer.sharedMaterial.name.ToLowerInvariant() : "";
+                string name = (objectName + " " + matName).ToLowerInvariant();
                 int score = 0;
-                if (name.Contains("movie")) score = 4;
+                if (name.Contains("movie_a")) score = 6;
+                else if (name.Contains("movie")) score = 5;
                 else if (name.Contains("screen")) score = 3;
                 else if (name.Contains("monitor")) score = 3;
                 else if (name.Contains("uv")) score = 2;

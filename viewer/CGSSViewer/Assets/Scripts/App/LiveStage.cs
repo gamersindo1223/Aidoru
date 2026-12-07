@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using CGSSViewer.Assets;
 using CGSSViewer.Generated;
@@ -10,18 +11,12 @@ using UnityEngine.Playables;
 namespace CGSSViewer.App
 {
     /// <summary>
-    /// One live song: the game's own dance clip, played on an assembled idol.
-    ///
-    /// The song table is a TextAsset inside 3d_live.unity3d -- a CSV whose
-    /// columns name the choreography prefab (cutt), the camera animation
-    /// (camera) and the dance clip (chara_motion). Each names a bundle:
-    /// 3d_cutt_Cutt, 3d_cutt_ac_camera, 3d_cutt_an_motion. This is why the
-    /// viewer can list songs without the game's master data: the stage ships
-    /// its own list.
+    /// Drives a CGSS 3D Live MV: 1-to-5 idol unit formation on <c>CharacterStandPos</c>,
+    /// multi-slot choreography (<c>an_chr_sonXXXX_{0:D2}_legacy</c>), multi-material
+    /// 3D concert stage reconstruction, and 60fps <c>Cutt</c> director camera timeline.
     /// </summary>
     public sealed class LiveStage : IDisposable
     {
-        /// <summary>One row of the song table.</summary>
         public sealed class Song
         {
             public int Id;
@@ -30,16 +25,38 @@ namespace CGSSViewer.App
             public string Camera;
             public string Motion;
             public int Background;
+            public int CharaMotionNum = 1;
 
             public string Label => Id + "  " + Cutt;
         }
 
+        struct DancerTrack
+        {
+            public GameObject Body;
+            public Transform Anchor;
+            public Animation Anim;
+            public AnimationState State;
+            public AnimationClip Clip;
+        }
+
+        static readonly string[] StandSlotNames = { "Center", "Left1", "Right1", "Left2", "Right2" };
+        static readonly Vector3[] DefaultStandOffsets =
+        {
+            new Vector3(0f, 0f, 0f),
+            new Vector3(1.5f, 0f, -1.0f),
+            new Vector3(-1.5f, 0f, -1.0f),
+            new Vector3(3.0f, 0f, -2.0f),
+            new Vector3(-3.0f, 0f, -2.0f),
+        };
+
         readonly BundleHost _host;
         readonly BundleIndex _index;
+        readonly List<DancerTrack> _dancers = new List<DancerTrack>(5);
+        readonly List<Transform> _dancerRoots = new List<Transform>(5);
+        readonly List<GameObject> _anchors = new List<GameObject>(5);
+        readonly List<Material> _stageMaterials = new List<Material>();
 
-        Animation _anim;
-        AnimationState _state;
-        AnimationClip _clip;
+        AnimationClip _primaryClip;
         bool _playing;
 
         GameObject _stage;
@@ -49,20 +66,20 @@ namespace CGSSViewer.App
         Transform _cameraLook;
         GameObject _cameraRoot;
         AnimationClip _cameraClip;
-        UnityEngine.Playables.PlayableGraph _cameraGraph;
-        UnityEngine.Animations.AnimationClipPlayable _cameraPlayable;
+        PlayableGraph _cameraGraph;
+        AnimationClipPlayable _cameraPlayable;
+        CuttTimeline _cuttTimeline;
 
-        /// <summary>True when a stage prefab is in the scene.</summary>
         public bool HasStage => _stage != null;
-
-        /// <summary>The stage root, for effects that ride with the geometry.</summary>
+        public bool HasDirectorCamera => _cuttTimeline != null && _cuttTimeline.HasCamera;
         public GameObject StageRoot => _stage;
+        public int ActiveDancerCount => _dancers.Count;
 
         public IReadOnlyList<Song> Songs { get; private set; } = Array.Empty<Song>();
         public Song Current { get; private set; }
         public float Time { get; private set; }
-        public float Length => _clip == null ? 0f : _clip.length;
-        public string ClipName => _clip != null ? _clip.name : null;
+        public float Length => _primaryClip == null ? 0f : _primaryClip.length;
+        public string ClipName => _primaryClip != null ? _primaryClip.name : null;
         public bool Playing => _playing;
         public bool Loop { get; set; } = true;
         public float Speed { get; set; } = 1f;
@@ -74,7 +91,6 @@ namespace CGSSViewer.App
             _host = host;
         }
 
-        /// <summary>Reads the song table out of the stage bundle.</summary>
         public bool LoadCatalog()
         {
             Error = null;
@@ -108,9 +124,6 @@ namespace CGSSViewer.App
                 return -1;
             }
 
-            // The master music id column is not always called the same thing
-            // across seasons, so look for a column whose name carries both
-            // "music" and "id" rather than naming one exact header.
             int ColumnLike(params string[] parts)
             {
                 for (int i = 0; i < columns.Count; i++)
@@ -125,7 +138,8 @@ namespace CGSSViewer.App
             }
 
             int id = Column("id"), cutt = Column("cutt"), camera = Column("camera"),
-                motion = Column("chara_motion"), background = Column("bg");
+                motion = Column("chara_motion"), background = Column("bg"),
+                motionNumCol = Column("CharaMotionNum");
             int music = ColumnLike("music", "id");
             if (music < 0) music = id;
             if (id < 0 || cutt < 0 || motion < 0)
@@ -149,6 +163,11 @@ namespace CGSSViewer.App
                 if (music >= 0 && music < cells.Count &&
                     int.TryParse(cells[music].Trim(), out int parsedMusic)) musicId = parsedMusic;
 
+                int motCount = 1;
+                if (motionNumCol >= 0 && motionNumCol < cells.Count &&
+                    int.TryParse(cells[motionNumCol].Trim(), out int parsedMot) && parsedMot > 1)
+                    motCount = parsedMot;
+
                 songs.Add(new Song
                 {
                     Id = songId,
@@ -158,6 +177,7 @@ namespace CGSSViewer.App
                     Motion = motionName,
                     Background = background >= 0 && background < cells.Count &&
                                  int.TryParse(cells[background].Trim(), out int bg) ? bg : 0,
+                    CharaMotionNum = motCount,
                 });
             }
 
@@ -188,152 +208,321 @@ namespace CGSSViewer.App
             return cells;
         }
 
-        /// <summary>
-        /// Plays a song on the character. The dance clip is authored against the
-        /// body's own hierarchy, so the body prefab is the animation root -- the
-        /// head rides along because it is parented under the body's neck.
-        /// </summary>
         public bool Play(Song song, GameObject body)
         {
+            if (body == null) { Error = "no body to dance"; return false; }
+            return PlayFormation(song, new[] { body });
+        }
+
+        /// <summary>
+        /// Plays choreography across 1..5 formation dancers (Center, Left1, Right1, Left2, Right2).
+        /// </summary>
+        public bool PlayFormation(Song song, IReadOnlyList<GameObject> bodies)
+        {
             Error = null;
-            Stop();
+            StopDancers();
 
             if (song == null) { Error = "no song"; return false; }
-            if (body == null) { Error = "no body to dance"; return false; }
-
-            // The motion column already carries the game's an_ prefix, so the
-            // bundle is 3d_cutt_ + motion (3d_cutt_an_chr_son1001_01_legacy).
-            string bundleName = "3d_cutt_" + song.Motion + ".unity3d";
-            if (!_index.TryGet(bundleName, out var info) || !info.Present)
+            if (bodies == null || bodies.Count == 0 || bodies[0] == null)
             {
-                Error = bundleName + ": not in the cache";
+                Error = "no body to dance";
                 return false;
             }
 
-            AssetBundle bundle;
-            try
+            var primaryClip = LoadMotionClipForSlot(song, 0, out string primaryErr);
+            if (primaryClip == null)
             {
-                bundle = _host.Load(bundleName);
-            }
-            catch (Exception e)
-            {
-                Error = bundleName + ": " + e.Message;
+                Error = primaryErr ?? "could not load dance motion";
                 return false;
             }
 
-            if (bundle == null)
+            _primaryClip = primaryClip;
+            var standMap = StandOffsetsMap();
+
+            for (int i = 0; i < bodies.Count && i < 5; i++)
             {
-                Error = bundleName + ": will not load";
-                return false;
+                var body = bodies[i];
+                if (body == null)
+                {
+                    _dancerRoots.Add(null);
+                    continue;
+                }
+
+                var clip = i == 0 ? primaryClip : (LoadMotionClipForSlot(song, i, out _) ?? primaryClip);
+
+                var anchorGo = new GameObject($"StandAnchor_{StandSlotNames[i]}");
+                if (_stage != null) anchorGo.transform.SetParent(_stage.transform, false);
+                _anchors.Add(anchorGo);
+
+                body.transform.SetParent(anchorGo.transform, false);
+                body.transform.localPosition = Vector3.zero;
+                body.transform.localRotation = Quaternion.identity;
+
+                var anim = body.GetComponent<Animation>();
+                if (anim == null) anim = body.AddComponent<Animation>();
+                anim.playAutomatically = false;
+                anim.wrapMode = Loop ? WrapMode.Loop : WrapMode.ClampForever;
+                string stateName = "live_" + i;
+                anim.AddClip(clip, stateName);
+                anim.Play(stateName);
+
+                var state = anim[stateName];
+                state.time = 0f;
+                state.speed = Mathf.Clamp(Speed, 0.1f, 4f);
+                anim.Sample();
+
+                // Determine whether multi-slot clip already bakes world X offset into Position bone
+                bool worldBaked = false;
+                if (i > 0 && clip != primaryClip)
+                {
+                    var posBone = body.transform.Find("Position");
+                    if (posBone != null && (Mathf.Abs(posBone.localPosition.x) > 0.35f || Mathf.Abs(posBone.localPosition.z) > 0.35f))
+                        worldBaked = true;
+                }
+
+                Vector3 standOffset = worldBaked
+                    ? Vector3.zero
+                    : (standMap.TryGetValue(StandSlotNames[i], out Vector3 fromRig) ? fromRig : DefaultStandOffsets[i]);
+                anchorGo.transform.localPosition = standOffset;
+
+                _dancers.Add(new DancerTrack
+                {
+                    Body = body,
+                    Anchor = anchorGo.transform,
+                    Anim = anim,
+                    State = state,
+                    Clip = clip,
+                });
+                _dancerRoots.Add(body.transform);
             }
 
-            _clip = bundle.LoadAllAssets().OfType<AnimationClip>().FirstOrDefault();
-            if (_clip == null)
-            {
-                Error = bundleName + ": no AnimationClip inside";
-                return false;
-            }
-
-            // Dance clips are marked legacy, and Playables refuse those, so the
-            // clip is driven by the legacy Animation component instead. Its
-            // bindings are paths under the body prefab, which is why the body
-            // is the animation root.
-            _anim = body.GetComponent<Animation>();
-            if (_anim == null) _anim = body.AddComponent<Animation>();
-            _anim.playAutomatically = false;
-            _anim.wrapMode = Loop ? WrapMode.Loop : WrapMode.ClampForever;
-            _anim.AddClip(_clip, "live");
-            _anim.Play("live");
-
-            _state = _anim["live"];
-            _state.time = 0f;
-            _state.speed = Mathf.Clamp(Speed, 0.1f, 4f);
-            _anim.Sample();
+            _cuttTimeline?.ClearBoneCache();
             _playing = true;
-
             Current = song;
             Time = 0f;
             return true;
+        }
+
+        /// <summary>Re-applies CharacterStandPos offsets after LoadStage instantiates the Cutt rig.</summary>
+        public void SyncFormationToStage()
+        {
+            if (_dancers.Count == 0) return;
+            var standMap = StandOffsetsMap();
+            for (int i = 0; i < _dancers.Count && i < StandSlotNames.Length; i++)
+            {
+                var d = _dancers[i];
+                if (d.Anchor == null) continue;
+                if (_stage != null && d.Anchor.parent != _stage.transform)
+                    d.Anchor.SetParent(_stage.transform, false);
+
+                bool worldBaked = false;
+                if (i > 0 && d.Clip != _primaryClip && d.Body != null)
+                {
+                    var posBone = d.Body.transform.Find("Position");
+                    if (posBone != null && (Mathf.Abs(posBone.localPosition.x) > 0.35f || Mathf.Abs(posBone.localPosition.z) > 0.35f))
+                        worldBaked = true;
+                }
+
+                d.Anchor.localPosition = worldBaked
+                    ? Vector3.zero
+                    : (standMap.TryGetValue(StandSlotNames[i], out Vector3 fromRig) ? fromRig : DefaultStandOffsets[i]);
+            }
+            _cuttTimeline?.ClearBoneCache();
+        }
+
+        AnimationClip LoadMotionClipForSlot(Song song, int slotIndex, out string err)
+        {
+            err = null;
+            var candidates = new List<string>(2);
+            if (song.Motion.IndexOf("{0", StringComparison.Ordinal) >= 0)
+            {
+                int wanted = Mathf.Clamp(slotIndex + 1, 1, Mathf.Max(1, song.CharaMotionNum));
+                try
+                {
+                    candidates.Add(string.Format(CultureInfo.InvariantCulture, song.Motion, wanted));
+                    if (wanted != 1)
+                        candidates.Add(string.Format(CultureInfo.InvariantCulture, song.Motion, 1));
+                }
+                catch (FormatException)
+                {
+                    candidates.Add(song.Motion);
+                }
+            }
+            else
+            {
+                candidates.Add(song.Motion);
+            }
+
+            foreach (string mot in candidates)
+            {
+                string bundleName = CgssBundles.CuttPrefix + mot + CgssBundles.Unity3dExt;
+                if (!_index.TryGet(bundleName, out var info) || !info.Present)
+                {
+                    err ??= bundleName + ": not in cache";
+                    continue;
+                }
+
+                try
+                {
+                    var bundle = _host.Load(bundleName);
+                    var clip = bundle?.LoadAllAssets().OfType<AnimationClip>().FirstOrDefault();
+                    if (clip != null) return clip;
+                    err ??= bundleName + ": no AnimationClip inside";
+                }
+                catch (Exception e)
+                {
+                    err ??= bundleName + ": " + e.Message;
+                }
+            }
+            return null;
+        }
+
+        Dictionary<string, Vector3> StandOffsetsMap()
+        {
+            var map = new Dictionary<string, Vector3>(StringComparer.OrdinalIgnoreCase);
+            if (_stage == null) return map;
+            var stand = _stage.GetComponentsInChildren<Transform>(true)
+                .FirstOrDefault(t => t.name == "CharacterStandPos");
+            if (stand == null) return map;
+            for (int i = 0; i < stand.childCount; i++)
+            {
+                var child = stand.GetChild(i);
+                map[child.name] = child.localPosition;
+            }
+            return map;
         }
 
         public void Pause() => _playing = false;
 
         public void Resume() => _playing = true;
 
-        /// <summary>Moves the playhead, so the viewer can scrub.</summary>
         public void Seek(float time)
         {
-            if (_anim == null || _state == null) return;
-            Time = Mathf.Clamp(time, 0f, _clip.length);
-            _state.time = Time;
-            _anim.Sample();
+            if (_dancers.Count == 0 || _primaryClip == null) return;
+            Time = Mathf.Clamp(time, 0f, _primaryClip.length);
+            for (int i = 0; i < _dancers.Count; i++)
+            {
+                var d = _dancers[i];
+                if (d.Anim == null || d.State == null) continue;
+                d.State.time = Mathf.Clamp(Time, 0f, d.Clip != null ? d.Clip.length : Time);
+                d.Anim.Sample();
+            }
             TickCamera();
         }
 
-        /// <summary>Advances the clock. Called once a frame while playing.</summary>
         public void Tick(float delta)
         {
-            if (_anim == null || _state == null) return;
+            if (_dancers.Count == 0 || _primaryClip == null) return;
 
-            // The Animation component owns the clock while it runs, so pausing
-            // is a matter of freezing its speed and reading the time back.
-            _anim.wrapMode = Loop ? WrapMode.Loop : WrapMode.ClampForever;
-            _state.speed = _playing ? Mathf.Clamp(Speed, 0.1f, 4f) : 0f;
-            if (!Loop && _playing && _clip != null && _state.time >= _clip.length)
+            var wrap = Loop ? WrapMode.Loop : WrapMode.ClampForever;
+            float spd = _playing ? Mathf.Clamp(Speed, 0.1f, 4f) : 0f;
+
+            var primary = _dancers[0];
+            if (primary.Anim != null && primary.State != null)
             {
-                _playing = false;
-                _state.speed = 0f;
+                primary.Anim.wrapMode = wrap;
+                primary.State.speed = spd;
+                if (!Loop && _playing && primary.State.time >= _primaryClip.length)
+                {
+                    _playing = false;
+                    spd = 0f;
+                    primary.State.speed = 0f;
+                }
+                Time = primary.State.time;
             }
-            Time = _state.time;
+
+            for (int i = 1; i < _dancers.Count; i++)
+            {
+                var d = _dancers[i];
+                if (d.Anim == null || d.State == null) continue;
+                d.Anim.wrapMode = wrap;
+                d.State.speed = spd;
+                if (Mathf.Abs(d.State.time - Time) > 0.04f)
+                    d.State.time = Mathf.Repeat(Time, Mathf.Max(0.01f, d.Clip.length));
+            }
+
             TickCamera();
+        }
+
+        void StopDancers()
+        {
+            for (int i = 0; i < _dancers.Count; i++)
+            {
+                var d = _dancers[i];
+                if (d.Body != null && d.Anchor != null && d.Body.transform.parent == d.Anchor)
+                {
+                    d.Body.transform.SetParent(null, false);
+                    d.Body.transform.position = Vector3.zero;
+                    d.Body.transform.rotation = Quaternion.identity;
+                }
+                if (d.Anim != null)
+                {
+                    d.Anim.Stop();
+                    UnityEngine.Object.Destroy(d.Anim);
+                }
+            }
+            _dancers.Clear();
+            _dancerRoots.Clear();
+
+            foreach (var a in _anchors)
+                if (a != null) UnityEngine.Object.Destroy(a);
+            _anchors.Clear();
+
+            _primaryClip = null;
+            _playing = false;
         }
 
         public void Stop()
         {
-            if (_anim != null)
-            {
-                _anim.Stop();
-                UnityEngine.Object.Destroy(_anim);
-            }
-            _anim = null;
-            _state = null;
-            _clip = null;
-            _playing = false;
+            StopDancers();
             Current = null;
             Time = 0f;
         }
 
-        /// <summary>
-        /// Puts the song's stage in the scene: the choreography rig (which holds
-        /// the dancer slots and the camera rig) and the stage geometry.
-        ///
-        /// The camera animation is played on the rig at the same playhead as the
-        /// dance, so <see cref="CameraPose"/> gives the shot the game would cut
-        /// to at that moment in the song.
-        /// </summary>
         public bool LoadStage(Song song)
         {
             ClearStage();
             if (song == null) return false;
 
-            var rigBundle = TryLoad(CuttBundle(song));
+            string cuttBundle = CuttBundle(song);
+            var rigBundle = TryLoad(cuttBundle);
             var rigPrefab = rigBundle?.LoadAllAssets().OfType<GameObject>().FirstOrDefault();
             if (rigPrefab != null)
             {
                 _stage = UnityEngine.Object.Instantiate(rigPrefab);
                 _stage.name = "live rig";
                 foreach (var renderer in _stage.GetComponentsInChildren<Renderer>(true))
-                    renderer.enabled = false;                       // bones only
+                    renderer.enabled = false;
 
-                // The clip's binding paths are CameraRig/Positions and
-                // CameraRig/LookAt, so its Animator must sit on the prefab root.
                 _cameraRoot = _stage;
                 _cameraPos = Descend(_stage.transform, "CameraRig", "Positions");
                 _cameraLook = Descend(_stage.transform, "CameraRig", "LookAt");
                 LoadCameraClip(song);
             }
 
-            string stageName = "3d_stage_" + song.Background + ".unity3d";
+            // Parse the 60fps Cutt director camera timeline straight from 3d_cutt_*.unity3d
+            try
+            {
+                byte[] cuttPlain = _host.ReadPlainUnityFs(cuttBundle);
+                _cuttTimeline = CuttTimeline.TryParse(cuttPlain);
+                if (_cuttTimeline != null && _cuttTimeline.HasCamera)
+                {
+                    Debug.Log($"[cutt] {cuttBundle}: {_cuttTimeline.PosKeys.Count} pos, " +
+                              $"{_cuttTimeline.LookAtKeys.Count} look, {_cuttTimeline.FovKeys.Count} fov, " +
+                              $"{_cuttTimeline.RollKeys.Count} roll keys");
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[cutt] {cuttBundle}: {e.Message}");
+            }
+
+            // Prefer Rich (_hq) stage geometry & textures when cached
+            string hqStage = $"{CgssBundles.StagePrefix}{song.Background:D4}_hq{CgssBundles.Unity3dExt}";
+            string sdStage = $"{CgssBundles.StagePrefix}{song.Background:D4}{CgssBundles.Unity3dExt}";
+            string rawStage = $"{CgssBundles.StagePrefix}{song.Background}{CgssBundles.Unity3dExt}";
+            string stageName = _host.Has(hqStage) ? hqStage : (_host.Has(sdStage) ? sdStage : rawStage);
+
             var stageBundle = TryLoad(stageName);
             var stagePrefab = stageBundle?.LoadAllAssets().OfType<GameObject>().FirstOrDefault();
             if (stagePrefab != null)
@@ -341,29 +530,158 @@ namespace CGSSViewer.App
                 var geometry = UnityEngine.Object.Instantiate(stagePrefab);
                 geometry.name = "live stage " + song.Background;
 
-                var textures = _host.Textures(stageName);
-                foreach (var renderer in geometry.GetComponentsInChildren<Renderer>(true))
-                {
-                    var material = CharacterBuilder.NewMaterial(textures.FirstOrDefault());
-                    var slots = Mathf.Max(1, renderer.sharedMaterials.Length);
-                    renderer.sharedMaterials = Enumerable.Repeat(material, slots).ToArray();
-                }
+                RemapStageMaterials(geometry, stageName);
 
                 if (_stage == null) _stage = geometry;
                 else geometry.transform.SetParent(_stage.transform, false);
             }
 
-            Debug.Log($"[live] stage rig={(_stage != null)} geometry={stagePrefab != null} " +
-                      $"camera={(_cameraClip != null ? _cameraClip.name : "none")}");
+            SyncFormationToStage();
             return _stage != null;
         }
 
-        /// <summary>
-        /// The camera's pose at the current playhead. False when the song has no
-        /// camera animation, in which case the viewer keeps its own orbit.
-        /// </summary>
+        void RemapStageMaterials(GameObject stageGeometry, string stageBundleName)
+        {
+            var textures = _host.Textures(stageBundleName);
+            Dictionary<string, CuttTimeline.StageMatInfo> matInfos;
+            try
+            {
+                matInfos = CuttTimeline.ReadStageMaterials(_host.ReadPlainUnityFs(stageBundleName));
+            }
+            catch (Exception)
+            {
+                matInfos = new Dictionary<string, CuttTimeline.StageMatInfo>(StringComparer.OrdinalIgnoreCase);
+            }
+
+            foreach (var renderer in stageGeometry.GetComponentsInChildren<Renderer>(true))
+            {
+                var origMats = renderer.sharedMaterials;
+                int count = origMats != null && origMats.Length > 0 ? origMats.Length : 1;
+                var rebuilt = new Material[count];
+                bool hideRenderer = false;
+
+                for (int i = 0; i < count; i++)
+                {
+                    Material orig = origMats != null && i < origMats.Length ? origMats[i] : null;
+                    string matName = CleanMatName(orig != null ? orig.name : renderer.name);
+                    matInfos.TryGetValue(matName, out var info);
+
+                    string shaderLow = (info.ShaderName ?? "").ToLowerInvariant();
+                    string matLow = matName.ToLowerInvariant();
+
+                    if (shaderLow.Contains("confettinotex") || matLow.Contains("confetti"))
+                    {
+                        hideRenderer = true;
+                        rebuilt[i] = CharacterBuilder.NewTintedMaterial(null, new Color(1, 1, 1, 0), true);
+                        _stageMaterials.Add(rebuilt[i]);
+                        continue;
+                    }
+
+                    Texture2D tex = MatchStageTexture(textures, orig, info, matName);
+                    Color tint = info.Name != null ? info.Tint : Color.white;
+
+                    bool isAdditive = shaderLow.Contains("addlight") || shaderLow.Contains("additive")
+                        || matLow.Contains("washlight") || matLow.Contains("footlight")
+                        || matLow.Contains("mirrorscan") || matLow.Contains("cilinglight")
+                        || matLow.Contains("ceilinglight") || matLow.Contains("laser")
+                        || matLow.Contains("flare") || matLow.Contains("shaft");
+
+                    bool isMirror = shaderLow.Contains("mirrorreflection") || matLow.EndsWith("_mirror", StringComparison.Ordinal);
+                    bool isShadow = shaderLow.Contains("shadow") || matLow.EndsWith("_shadow", StringComparison.Ordinal);
+
+                    Material mat;
+                    if (isAdditive)
+                    {
+                        Color beamColor = new Color(tint.r, tint.g, tint.b, Mathf.Clamp(tint.a * 0.42f, 0.12f, 0.55f));
+                        mat = CharacterBuilder.NewAdditiveMaterial(tex, beamColor);
+                    }
+                    else if (isMirror)
+                    {
+                        mat = CharacterBuilder.NewTintedMaterial(tex, new Color(0.14f, 0.16f, 0.22f, 1f), false);
+                    }
+                    else if (isShadow)
+                    {
+                        hideRenderer = true;
+                        mat = CharacterBuilder.NewTintedMaterial(null, new Color(1, 1, 1, 0), true);
+                    }
+                    else
+                    {
+                        mat = CharacterBuilder.NewTintedMaterial(tex, tint, false);
+                    }
+
+                    mat.name = matName;
+                    _stageMaterials.Add(mat);
+                    rebuilt[i] = mat;
+                }
+
+                renderer.sharedMaterials = rebuilt;
+                if (hideRenderer) renderer.enabled = false;
+            }
+        }
+
+        static string CleanMatName(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            const string inst = " (Instance)";
+            return raw.EndsWith(inst, StringComparison.Ordinal)
+                ? raw.Substring(0, raw.Length - inst.Length)
+                : raw;
+        }
+
+        static Texture2D MatchStageTexture(IReadOnlyList<Texture2D> textures, Material orig,
+                                           CuttTimeline.StageMatInfo info, string matName)
+        {
+            if (textures == null || textures.Count == 0) return null;
+
+            string wanted = !string.IsNullOrEmpty(info.MainTexName) ? info.MainTexName
+                : (!string.IsNullOrEmpty(info.FilterTexName) ? info.FilterTexName
+                : (orig != null && orig.mainTexture != null ? orig.mainTexture.name : null));
+
+            if (!string.IsNullOrEmpty(wanted))
+            {
+                var exact = textures.FirstOrDefault(t => t != null &&
+                    string.Equals(t.name, wanted, StringComparison.OrdinalIgnoreCase));
+                if (exact != null) return exact;
+            }
+
+            // Heuristic suffix match: mt_stg_4032_Default_B -> tx_stg_4032_B
+            string lowMat = matName.ToLowerInvariant();
+            if (lowMat.EndsWith("_b", StringComparison.Ordinal))
+            {
+                var bTex = textures.FirstOrDefault(t => t != null && t.name.EndsWith("_B", StringComparison.OrdinalIgnoreCase));
+                if (bTex != null) return bTex;
+            }
+            if (lowMat.EndsWith("_a", StringComparison.Ordinal))
+            {
+                var aTex = textures.FirstOrDefault(t => t != null && t.name.EndsWith("_A", StringComparison.OrdinalIgnoreCase));
+                if (aTex != null) return aTex;
+            }
+
+            // Prefer primary stage atlas (largest non-reticulation/non-scan texture)
+            return textures
+                       .Where(t => t != null &&
+                                   t.name.IndexOf("reticulation", StringComparison.OrdinalIgnoreCase) < 0 &&
+                                   t.name.IndexOf("mirrorscan", StringComparison.OrdinalIgnoreCase) < 0)
+                       .OrderByDescending(t => (long)t.width * t.height)
+                       .FirstOrDefault()
+                   ?? textures.FirstOrDefault(t => t != null);
+        }
+
         public bool CameraPose(out Vector3 position, out Quaternion rotation)
         {
+            return CameraPose(out position, out rotation, out _);
+        }
+
+        public bool CameraPose(out Vector3 position, out Quaternion rotation, out float fov)
+        {
+            fov = 26f;
+            if (_cuttTimeline != null && _cuttTimeline.HasCamera &&
+                _cuttTimeline.Evaluate(Time, _dancerRoots, _stage != null ? _stage.transform : null,
+                                       out position, out rotation, out fov))
+            {
+                return true;
+            }
+
             position = Vector3.zero;
             rotation = Quaternion.identity;
             if (_cameraPos == null) return false;
@@ -381,7 +699,7 @@ namespace CGSSViewer.App
         {
             if (string.IsNullOrEmpty(song.Camera)) return;
 
-            var bundle = TryLoad("3d_cutt_ac_" + song.Camera + ".unity3d");
+            var bundle = TryLoad(CgssBundles.CuttCamPrefix + song.Camera + CgssBundles.Unity3dExt);
             if (bundle == null) return;
 
             var assets = bundle.LoadAllAssets();
@@ -408,34 +726,15 @@ namespace CGSSViewer.App
             {
                 var animator = root.GetComponent<Animator>();
                 if (animator == null) animator = root.AddComponent<Animator>();
-                _cameraGraph = UnityEngine.Playables.PlayableGraph.Create("camera");
-                _cameraPlayable = UnityEngine.Animations.AnimationClipPlayable.Create(_cameraGraph, _cameraClip);
-                var output = UnityEngine.Animations.AnimationPlayableOutput.Create(_cameraGraph, "cam", animator);
+                _cameraGraph = PlayableGraph.Create("camera");
+                _cameraPlayable = AnimationClipPlayable.Create(_cameraGraph, _cameraClip);
+                var output = AnimationPlayableOutput.Create(_cameraGraph, "cam", animator);
                 output.SetSourcePlayable(_cameraPlayable);
                 _cameraGraph.Play();
                 _cameraGraph.Evaluate(0f);
             }
-
-            Debug.Log($"[cam] {_cameraClip.name} len={_cameraClip.length:F2}s legacy={_cameraClip.legacy} " +
-                      $"root={root.name} state={(_cameraState != null ? "legacy" : "graph")}");
-
-            // Prove the clip actually drives the rig: a still camera means the
-            // bindings do not resolve against this hierarchy.
-            for (int i = 0; i < 2; i++)
-            {
-                float t = i == 0 ? 0f : Mathf.Min(_cameraClip.length * 0.5f, 30f);
-                if (_cameraState != null) { _cameraState.time = t; _stageAnim.Sample(); }
-                else { _cameraPlayable.SetTime(t); _cameraGraph.Evaluate(0f); }
-
-                Debug.Log($"[cam]   t={t:F1} pos={(_cameraPos != null ? _cameraPos.position.ToString() : "none")} " +
-                          $"look={(_cameraLook != null ? _cameraLook.position.ToString() : "none")}");
-            }
-
-            if (_cameraState != null) { _cameraState.time = 0f; _stageAnim.Sample(); }
-            else { _cameraPlayable.SetTime(0f); _cameraGraph.Evaluate(0f); }
         }
 
-        /// <summary>Moves the stage's camera to the song's playhead.</summary>
         void TickCamera()
         {
             if (_cameraClip == null) return;
@@ -458,6 +757,14 @@ namespace CGSSViewer.App
             if (_cameraGraph.IsValid()) _cameraGraph.Destroy();
             _cameraGraph = default;
 
+            // Unparent dancer anchors before destroying stage so formation idols survive stage changes
+            foreach (var a in _anchors)
+                if (a != null) a.transform.SetParent(null, false);
+
+            foreach (var m in _stageMaterials)
+                if (m != null) UnityEngine.Object.Destroy(m);
+            _stageMaterials.Clear();
+
             if (_stage != null) UnityEngine.Object.Destroy(_stage);
             _stage = null;
             _stageAnim = null;
@@ -466,12 +773,9 @@ namespace CGSSViewer.App
             _cameraPos = null;
             _cameraLook = null;
             _cameraRoot = null;
+            _cuttTimeline = null;
         }
 
-        /// <summary>
-        /// The formation the choreography expects: where each dancer stands.
-        /// The rig carries a CharacterStandPos node with a child per slot.
-        /// </summary>
         public IReadOnlyList<(string name, Vector3 position)> Formation()
         {
             var result = new List<(string, Vector3)>();
@@ -490,12 +794,11 @@ namespace CGSSViewer.App
             return result;
         }
 
-        /// <summary>Cutt_Absolute -> 3d_cutt_absolute.unity3d.</summary>
         static string CuttBundle(Song song)
         {
             string key = song.Cutt;
             if (key.StartsWith("Cutt_", StringComparison.OrdinalIgnoreCase)) key = key.Substring(5);
-            return "3d_cutt_" + key.ToLowerInvariant() + ".unity3d";
+            return CgssBundles.CuttPrefix + key.ToLowerInvariant() + CgssBundles.Unity3dExt;
         }
 
         static Transform Descend(Transform root, params string[] path)

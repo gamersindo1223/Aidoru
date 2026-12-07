@@ -56,6 +56,17 @@ namespace CGSSViewer.Assets
 
         public bool Has(string name) => _index.TryGet(name, out var info) && info.Present;
 
+        /// <summary>
+        /// Unwraps the outer LZ4 container and returns the raw UnityFS archive bytes
+        /// so TypeTree-based stage/timeline readers can inspect serialized fields.
+        /// </summary>
+        public byte[] ReadPlainUnityFs(string name)
+        {
+            if (!_index.TryGet(name, out var info) || !info.Present) return null;
+            byte[] raw = File.ReadAllBytes(_index.PathOf(info));
+            return Unwrap(raw, name);
+        }
+
         public AssetBundle Load(string name)
         {
             if (_open.TryGetValue(name, out var already)) return already;

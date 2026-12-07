@@ -180,9 +180,14 @@ namespace CGSSViewer.App
             GUI.color = Color.white;
 
             GUI.color = new Color(0, 0, 0, 0.72f);
-            GUI.DrawTexture(new Rect(0, 0, Screen.width, 28), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(0, 0, Screen.width, 32), Texture2D.whiteTexture);
             GUI.color = Color.white;
-            GUI.Label(new Rect(12, 6, Screen.width - 24, 22), _status);
+            GUI.Label(new Rect(12, 5, Screen.width - 124, 22), _status);
+            if (GUI.Button(new Rect(Screen.width - 98f, 4f, 88f, 24f), "← Back (Esc)", UiTheme.Button))
+            {
+                Visible = false;
+                return;
+            }
 
             const float charaWidth = 210f;
             const float costumeWidth = 96f;

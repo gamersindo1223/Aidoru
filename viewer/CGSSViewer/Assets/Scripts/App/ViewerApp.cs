@@ -4,31 +4,39 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using CGSSViewer.Assets;
+using CGSSViewer.Generated;
 using UnityEngine;
 
 namespace CGSSViewer.App
 {
     /// <summary>
-    /// The viewer itself: pick an idol from the game's own asset cache, see her
-    /// assembled and lit, turn her around, change costume, take a picture.
-    ///
-    /// It is a plain player application -- no EditorWindow -- and it reads the
-    /// downloaded cache directly; <see cref="BundleHost"/> retargets the Android
-    /// bundles in memory, so nothing has to be converted first.
-    ///
-    ///     CGSSViewer.exe [--chara 0020] [--costume 9001] [--shot out.png]
-    ///
-    /// Drag with the right mouse button to orbit, wheel to zoom.
+    /// Main CGSS desktop viewer &amp; 3D Live MV theater.
     /// </summary>
     public sealed class ViewerApp : MonoBehaviour
     {
+        static readonly string[] SlotShortLabels = { "C", "L1", "R1", "L2", "R2" };
+        static readonly string[] LiveSingMouths =
+        {
+            "face00_mouth_close",
+            "face00_mouth_a",
+            "face00_mouth_i",
+            "face00_mouth_u",
+            "face00_mouth_e",
+            "face00_mouth_o",
+            "face01_mouth_smile01",
+        };
+
         BundleIndex _index;
         BundleHost _host;
+        BodyCatalog _bodyCatalog;
         CharacterBuilder _builder;
+        readonly CharacterBuilder[] _unitBuilders = new CharacterBuilder[4];
 
         readonly Dictionary<string, string> _bodies = new Dictionary<string, string>(StringComparer.Ordinal);
         readonly Dictionary<string, List<string>> _headsById = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         readonly List<string> _idols = new List<string>();
+        readonly List<int> _filteredIdols = new List<int>();
+        readonly List<int> _filteredSongs = new List<int>();
 
         int _idolAt = -1;
         int _costumeAt;
@@ -38,6 +46,7 @@ namespace CGSSViewer.App
         string _wantFace;
         string _wantAcc;
         string _shot;
+        string _shotGui;
         string _facesDir;
         string _accsDir;
         string _face = "normal";
@@ -56,16 +65,17 @@ namespace CGSSViewer.App
         RoomViewer _room;
         AssetBrowser _browser;
         LiveEffects _liveEffects;
+
         Light _keyLight;
-        float _lightIntensity = 1.2f;
-        float _lightElevation = 40f;
-        float _lightAzimuth = 25f;
+        float _lightIntensity = 1.15f;
+        float _lightElevation = 36f;
+        float _lightAzimuth = 22f;
         int _bgPreset;
-        bool _showSceneControls;
+        float _freeFov = 26f;
+
         string _exportGltfDir;
         string _exportFbxDir;
         string _benchOut;
-        float _startupSec;
         Coroutine _audioPlayback;
         bool _jukebox;
         bool _wantCards;
@@ -75,11 +85,26 @@ namespace CGSSViewer.App
         string _wantUv;
         int _wantRoomAt;
         int _wantCardAt;
+
+        // UI state (strictly non-overlapping docks)
+        bool _hideUi;
+        int _leftTab;           // 0 = Idols & Costumes, 1 = Live MV & Unit
+        int _rightTab;          // 0 = Face & Gear, 1 = Light & Cam
+        bool _collapseLeft;
+        bool _collapseRight;
+        string _idolSearch = "";
+        string _songSearch = "";
+        bool _audioOnlySongs;
+        bool _unitMode = true;
+        bool _autoCast = true;
+        int _editingUnitSlot = -1;
+        readonly string[] _unitHeads = new string[5];
+
         string _storyName;
         int _songAt = -1;
         Vector2 _songScroll;
-        bool _showSongs;
-        bool _liveCam;
+        Vector2 _costumeScroll;
+        bool _liveCam = true;
 
         readonly List<string> _comics = new List<string>();
         int _comicAt = -1;
@@ -101,15 +126,14 @@ namespace CGSSViewer.App
 
         Camera _cam;
         Vector3 _pivot;
-        float _yaw = 160f;
-        float _pitch = 8f;
+        float _yaw = 180f;
+        float _pitch = 6f;
         float _distance = 3f;
         float _fit = 3f;
         bool _dragging;
         Vector3 _dragFrom;
 
-        Vector2 _scroll;
-        bool _showList = true;
+        Vector2 _idolScroll;
 
         void Start()
         {
@@ -121,9 +145,9 @@ namespace CGSSViewer.App
             }
             _cam.clearFlags = CameraClearFlags.SolidColor;
             _cam.backgroundColor = new Color(0.07f, 0.08f, 0.10f);
-            _cam.fieldOfView = 26f;
-            _cam.nearClipPlane = 0.02f;
-            _cam.farClipPlane = 200f;
+            _cam.fieldOfView = _freeFov;
+            _cam.nearClipPlane = 0.03f;
+            _cam.farClipPlane = 250f;
             if (_cam.GetComponent<AudioListener>() == null)
                 _cam.gameObject.AddComponent<AudioListener>();
             _audio = new AudioPlayer(gameObject);
@@ -142,9 +166,12 @@ namespace CGSSViewer.App
                 return;
             }
 
+            string master = Path.Combine(ViewerPaths.Data, "master");
+            _bodyCatalog = new BodyCatalog(_index, master);
+
             BuildCatalog();
             Debug.Log($"[viewer] {_idols.Count} idols, {_headsById.Values.Sum(l => l.Count)} costumes, " +
-                      $"{_bodies.Count} bodies from {ViewerPaths.Index}");
+                      $"{_bodyCatalog.MeshDressCount} body dresses from {ViewerPaths.Index}");
 
             _live = new LiveStage(_index, _host);
             if (_live.LoadCatalog())
@@ -152,7 +179,6 @@ namespace CGSSViewer.App
             else
                 Debug.Log($"[live] song table: {_live.Error}");
 
-            string master = Path.Combine(ViewerPaths.Data, "master");
             var labelClock = System.Diagnostics.Stopwatch.StartNew();
             _labels = MasterLabels.Load(
                 Path.Combine(master, "labels.bin"),
@@ -160,8 +186,9 @@ namespace CGSSViewer.App
                 _idols, _live.Songs.Select(s => s.MusicId));
             Debug.Log($"[labels] ready in {labelClock.ElapsedMilliseconds} ms");
 
-            // Overlays (Cards, Sprites, Room, AssetBrowser, StoryVisuals) are
-            // created lazily on first open so startup stays fast.
+            RebuildIdolFilter();
+            RebuildSongFilter();
+
             _storyAudio = Safe(() => new StoryAudio(gameObject, _host), "story-audio");
             _liveEffects = Safe(() => new LiveEffects(_index, _host), "live-effects");
             EnsureKeyLight();
@@ -196,8 +223,10 @@ namespace CGSSViewer.App
                 return;
             }
 
-            int at = _idols.IndexOf(_wantChara ?? "");
+            int defaultAt = _idols.IndexOf("0101"); // Shimamura Uzuki when no --chara passed
+            int at = !string.IsNullOrEmpty(_wantChara) ? _idols.IndexOf(_wantChara) : defaultAt;
             LoadIdol(at >= 0 ? at : 0, 0, _wantCostume);
+            InitDefaultUnitHeads();
 
             if (!string.IsNullOrEmpty(_wantFace)) ApplyFace(_wantFace);
             if (!string.IsNullOrEmpty(_wantAcc))
@@ -207,9 +236,14 @@ namespace CGSSViewer.App
                 else Debug.Log($"[acc] no accessory {_wantAcc}");
             }
             if (!string.IsNullOrEmpty(_shot)) StartCoroutine(Capture());
+            if (!string.IsNullOrEmpty(_shotGui)) StartCoroutine(CaptureWithGui());
             if (!string.IsNullOrEmpty(_facesDir)) StartCoroutine(CaptureFaces());
             if (!string.IsNullOrEmpty(_accsDir)) StartCoroutine(CaptureAccessories());
-            if (!string.IsNullOrEmpty(_wantSong) && int.TryParse(_wantSong, out int songId)) StartSong(songId);
+            if (!string.IsNullOrEmpty(_wantSong) && int.TryParse(_wantSong, out int songId))
+            {
+                _leftTab = 1;
+                StartSong(songId);
+            }
             if (!string.IsNullOrEmpty(_livesDir)) StartCoroutine(CaptureLive());
 
             if (!string.IsNullOrEmpty(_wantComic))
@@ -233,10 +267,9 @@ namespace CGSSViewer.App
 
             if (_jukebox)
             {
-                var first = _live.Songs.FirstOrDefault(s => _audio.HasAudio(s.MusicId));
+                _leftTab = 1;
+                var first = _live.Songs.FirstOrDefault(s => _audio.HasAudio(s.MusicId)) ?? _live.Songs.FirstOrDefault();
                 if (first != null) StartSong(first.Id);
-                else Debug.Log("[audio] no decoded songs; run tools/export_song_audio.py");
-                _showSongs = true;
             }
 
             if (!string.IsNullOrEmpty(_wantUv) && _liveEffects != null)
@@ -282,44 +315,103 @@ namespace CGSSViewer.App
             }
         }
 
+        void InitDefaultUnitHeads()
+        {
+            string[] iconic = { "0101", "0167", "0234", "0134", "0271" };
+            for (int i = 0; i < 5; i++)
+            {
+                if (i == 0 && _idolAt >= 0 && _idolAt < _idols.Count)
+                {
+                    var list = _headsById[_idols[_idolAt]];
+                    _unitHeads[0] = list[Mathf.Clamp(_costumeAt, 0, list.Count - 1)];
+                    continue;
+                }
+                string pickId = _headsById.ContainsKey(iconic[i])
+                    ? iconic[i]
+                    : _idols[(Mathf.Max(0, _idolAt) + i * 7) % _idols.Count];
+                _unitHeads[i] = _headsById[pickId][0];
+            }
+        }
+
+        void ApplySongLineupToUnit(int songId)
+        {
+            var lineup = _bodyCatalog?.GetLiveLineup(songId);
+            var used = new HashSet<string>(StringComparer.Ordinal);
+            string[] fallback = { "0101", "0167", "0234", "0134", "0271", "0111", "0198", "0127" };
+
+            for (int slot = 0; slot < 5; slot++)
+            {
+                string head = null;
+                if (lineup != null && slot < lineup.Length && !string.IsNullOrEmpty(lineup[slot].CharaId))
+                {
+                    string cid = lineup[slot].CharaId;
+                    string did = lineup[slot].DressId;
+                    if (_headsById.TryGetValue(cid, out var cHeads) && cHeads.Count > 0)
+                    {
+                        head = !string.IsNullOrEmpty(did)
+                            ? (cHeads.FirstOrDefault(h => h.Contains("_" + did)) ?? cHeads[0])
+                            : cHeads[0];
+                        used.Add(cid);
+                    }
+                }
+
+                if (head == null)
+                {
+                    if (slot == 0 && _idolAt >= 0 && _idolAt < _idols.Count)
+                    {
+                        string curId = _idols[_idolAt];
+                        var list = _headsById[curId];
+                        head = list[Mathf.Clamp(_costumeAt, 0, list.Count - 1)];
+                        used.Add(curId);
+                    }
+                    else
+                    {
+                        string chosenId = fallback.FirstOrDefault(fid => _headsById.ContainsKey(fid) && !used.Contains(fid));
+                        if (chosenId == null)
+                        {
+                            for (int k = 0; k < _idols.Count; k++)
+                            {
+                                string cand = _idols[(Mathf.Max(0, _idolAt) + k * 5 + slot) % _idols.Count];
+                                if (!used.Contains(cand)) { chosenId = cand; break; }
+                            }
+                        }
+                        chosenId ??= _idols[slot % _idols.Count];
+                        used.Add(chosenId);
+                        head = _headsById[chosenId][0];
+                    }
+                }
+                _unitHeads[slot] = head;
+            }
+        }
+
         string StoryName(string want)
         {
             if (string.IsNullOrEmpty(want)) return _stories.FirstOrDefault();
-            if (want.EndsWith(".unity3d", StringComparison.Ordinal))
+            if (want.EndsWith(CgssBundles.Unity3dExt, StringComparison.Ordinal))
                 return _stories.Contains(want) ? want : null;
             if (int.TryParse(want, out int id))
             {
-                string exact = $"story_storydata_{id:D7}.unity3d";
+                string exact = $"{CgssBundles.StoryScriptPrefix}{id:D7}{CgssBundles.Unity3dExt}";
                 if (_stories.Contains(exact)) return exact;
             }
             return _stories.FirstOrDefault(s => s.IndexOf(want, StringComparison.Ordinal) >= 0);
         }
 
-        /// <summary>Reads and decodes the TextAsset of one story bundle.</summary>
         bool LoadStory(string name)
         {
             try
             {
                 var bundle = _host.Load(name);
                 var text = bundle.LoadAllAssets().OfType<TextAsset>().FirstOrDefault();
-                if (text == null)
-                {
-                    Debug.Log($"[story] {name}: no TextAsset");
-                    return false;
-                }
+                if (text == null) return false;
 
                 var script = new StoryScript();
-                if (!script.Parse(text.bytes))
-                {
-                    Debug.Log($"[story] {name}: {script.Error}");
-                    return false;
-                }
+                if (!script.Parse(text.bytes)) return false;
 
                 _story = script;
                 _storyName = name;
                 _storyAt = 0;
                 _status = $"{name}  ·  {script.Rows.Count} commands  ·  {script.Lines.Count} lines";
-                Debug.Log("[story] " + _status);
                 return true;
             }
             catch (Exception e)
@@ -329,11 +421,9 @@ namespace CGSSViewer.App
             }
         }
 
-        /// <summary>Opens the reader with its art, voice bank and opening BGM.</summary>
         void EnterStory()
         {
             if (_story == null) return;
-
             CloseOverlays();
             _storyMode = true;
             _comicMode = false;
@@ -348,6 +438,13 @@ namespace CGSSViewer.App
             ShowStoryLine(0);
         }
 
+        void ExitStory()
+        {
+            _storyMode = false;
+            _storyAudio?.Stop();
+            RefreshStatus();
+        }
+
         void ShowStoryLine(int at)
         {
             if (_story == null || _story.Lines.Count == 0) return;
@@ -357,22 +454,51 @@ namespace CGSSViewer.App
 
         static int StoryId(string name)
         {
-            const string prefix = "story_storydata_";
+            string prefix = CgssBundles.StoryScriptPrefix;
             if (name == null || !name.StartsWith(prefix, StringComparison.Ordinal)) return 0;
             int end = name.LastIndexOf('.');
             if (end < 0) end = name.Length;
             return int.TryParse(name.Substring(prefix.Length, end - prefix.Length), out int id) ? id : 0;
         }
 
-        /// <summary>Starts a song by its id, on the character already built.</summary>
+        void ClearUnitFollowers()
+        {
+            for (int i = 0; i < _unitBuilders.Length; i++)
+            {
+                if (_unitBuilders[i] != null)
+                {
+                    _unitBuilders[i].Dispose();
+                    _unitBuilders[i] = null;
+                }
+            }
+        }
+
+        public void StopLiveMv()
+        {
+            _liveEffects?.Detach();
+            _live?.Stop();
+            _live?.ClearStage();
+            _audio?.Stop();
+            ClearUnitFollowers();
+
+            if (_builder?.Root != null)
+            {
+                _builder.Root.transform.SetParent(null, false);
+                _builder.Root.transform.position = Vector3.zero;
+                _builder.Root.transform.rotation = Quaternion.identity;
+            }
+
+            _cam.fieldOfView = _freeFov;
+            _liveCam = false;
+            ApplyFace(_face);
+            Frame();
+            PlaceCamera();
+            RefreshStatus();
+        }
+
         void StartSong(int songId)
         {
             if (_live == null) return;
-            if (_builder?.Body == null)
-            {
-                Debug.Log("[live] no body to dance");
-                return;
-            }
 
             var song = _live.Songs.FirstOrDefault(s => s.Id == songId);
             if (song == null)
@@ -381,9 +507,69 @@ namespace CGSSViewer.App
                 return;
             }
 
-            if (!_live.Play(song, _builder.Body))
+            if (_autoCast)
+                ApplySongLineupToUnit(song.Id);
+
+            // Ensure Center dancer matches _unitHeads[0] (or current _builder)
+            string wantedCenter = !string.IsNullOrEmpty(_unitHeads[0])
+                ? _unitHeads[0]
+                : (_idolAt >= 0 ? _headsById[_idols[_idolAt]][_costumeAt] : null);
+
+            if (_builder?.Body == null || (!string.IsNullOrEmpty(wantedCenter) &&
+                _unitMode && _autoCast && !CurrentBuilderMatches(wantedCenter)))
             {
-                Debug.Log($"[live] {_live.Error}");
+                BodyCatalog.ParseHeadName(wantedCenter, out string cid, out string did);
+                int idx = cid != null ? _idols.IndexOf(cid) : -1;
+                if (idx >= 0) LoadIdol(idx, 0, did);
+            }
+
+            if (_builder?.Body == null)
+            {
+                _status = "live: no character body available";
+                Debug.LogWarning("[live] no body to dance");
+                return;
+            }
+
+            _liveEffects?.Detach();
+            _live.Stop();
+            ClearUnitFollowers();
+
+            // Load 3D stage & Cutt camera timeline first so stand locators exist
+            _live.LoadStage(song);
+
+            var bodies = new List<GameObject>(5) { _builder.Body };
+            if (_unitMode)
+            {
+                var lineup = _bodyCatalog?.GetLiveLineup(song.Id);
+                int maxSlots = lineup != null && lineup.Length > 0 && lineup.Length < 5
+                    ? Mathf.Clamp(lineup.Length, 1, 5)
+                    : 5;
+                // Keep 5-member formation unless the song explicitly specifies 2 or 3 members
+                if (lineup != null && lineup.Length == 1) maxSlots = 5;
+
+                for (int slot = 1; slot < maxSlots; slot++)
+                {
+                    string followerHead = _unitHeads[slot];
+                    if (string.IsNullOrEmpty(followerHead)) continue;
+                    var fb = new CharacterBuilder(_index, _host, _bodyCatalog);
+                    if (fb.Build(followerHead) && fb.Body != null)
+                    {
+                        fb.Face?.ApplyPreset("smile");
+                        _unitBuilders[slot - 1] = fb;
+                        bodies.Add(fb.Body);
+                    }
+                    else
+                    {
+                        fb.Dispose();
+                        bodies.Add(null);
+                    }
+                }
+            }
+
+            if (!_live.PlayFormation(song, bodies))
+            {
+                _status = "live: " + (_live.Error ?? "failed to start motion");
+                Debug.LogWarning($"[live] {_live.Error}");
                 return;
             }
 
@@ -391,28 +577,34 @@ namespace CGSSViewer.App
             for (int i = 0; i < _live.Songs.Count; i++)
                 if (_live.Songs[i].Id == song.Id) { _songAt = i; break; }
 
-            // The stage is the choreography's own rig plus its geometry, and its
-            // camera animation is what makes this an MV rather than a dance in
-            // an empty room.
-            _live.LoadStage(song);
             if (_liveEffects != null && _live.StageRoot != null)
                 _liveEffects.Attach(_live.StageRoot, song.Id, song.MusicId);
 
             if (_audioPlayback != null) StopCoroutine(_audioPlayback);
             _audioPlayback = StartCoroutine(_audio.Play(song.MusicId));
 
-            // The game's camera clip targets a camera object outside this rig,
-            // so the viewer's own orbit stays the default. C tries the rig
-            // camera on songs where its bindings do resolve.
-            _liveCam = false;
-            string title = _labels?.SongName(song.MusicId);
-            _status = title != null
-                ? $"live {song.Id}  ·  {title}  ·  {_live.Length:F1}s"
-                : $"live {song.Id}  ·  {song.Cutt}  ·  {_live.Length:F1}s";
+            // Engage the authentic 60fps Cutt director camera automatically!
+            _liveCam = _live.HasDirectorCamera;
+            if (!_liveCam)
+            {
+                _cam.fieldOfView = 32f;
+                _pivot = new Vector3(0f, 1.05f, -0.4f);
+                _yaw = 180f;
+                _pitch = 6f;
+                _distance = _unitMode ? 6.2f : 3.6f;
+                PlaceCamera();
+            }
+
+            RefreshStatus();
             Debug.Log($"[live] {song.Id} {song.Motion} {_live.Length:F2}s " +
-                      $"formation={_live.Formation().Count} stage={_live.HasStage}");
-            Frame();
-            PlaceCamera();
+                      $"dancers={_live.ActiveDancerCount} stage={_live.HasStage} cuttCam={_live.HasDirectorCamera}");
+        }
+
+        bool CurrentBuilderMatches(string headName)
+        {
+            if (_builder == null || string.IsNullOrEmpty(headName)) return false;
+            BodyCatalog.ParseHeadName(headName, out string cid, out string did);
+            return _builder.CharaId == cid && _builder.DressId == did;
         }
 
         void CycleSong(int step)
@@ -431,6 +623,7 @@ namespace CGSSViewer.App
                 switch (args[i])
                 {
                     case "--shot": _shot = Next(args, ref i); break;
+                    case "--shot-gui": _shotGui = Next(args, ref i); break;
                     case "--chara": _wantChara = Next(args, ref i); break;
                     case "--costume": _wantCostume = Next(args, ref i); break;
                     case "--face": _wantFace = Next(args, ref i); break;
@@ -458,24 +651,12 @@ namespace CGSSViewer.App
             }
         }
 
-        static string Next(string[] args, ref int i)
-        {
-            if (i + 1 >= args.Length) return null;
-            return args[++i];
-        }
+        static string Next(string[] args, ref int i) => i + 1 >= args.Length ? null : args[++i];
+        static int Int(string value) => int.TryParse(value, out int parsed) ? parsed : 0;
 
-        static int Int(string value)
-        {
-            return int.TryParse(value, out int parsed) ? parsed : 0;
-        }
-
-        /// <summary>Keeps an optional mode from taking the whole viewer down.</summary>
         static T Safe<T>(Func<T> make, string label) where T : class
         {
-            try
-            {
-                return make();
-            }
+            try { return make(); }
             catch (Exception e)
             {
                 Debug.LogWarning($"[{label}] unavailable: {e.Message}");
@@ -489,14 +670,10 @@ namespace CGSSViewer.App
             {
                 if (!_index.TryGet(name, out var info) || !info.Present) continue;
 
-                if (name.StartsWith("3d_chara_head_", StringComparison.Ordinal) &&
-                    name.EndsWith(".unity3d", StringComparison.Ordinal))
+                if (name.StartsWith(CgssBundles.CharaHeadPrefix, StringComparison.Ordinal) &&
+                    name.EndsWith(CgssBundles.Unity3dExt, StringComparison.Ordinal))
                 {
-                    // Costume heads are `..._<chara>_<costume>.unity3d`. The
-                    // bare `..._<chara>.unity3d` files are head-only card art,
-                    // and _flare/_hq/_sub are variants of a costume already
-                    // listed; none of them can be assembled into a full body.
-                    string stem = name.Substring(0, name.Length - ".unity3d".Length);
+                    string stem = name.Substring(0, name.Length - CgssBundles.Unity3dExt.Length);
                     var parts = stem.Split('_');
                     if (parts.Length != 5 ||
                         parts[3].Length != 4 || !parts[3].All(char.IsDigit) ||
@@ -507,36 +684,34 @@ namespace CGSSViewer.App
                         _headsById[id] = list = new List<string>();
                     list.Add(name);
                 }
-                else if (name.StartsWith("3d_md_body", StringComparison.Ordinal) &&
-                         name.EndsWith(".unity3d", StringComparison.Ordinal))
+                else if (name.StartsWith(CgssBundles.BodyMeshPrefix, StringComparison.Ordinal) &&
+                         name.EndsWith(CgssBundles.Unity3dExt, StringComparison.Ordinal))
                 {
-                    if (name.Contains("_flare") || name.Contains("_hq")) continue;
+                    if (name.Contains("_flare")) continue;
                     string id = BodyIdOf(name);
                     if (id == null) continue;
                     if (!_bodies.TryGetValue(id, out var best) || string.CompareOrdinal(name, best) < 0)
                         _bodies[id] = name;
                 }
-                else if (name.StartsWith("3d_md_acc", StringComparison.Ordinal) &&
-                         name.EndsWith(".unity3d", StringComparison.Ordinal))
+                else if (name.StartsWith(CgssBundles.AccessoryMeshPrefix, StringComparison.Ordinal) &&
+                         name.EndsWith(CgssBundles.Unity3dExt, StringComparison.Ordinal))
                 {
-                    // _hq is the same accessory at higher tessellation, _flare
-                    // is its glowing twin, _sub01 extra parts of another one.
                     if (name.Contains("_hq") || name.Contains("_flare") || name.Contains("_sub")) continue;
-                    string id = name.Substring(9, name.Length - 9 - ".unity3d".Length);
+                    int pLen = CgssBundles.AccessoryMeshPrefix.Length;
+                    string id = name.Substring(pLen, name.Length - pLen - CgssBundles.Unity3dExt.Length);
                     if (id.Length == 0 || !id.All(char.IsDigit)) continue;
                     _accessories.Add(id);
                 }
-                else if (name.StartsWith("comic_", StringComparison.Ordinal) &&
+                else if (name.StartsWith(CgssBundles.ComicPrefix, StringComparison.Ordinal) &&
                          name.EndsWith("_m.unity3d", StringComparison.Ordinal))
                 {
-                    // The _s files are 74x56 thumbnails; _m is the 368x276
-                    // panel the comic viewer actually shows.
                     _comics.Add(name);
                 }
-                else if (name.StartsWith("story_storydata_", StringComparison.Ordinal) &&
-                         name.EndsWith(".unity3d", StringComparison.Ordinal))
+                else if (name.StartsWith(CgssBundles.StoryScriptPrefix, StringComparison.Ordinal) &&
+                         name.EndsWith(CgssBundles.Unity3dExt, StringComparison.Ordinal))
                 {
-                    string id = name.Substring(16, name.Length - 16 - ".unity3d".Length);
+                    int pLen = CgssBundles.StoryScriptPrefix.Length;
+                    string id = name.Substring(pLen, name.Length - pLen - CgssBundles.Unity3dExt.Length);
                     if (id.Length > 0 && id.All(char.IsDigit)) _stories.Add(name);
                 }
             }
@@ -548,13 +723,55 @@ namespace CGSSViewer.App
             _stories.Sort(StringComparer.Ordinal);
         }
 
-        /// <summary>"3d_md_body0020_0_0_0.unity3d" -> "0020".</summary>
         static string BodyIdOf(string bodyName)
         {
-            const string prefix = "3d_md_body";
-            int start = prefix.Length;
-            int end = bodyName.IndexOf('_', start);
-            return end > start ? bodyName.Substring(start, end - start) : null;
+            int start = CgssBundles.BodyMeshPrefix.Length;
+            string stem = bodyName.EndsWith(CgssBundles.Unity3dExt, StringComparison.Ordinal)
+                ? bodyName.Substring(start, bodyName.Length - start - CgssBundles.Unity3dExt.Length)
+                : bodyName.Substring(start);
+            int sep = stem.IndexOf('_');
+            return sep > 0 ? stem.Substring(0, sep) : (stem.Length > 0 ? stem : null);
+        }
+
+        void RebuildIdolFilter()
+        {
+            _filteredIdols.Clear();
+            string q = (_idolSearch ?? "").Trim();
+            for (int i = 0; i < _idols.Count; i++)
+            {
+                string id = _idols[i];
+                if (q.Length > 0)
+                {
+                    string nm = _labels?.IdolName(id) ?? "";
+                    if (id.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        nm.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0)
+                        continue;
+                }
+                _filteredIdols.Add(i);
+            }
+        }
+
+        void RebuildSongFilter()
+        {
+            _filteredSongs.Clear();
+            if (_live == null) return;
+            string q = (_songSearch ?? "").Trim();
+            for (int i = 0; i < _live.Songs.Count; i++)
+            {
+                var s = _live.Songs[i];
+                if (_audioOnlySongs && (_audio == null || !_audio.HasAudio(s.MusicId)))
+                    continue;
+                if (q.Length > 0)
+                {
+                    string title = _labels?.SongName(s.MusicId) ?? "";
+                    string idStr = s.Id.ToString();
+                    if (title.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        s.Cutt.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        idStr.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0)
+                        continue;
+                }
+                _filteredSongs.Add(i);
+            }
         }
 
         void LoadIdol(int at, int costume, string costumeHint = null)
@@ -563,23 +780,26 @@ namespace CGSSViewer.App
             _idolAt = (at % _idols.Count + _idols.Count) % _idols.Count;
 
             var costumes = _headsById[_idols[_idolAt]];
-            if (costumeHint != null)
+            if (!string.IsNullOrEmpty(costumeHint))
             {
                 int found = costumes.FindIndex(c => c.Contains("_" + costumeHint));
                 if (found >= 0) costume = found;
             }
             _costumeAt = (costume % costumes.Count + costumes.Count) % costumes.Count;
 
-            Load(costumes[_costumeAt]);
+            string headName = costumes[_costumeAt];
+            _unitHeads[0] = headName;
+            Load(headName);
         }
 
         void Load(string headName)
         {
             _status = "loading " + headName;
-            var song = _live?.Current;
-            Unload();
+            var activeSong = _live?.Current;
+            bool wasAutoCast = _autoCast;
+            UnloadPrimaryOnly();
 
-            _builder = new CharacterBuilder(_index, _host, _bodies);
+            _builder = new CharacterBuilder(_index, _host, _bodyCatalog);
             if (!_builder.Build(headName))
             {
                 _status = headName + ": " + (_builder.Error ?? "failed");
@@ -589,49 +809,72 @@ namespace CGSSViewer.App
             }
 
             _builder.Root.transform.position = Vector3.zero;
-            Frame();
-            PlaceCamera();
-
-            string costume = Path.GetFileNameWithoutExtension(headName);
-            string idolName = _labels?.IdolName(_builder.CharaId);
-            _status = (idolName != null ? idolName + "  ·  " : "") +
-                      $"{_builder.CharaId}  ·  {costume}  ·  " +
-                      (_builder.BodyName != null ? "full body" : "head only");
-            Debug.Log("[viewer] " + _status);
-
             ApplyFace(_face);
             if (_accAt >= 0) ApplyAccessory(_accAt, _attachBone);
 
-            // A costume change rebuilds the body, so the dance starts over on
-            // the new one rather than dying with the old.
-            if (song != null && _builder.Body != null && _live.Play(song, _builder.Body))
-                _status += $"  ·  live {song.Id}";
+            if (activeSong != null && _builder.Body != null)
+            {
+                _autoCast = false;
+                _unitHeads[0] = headName;
+                StartSong(activeSong.Id);
+                _autoCast = wasAutoCast;
+            }
+            else
+            {
+                _cam.fieldOfView = _freeFov;
+                Frame();
+                PlaceCamera();
+                RefreshStatus();
+            }
+            Debug.Log("[viewer] " + _status);
         }
 
-        /// <summary>Shows one 4-koma panel from the game's own comic bundles.</summary>
+        void RefreshStatus()
+        {
+            if (_live?.Current != null)
+            {
+                var s = _live.Current;
+                string title = _labels?.SongName(s.MusicId) ?? s.Cutt;
+                _status = $"Live MV  ·  #{s.Id} {title}  ·  {_live.ActiveDancerCount}-Idol Stage  ·  " +
+                          (_liveCam ? "Director Cam" : "Free Orbit Cam");
+                return;
+            }
+            if (_builder != null)
+            {
+                string idolName = _labels?.IdolName(_builder.CharaId);
+                _status = (idolName != null ? idolName + "  ·  " : "") +
+                          $"ID {_builder.CharaId}  ·  Dress {_builder.DressId}  ·  " +
+                          (_builder.BodyName != null ? "Full Body" : "Head Only");
+            }
+        }
+
         void LoadComic(int at)
         {
             if (_comics.Count == 0) return;
 
             _comicAt = (at % _comics.Count + _comics.Count) % _comics.Count;
-            Unload();
+            StopLiveMv();
+            UnloadPrimaryOnly();
 
             string name = _comics[_comicAt];
             _comicTex = _host.Textures(name).FirstOrDefault();
-            _status = $"{name}   [{_comicAt + 1}/{_comics.Count}]" +
-                      (_comicTex != null ? $"  {_comicTex.width}x{_comicTex.height}" : "  (no panel)");
-            Debug.Log("[comic] " + _status);
+            _status = $"4-Koma Comic  ·  {name}  [{_comicAt + 1}/{_comics.Count}]";
+        }
+
+        void ExitComic()
+        {
+            _comicMode = false;
+            _comicTex = null;
+            if (_builder == null && _idols.Count > 0)
+                LoadIdol(_idolAt < 0 ? 0 : _idolAt, _costumeAt);
+            else
+                RefreshStatus();
         }
 
         IEnumerator CaptureComics()
         {
             yield return new WaitForSeconds(0.5f);
-            if (_comics.Count == 0)
-            {
-                Debug.Log("[comics] no comic bundles");
-                Application.Quit();
-                yield break;
-            }
+            if (_comics.Count == 0) { Application.Quit(); yield break; }
 
             _comicMode = true;
             Directory.CreateDirectory(_comicsDir);
@@ -641,7 +884,6 @@ namespace CGSSViewer.App
             {
                 LoadComic(i);
                 yield return null;
-
                 if (_comicTex == null) continue;
                 var rt = RenderTexture.GetTemporary(_comicTex.width * 2, _comicTex.height * 2, 0);
                 Graphics.Blit(_comicTex, rt);
@@ -649,33 +891,23 @@ namespace CGSSViewer.App
                 rt.Release();
                 UnityEngine.Object.DestroyImmediate(rt);
             }
-
-            Debug.Log($"[comics] wrote {Mathf.Min(count, _comics.Count)} panels to {_comicsDir}");
             Application.Quit();
         }
 
-        /// <summary>Hangs an accessory by index in the catalogue.</summary>
         void ApplyAccessory(int at, string bone = null)
         {
             if (_builder == null || _accessories.Count == 0) return;
-
             if (at < 0) at += _accessories.Count;
             _accAt = at % _accessories.Count;
 
-            // The previous accessory is destroyed with the builder's objects,
-            // so hanging a second one means reloading the character's parts.
             ClearAccessory();
-
             string id = _accessories[_accAt];
             if (!_builder.AddAccessory(id, 0, bone ?? _attachBone))
             {
-                Debug.Log($"[acc] {id}: {_builder.Error}");
                 _accAt = -1;
                 return;
             }
-
             _attachBone = bone ?? _attachBone;
-            Debug.Log($"[acc] acc{id} on {_builder.LastAttachBone}");
         }
 
         void ClearAccessory()
@@ -694,19 +926,15 @@ namespace CGSSViewer.App
         {
             var bones = _builder?.AttachBones();
             if (bones == null || bones.Count == 0) return;
-
             _attachAt = ((_attachAt + step) % bones.Count + bones.Count) % bones.Count;
             _attachBone = bones[_attachAt];
             if (_accAt >= 0) ApplyAccessory(_accAt, _attachBone);
-            else Debug.Log($"[acc] attach point {_attachBone}");
         }
 
-        /// <summary>Poses the face; the name is one of <see cref="FaceSet.Presets"/>.</summary>
         void ApplyFace(string name)
         {
             if (_builder?.Face == null) return;
             if (_builder.Face.ApplyPreset(name)) _face = name;
-            else Debug.Log($"[viewer] no expression {name}");
         }
 
         void CycleFace(int step)
@@ -718,15 +946,14 @@ namespace CGSSViewer.App
             ApplyFace(presets[next].Name);
         }
 
-        /// <summary>Puts the camera on the eyes, for looking at expressions.</summary>
         void FaceCloseUp()
         {
             if (_builder?.Root == null) return;
-
             var eyes = _builder.Root.GetComponentsInChildren<Transform>(true)
-                .Where(t => t.name == "Eye_L" || t.name == "Eye_R").ToArray();
+                .Where(t => t.name == CgssSkeleton.EyeBones[0] || t.name == CgssSkeleton.EyeBones[1]).ToArray();
             if (eyes.Length != 2) return;
 
+            _liveCam = false;
             _pivot = (eyes[0].position + eyes[1].position) * 0.5f + Vector3.down * 0.02f;
             _distance = 0.52f;
             _pitch = 4f;
@@ -734,52 +961,15 @@ namespace CGSSViewer.App
             PlaceCamera();
         }
 
-        /// <summary>
-        /// With --accs DIR, hangs every accessory on the head in turn and writes
-        /// a picture of each. The attach point is a guess without the game's
-        /// master data, so these pictures are how the guess gets checked.
-        /// </summary>
-        IEnumerator CaptureAccessories()
-        {
-            yield return new WaitForSeconds(0.6f);
-
-            if (_builder?.Root == null)
-            {
-                Debug.Log("[accs] no character");
-                Application.Quit();
-                yield break;
-            }
-
-            Directory.CreateDirectory(_accsDir);
-            HeadShot();
-            yield return null;
-
-            Debug.Log($"[accs] {_accessories.Count} accessories");
-            int written = 0;
-            for (int i = 0; i < _accessories.Count; i++)
-            {
-                ApplyAccessory(i);
-                if (_accAt < 0) continue;               // it would not load
-                yield return null;
-                yield return null;
-                if (SavePng(Path.Combine(_accsDir, "acc" + _accessories[i] + ".png"))) written++;
-            }
-
-            ClearAccessory();
-            Debug.Log($"[accs] wrote {written} pictures to {_accsDir}");
-            Application.Quit();
-        }
-
-        /// <summary>Frames the whole head, wide enough to show a hair ornament.</summary>
         void HeadShot()
         {
             if (_builder?.Root == null) return;
-
             var attach = _builder.Root.GetComponentsInChildren<Transform>(true)
-                .FirstOrDefault(t => t.name == "Head_Attach");
+                .FirstOrDefault(t => t.name == CgssSkeleton.DefaultAttachBone);
             var head = _builder.Root.GetComponentsInChildren<Transform>(true)
-                .FirstOrDefault(t => t.name == "Head" && t.parent != null && t.parent.name == "Neck");
+                .FirstOrDefault(t => t.name == CgssSkeleton.HeadBone && t.parent != null && t.parent.name == CgssSkeleton.NeckBone);
 
+            _liveCam = false;
             _pivot = attach != null ? attach.position
                 : head != null ? head.position + Vector3.up * 0.15f
                 : _builder.Root.transform.position + Vector3.up * 1.4f;
@@ -789,65 +979,64 @@ namespace CGSSViewer.App
             PlaceCamera();
         }
 
-        /// <summary>
-        /// With --lives DIR, steps a song's dance through its length and writes
-        /// a picture at each step. This is the only way to see the pose, since
-        /// Editor batchmode cannot render a posed skinned mesh.
-        /// </summary>
+        IEnumerator CaptureAccessories()
+        {
+            yield return new WaitForSeconds(0.6f);
+            if (_builder?.Root == null) { Application.Quit(); yield break; }
+
+            Directory.CreateDirectory(_accsDir);
+            HeadShot();
+            yield return null;
+
+            for (int i = 0; i < _accessories.Count; i++)
+            {
+                ApplyAccessory(i);
+                if (_accAt < 0) continue;
+                yield return null;
+                yield return null;
+                SavePng(Path.Combine(_accsDir, "acc" + _accessories[i] + ".png"));
+            }
+            ClearAccessory();
+            Application.Quit();
+        }
+
         IEnumerator CaptureLive()
         {
             yield return new WaitForSeconds(0.6f);
-
-            if (_builder?.Body == null)
-            {
-                Debug.Log("[lives] no character");
-                Application.Quit();
-                yield break;
-            }
+            if (_builder?.Body == null) { Application.Quit(); yield break; }
 
             if (_live.Current == null)
             {
-                if (_live.Songs.Count == 0)
-                {
-                    Debug.Log("[lives] no songs");
-                    Application.Quit();
-                    yield break;
-                }
+                if (_live.Songs.Count == 0) { Application.Quit(); yield break; }
                 StartSong(_live.Songs[0].Id);
             }
-
-            if (_live.Current == null)
-            {
-                Debug.Log($"[lives] {_live.Error}");
-                Application.Quit();
-                yield break;
-            }
+            if (_live.Current == null) { Application.Quit(); yield break; }
 
             Directory.CreateDirectory(_livesDir);
-            Frame();
-            PlaceCamera();
-
             const int steps = 8;
             float length = _live.Length;
             _live.Pause();
             for (int i = 0; i < steps; i++)
             {
-                _live.Seek(length * i / steps);
-                if (_liveCam && _live.CameraPose(out Vector3 camAt, out Quaternion camRot))
-                    _cam.transform.SetPositionAndRotation(camAt, camRot);
+                float t = length * i / steps;
+                _live.Seek(t);
+                _liveEffects?.Tick(t, true);
+                TickLiveFaces(t);
                 yield return null;
+                if (_liveCam && _live.CameraPose(out Vector3 camAt, out Quaternion camRot, out float camFov))
+                {
+                    _cam.fieldOfView = camFov;
+                    _cam.transform.SetPositionAndRotation(camAt, camRot);
+                }
                 yield return null;
                 SavePng(Path.Combine(_livesDir, $"t{i:00}.png"));
             }
-
-            Debug.Log($"[lives] song {_live.Current.Id} {_live.Current.Motion} " +
-                      $"{length:F2}s, wrote {steps} pictures to {_livesDir}");
             Application.Quit();
         }
 
         bool SavePng(string path)
         {
-            var rt = RenderTexture.GetTemporary(1024, 1024, 24);
+            var rt = RenderTexture.GetTemporary(1280, 720, 24);
             var previous = _cam.targetTexture;
             _cam.targetTexture = rt;
             _cam.Render();
@@ -858,24 +1047,11 @@ namespace CGSSViewer.App
             return ok;
         }
 
-        /// <summary>
-        /// With --faces DIR, writes one picture per expression and quits: every
-        /// preset, then each eye and mouth shape on its own. It has to run in
-        /// the player rather than the Editor — the skinning matrices a camera
-        /// render uses are only refreshed by the player loop, so in an Editor
-        /// script every pose would come out looking like the resting face.
-        /// </summary>
         IEnumerator CaptureFaces()
         {
             yield return new WaitForSeconds(0.6f);
-
             var face = _builder?.Face;
-            if (face == null)
-            {
-                Debug.Log("[faces] this head has no expression clips");
-                Application.Quit();
-                yield break;
-            }
+            if (face == null) { Application.Quit(); yield break; }
 
             Directory.CreateDirectory(_facesDir);
             FaceCloseUp();
@@ -895,65 +1071,47 @@ namespace CGSSViewer.App
                     face.Apply("face00_eyeL_open", "face00_eyeR_open", shot.Substring(6));
                 else face.ApplyPreset(shot);
 
-                // Two frames: one for the pose to reach the skinning matrices,
-                // one to be sure the render picked them up.
                 yield return null;
                 yield return null;
-
-                bool ok = SavePng(Path.Combine(_facesDir, shot + ".png"));
-                if (!ok) Debug.Log($"[faces] FAILED {shot}");
+                SavePng(Path.Combine(_facesDir, shot + ".png"));
             }
-
-            Debug.Log($"[faces] wrote {shots.Count} pictures to {_facesDir}");
             Application.Quit();
         }
 
-        void Unload()
+        void UnloadPrimaryOnly()
         {
-            // The dance graph holds a reference to the body's Animator, so it
-            // has to go before the body does.
-            _liveEffects?.Detach();
-            _live?.Stop();
-            _audio?.Stop();
-
             if (_builder != null)
             {
-                if (_builder.Root != null) DestroyImmediate(_builder.Root);
                 _builder.Dispose();
                 _builder = null;
             }
-            // A gallery may still be showing textures from the same host; do
-            // not pull the bundles out from under it.
-            bool overlay = (_cards != null && _cards.Visible) ||
-                           (_sprites != null && _sprites.Visible) ||
-                           (_room != null && _room.Visible) ||
-                           (_browser != null && _browser.Visible);
-            if (!overlay) _host.UnloadAll();
         }
 
         void OnDestroy()
         {
+            ClearUnitFollowers();
+            _builder?.Dispose();
+            _liveEffects?.Dispose();
+            _live?.Dispose();
             _storyAudio?.Dispose();
             _storyVisuals?.Dispose();
             _cards?.Dispose();
             _sprites?.Dispose();
             _room?.Dispose();
             _browser?.Dispose();
-            _liveEffects?.Dispose();
         }
 
         void Frame()
         {
             if (_builder?.Root == null) return;
-
             var bounds = CharacterBuilder.WorldBounds(_builder.Root);
             _pivot = bounds.center;
-            float radius = Mathf.Max(bounds.extents.magnitude, 0.02f);
-
-            // Fit the bounding sphere to the vertical field of view.
+            float radius = Mathf.Max(bounds.extents.magnitude, 0.05f);
             float halfFov = _cam.fieldOfView * 0.5f * Mathf.Deg2Rad;
-            _fit = radius / Mathf.Sin(halfFov) * 1.05f;
+            _fit = radius / Mathf.Sin(halfFov) * 1.06f;
             _distance = _fit;
+            _yaw = 180f;
+            _pitch = 5f;
         }
 
         void PlaceCamera()
@@ -971,78 +1129,88 @@ namespace CGSSViewer.App
             if (_browser != null) _browser.Visible = false;
         }
 
+        void ToggleFullscreen()
+        {
+            if (Screen.fullScreen)
+            {
+                Screen.SetResolution(1440, 860, FullScreenMode.Windowed);
+            }
+            else
+            {
+                var res = Screen.currentResolution;
+                Screen.SetResolution(res.width, res.height, FullScreenMode.FullScreenWindow);
+            }
+        }
+
         void Update()
         {
             if (_index == null) return;
 
-            if (_cards != null && _cards.Visible)
+            if (Input.GetKeyDown(KeyCode.F11) ||
+                ((Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)) && Input.GetKeyDown(KeyCode.Return)))
             {
-                _cards.Tick();
-                if (_cards.Visible) return;
-            }
-            if (_sprites != null && _sprites.Visible)
-            {
-                _sprites.Tick();
-                if (_sprites.Visible) return;
-            }
-            if (_room != null && _room.Visible)
-            {
-                _room.Tick();
-                if (_room.Visible) return;
-            }
-            if (_browser != null && _browser.Visible)
-            {
-                _browser.Tick();
-                if (_browser.Visible) return;
+                ToggleFullscreen();
             }
 
+            // Fullscreen overlays handle their own Esc -> Visible = false
+            if (_cards != null && _cards.Visible) { _cards.Tick(); return; }
+            if (_sprites != null && _sprites.Visible) { _sprites.Tick(); return; }
+            if (_room != null && _room.Visible) { _room.Tick(); return; }
+            if (_browser != null && _browser.Visible) { _browser.Tick(); return; }
+
+            // Story reader: Esc returns to 3D viewport (NEVER quits the app!)
             if (_storyMode && _story != null)
             {
                 _storyVisuals?.Tick();
-                if (Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.RightArrow) ||
-                    Input.GetKeyDown(KeyCode.Return))
+                if (Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.RightArrow) || Input.GetKeyDown(KeyCode.Return))
                     ShowStoryLine(_storyAt + 1);
                 if (Input.GetKeyDown(KeyCode.LeftArrow) || Input.GetKeyDown(KeyCode.Backspace))
                     ShowStoryLine(_storyAt - 1);
-                if (Input.GetKeyDown(KeyCode.Y))
-                {
-                    _storyMode = false;
-                    _storyAudio?.Stop();
-                    _status = _builder != null ? "viewer" : "story closed";
-                }
-                if (Input.GetKeyDown(KeyCode.F11) ||
-                ((Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)) && Input.GetKeyDown(KeyCode.Return)))
-            {
-                Screen.fullScreen = !Screen.fullScreen;
-            }
-            if (Input.GetKeyDown(KeyCode.Escape)) Application.Quit();
+                if (Input.GetKeyDown(KeyCode.Y) || Input.GetKeyDown(KeyCode.Escape))
+                    ExitStory();
                 return;
             }
 
+            // Comic panel mode: Esc returns to 3D viewport (NEVER quits the app!)
             if (_comicMode)
             {
                 if (Input.GetKeyDown(KeyCode.RightArrow)) LoadComic(_comicAt + 1);
                 if (Input.GetKeyDown(KeyCode.LeftArrow)) LoadComic(_comicAt - 1);
-                if (Input.GetKeyDown(KeyCode.M))
-                {
-                    _comicMode = false;
-                    _comicTex = null;
-                    LoadIdol(_idolAt < 0 ? 0 : _idolAt, 0);
-                }
-                if (Input.GetKeyDown(KeyCode.F11) ||
-                ((Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)) && Input.GetKeyDown(KeyCode.Return)))
-            {
-                Screen.fullScreen = !Screen.fullScreen;
-            }
-            if (Input.GetKeyDown(KeyCode.Escape)) Application.Quit();
+                if (Input.GetKeyDown(KeyCode.M) || Input.GetKeyDown(KeyCode.Escape))
+                    ExitComic();
                 return;
             }
 
-            if (Input.GetMouseButtonDown(1) || Input.GetMouseButtonDown(2))
+            // Hierarchical Esc in main 3D / Live MV workspace:
+            // 1. Close open unit-slot picker if open
+            // 2. Toggle UI visibility for clean full-viewport viewing (never quits!)
+            if (Input.GetKeyDown(KeyCode.Escape))
+            {
+                if (_editingUnitSlot >= 0) _editingUnitSlot = -1;
+                else _hideUi = !_hideUi;
+            }
+            if (Input.GetKeyDown(KeyCode.Tab))
+                _hideUi = !_hideUi;
+
+            bool overUi = !_hideUi && UiTheme.IsPointerOverUi();
+
+            if (!overUi && (Input.GetMouseButtonDown(1) || Input.GetMouseButtonDown(2)))
             {
                 _dragging = true;
                 _dragFrom = Input.mousePosition;
-                _liveCam = false;                   // the hand wins over the rig
+                if (_liveCam)
+                {
+                    // Initialize free orbit pivot/angles from current camera pose for smooth handoff
+                    _liveCam = false;
+                    _pivot = _live?.Current != null ? new Vector3(0f, 1.15f, -0.3f) : _pivot;
+                    Vector3 offset = _cam.transform.position - _pivot;
+                    _distance = Mathf.Clamp(offset.magnitude, 0.4f, 25f);
+                    Vector3 euler = _cam.transform.eulerAngles;
+                    _yaw = euler.y;
+                    _pitch = euler.x > 180f ? euler.x - 360f : euler.x;
+                    _cam.fieldOfView = _freeFov;
+                    RefreshStatus();
+                }
             }
             if (Input.GetMouseButtonUp(1) || Input.GetMouseButtonUp(2)) _dragging = false;
 
@@ -1058,326 +1226,816 @@ namespace CGSSViewer.App
                 }
                 else
                 {
-                    _yaw += delta.x * 0.4f;
-                    _pitch = Mathf.Clamp(_pitch - delta.y * 0.4f, -85f, 85f);
+                    _yaw += delta.x * 0.38f;
+                    _pitch = Mathf.Clamp(_pitch - delta.y * 0.38f, -85f, 85f);
                 }
                 PlaceCamera();
             }
 
             float wheel = Input.mouseScrollDelta.y;
-            if (Mathf.Abs(wheel) > 0.01f)
+            if (!overUi && Mathf.Abs(wheel) > 0.01f)
             {
-                _distance = Mathf.Clamp(_distance * (1f - wheel * 0.12f), _fit * 0.25f, _fit * 4f);
-                _liveCam = false;
+                float maxDist = _live?.Current != null ? 24f : _fit * 4f;
+                _distance = Mathf.Clamp(_distance * (1f - wheel * 0.12f), 0.35f, Mathf.Max(4f, maxDist));
+                if (_liveCam)
+                {
+                    _liveCam = false;
+                    _cam.fieldOfView = _freeFov;
+                    RefreshStatus();
+                }
                 PlaceCamera();
             }
 
-            if (Input.GetKeyDown(KeyCode.RightArrow)) LoadIdol(_idolAt + 1, 0);
-            if (Input.GetKeyDown(KeyCode.LeftArrow)) LoadIdol(_idolAt - 1, 0);
-            if (Input.GetKeyDown(KeyCode.UpArrow)) LoadIdol(_idolAt, _costumeAt + 1);
-            if (Input.GetKeyDown(KeyCode.DownArrow)) LoadIdol(_idolAt, _costumeAt - 1);
-            if (Input.GetKeyDown(KeyCode.R)) { Frame(); PlaceCamera(); }
-            if (Input.GetKeyDown(KeyCode.F)) CycleFace(1);
-            if (Input.GetKeyDown(KeyCode.G)) CycleFace(-1);
-            if (Input.GetKeyDown(KeyCode.A)) CycleAccessory(1);
-            if (Input.GetKeyDown(KeyCode.Z)) CycleAccessory(-1);
-            if (Input.GetKeyDown(KeyCode.RightBracket)) CycleAttachBone(1);
-            if (Input.GetKeyDown(KeyCode.LeftBracket)) CycleAttachBone(-1);
-            if (Input.GetKeyDown(KeyCode.Tab)) _showList = !_showList;
-            if (Input.GetKeyDown(KeyCode.Y))
+            // Keyboard shortcuts (guarded so typing in search fields doesn't trigger hotkeys)
+            bool typing = GUIUtility.keyboardControl != 0;
+            if (!typing)
             {
-                if (_story == null && _stories.Count > 0) LoadStory(_stories[0]);
-                EnterStory();
+                if (Input.GetKeyDown(KeyCode.RightArrow)) LoadIdol(_idolAt + 1, 0);
+                if (Input.GetKeyDown(KeyCode.LeftArrow)) LoadIdol(_idolAt - 1, 0);
+                if (Input.GetKeyDown(KeyCode.UpArrow)) LoadIdol(_idolAt, _costumeAt + 1);
+                if (Input.GetKeyDown(KeyCode.DownArrow)) LoadIdol(_idolAt, _costumeAt - 1);
+                if (Input.GetKeyDown(KeyCode.R))
+                {
+                    _liveCam = false;
+                    _cam.fieldOfView = _freeFov;
+                    Frame();
+                    PlaceCamera();
+                }
+                if (Input.GetKeyDown(KeyCode.F)) CycleFace(1);
+                if (Input.GetKeyDown(KeyCode.G)) CycleFace(-1);
+                if (Input.GetKeyDown(KeyCode.A)) CycleAccessory(1);
+                if (Input.GetKeyDown(KeyCode.Z)) CycleAccessory(-1);
+                if (Input.GetKeyDown(KeyCode.RightBracket)) CycleAttachBone(1);
+                if (Input.GetKeyDown(KeyCode.LeftBracket)) CycleAttachBone(-1);
+                if (Input.GetKeyDown(KeyCode.L))
+                {
+                    _leftTab = _leftTab == 1 ? 0 : 1;
+                    _collapseLeft = false;
+                }
+                if (Input.GetKeyDown(KeyCode.Y))
+                {
+                    if (_story == null && _stories.Count > 0) LoadStory(_stories[0]);
+                    EnterStory();
+                }
+                if (Input.GetKeyDown(KeyCode.K) && EnsureCards() != null)
+                {
+                    CloseOverlays();
+                    _cards.Visible = true;
+                    _cards.Open(0);
+                }
+                if (Input.GetKeyDown(KeyCode.P) && EnsureSprites() != null)
+                {
+                    CloseOverlays();
+                    _sprites.Visible = true;
+                    _sprites.Open(_idolAt >= 0 && _idolAt < _idols.Count ? _idols[_idolAt] : _wantChara);
+                }
+                if (Input.GetKeyDown(KeyCode.O) && EnsureRoom() != null)
+                {
+                    CloseOverlays();
+                    _room.Visible = true;
+                    _room.Open(0);
+                }
             }
-            if (Input.GetKeyDown(KeyCode.K) && EnsureCards() != null)
-            {
-                CloseOverlays();
-                _cards.Visible = true;
-                _cards.Open(0);
-            }
-            if (Input.GetKeyDown(KeyCode.P) && EnsureSprites() != null)
-            {
-                CloseOverlays();
-                _sprites.Visible = true;
-                _sprites.Open(_idolAt >= 0 && _idolAt < _idols.Count ? _idols[_idolAt] : _wantChara);
-            }
-            if (Input.GetKeyDown(KeyCode.O) && EnsureRoom() != null)
-            {
-                CloseOverlays();
-                _room.Visible = true;
-                _room.Open(0);
-            }
-            if (Input.GetKeyDown(KeyCode.F11) ||
-                ((Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)) && Input.GetKeyDown(KeyCode.Return)))
-            {
-                Screen.fullScreen = !Screen.fullScreen;
-            }
-            if (Input.GetKeyDown(KeyCode.Escape)) Application.Quit();
 
             if (_live?.Current != null)
             {
                 _live.Tick(Time.deltaTime);
                 _liveEffects?.Tick(_live.Time, _live.Playing);
                 _audio?.Sync(_live.Playing, _live.Time);
-                if (Input.GetKeyDown(KeyCode.Space))
-                {
-                    if (_live.Playing) _live.Pause();
-                    else _live.Resume();
-                }
-                if (Input.GetKeyDown(KeyCode.Comma)) _live.Seek(_live.Time - 0.25f);
-                if (Input.GetKeyDown(KeyCode.Period)) _live.Seek(_live.Time + 0.25f);
-                if (Input.GetKeyDown(KeyCode.N)) CycleSong(1);
-                if (Input.GetKeyDown(KeyCode.B)) CycleSong(-1);
-                if (Input.GetKeyDown(KeyCode.L)) _showSongs = !_showSongs;
-                if (Input.GetKeyDown(KeyCode.C)) _liveCam = !_liveCam;
-                if (Input.GetKeyDown(KeyCode.M) && _comics.Count > 0)
-                {
-                    _comicMode = true;
-                    LoadComic(_comicAt < 0 ? 0 : _comicAt);
-                    return;
-                }
+                if (_live.Playing) TickLiveFaces(_live.Time);
 
-                if (_liveCam && _live.CameraPose(out Vector3 camAt, out Quaternion camRot))
-                    _cam.transform.SetPositionAndRotation(camAt, camRot);
+                if (!typing)
+                {
+                    if (Input.GetKeyDown(KeyCode.Space))
+                    {
+                        if (_live.Playing) _live.Pause();
+                        else _live.Resume();
+                    }
+                    if (Input.GetKeyDown(KeyCode.Comma)) _live.Seek(_live.Time - 1f);
+                    if (Input.GetKeyDown(KeyCode.Period)) _live.Seek(_live.Time + 1f);
+                    if (Input.GetKeyDown(KeyCode.N)) CycleSong(1);
+                    if (Input.GetKeyDown(KeyCode.B)) CycleSong(-1);
+                    if (Input.GetKeyDown(KeyCode.C))
+                    {
+                        _liveCam = !_liveCam;
+                        if (!_liveCam) _cam.fieldOfView = _freeFov;
+                        RefreshStatus();
+                    }
+                }
             }
         }
 
-        /// <summary>One row of buttons, so every mode is reachable with the mouse.</summary>
-        void DrawModeBar()
+        void LateUpdate()
         {
-            string[] labels = { "Idol", "Assets", "Cards", "Sprites", "Room", "Story", "Comic", "Jukebox", "Scene", "glTF", "FBX" };
-            float x = 8f, y = 31f, w = 66f, h = 22f;
-            GUI.color = new Color(0, 0, 0, 0.58f);
-            GUI.DrawTexture(new Rect(0, y - 3, Screen.width, h + 6), Texture2D.whiteTexture);
-            GUI.color = Color.white;
-
-            for (int i = 0; i < labels.Length; i++)
+            // Evaluate Cutt director camera AFTER Unity's Animation pass updates bone matrices!
+            if (_live?.Current != null && _liveCam &&
+                _live.CameraPose(out Vector3 camPos, out Quaternion camRot, out float camFov))
             {
-                if (!GUI.Button(new Rect(x + i * (w + 4), y, w, h), labels[i])) continue;
-
-                switch (i)
-                {
-                    case 0:
-                        CloseOverlays();
-                        _storyMode = false;
-                        _comicMode = false;
-                        _storyAudio?.Stop();
-                        if (_builder == null) LoadIdol(_idolAt < 0 ? 0 : _idolAt, 0);
-                        break;
-                    case 1:
-                        if (EnsureBrowser() != null) { CloseOverlays(); _browser.Visible = true; }
-                        break;
-                    case 2:
-                        if (EnsureCards() != null)
-                        {
-                            CloseOverlays();
-                            _cards.Visible = true;
-                            if (_cards.Count > 0) _cards.Open(0);
-                        }
-                        break;
-                    case 3:
-                        if (EnsureSprites() != null)
-                        {
-                            CloseOverlays();
-                            _sprites.Visible = true;
-                            _sprites.Open(_idolAt >= 0 && _idolAt < _idols.Count ? _idols[_idolAt] : _wantChara);
-                        }
-                        break;
-                    case 4:
-                        if (EnsureRoom() != null) { CloseOverlays(); _room.Visible = true; _room.Open(0); }
-                        break;
-                    case 5:
-                        if (_story == null && _stories.Count > 0) LoadStory(_stories[0]);
-                        EnterStory();
-                        break;
-                    case 6:
-                        if (_comics.Count > 0)
-                        {
-                            CloseOverlays();
-                            _storyMode = false;
-                            _storyAudio?.Stop();
-                            _comicMode = true;
-                            LoadComic(_comicAt < 0 ? 0 : _comicAt);
-                        }
-                        break;
-                    case 7:
-                        CloseOverlays();
-                        _storyMode = false;
-                        _comicMode = false;
-                        _storyAudio?.Stop();
-                        _showSongs = true;
-                        if (_live?.Current == null)
-                        {
-                            var first = _live?.Songs.FirstOrDefault(s => _audio.HasAudio(s.MusicId));
-                            if (first != null) StartSong(first.Id);
-                        }
-                        break;
-                    case 8:
-                        _showSceneControls = !_showSceneControls;
-                        break;
-                    case 9:
-                        ExportCurrentModel(false);
-                        break;
-                    case 10:
-                        ExportCurrentModel(true);
-                        break;
-                }
+                _cam.fieldOfView = camFov;
+                _cam.transform.SetPositionAndRotation(camPos, camRot);
             }
         }
+
+        void TickLiveFaces(float t)
+        {
+            AnimateDancerFace(_builder?.Face, t, 0f);
+            for (int i = 0; i < _unitBuilders.Length; i++)
+                AnimateDancerFace(_unitBuilders[i]?.Face, t, (i + 1) * 1.37f);
+        }
+
+        static void AnimateDancerFace(FaceSet face, float t, float phase)
+        {
+            if (face == null) return;
+            float blinkCycle = (t + phase) % 4.4f;
+            bool blinking = blinkCycle > 4.24f && blinkCycle < 4.38f;
+            string eyeL = blinking ? "face00_eyeL_close" : "face01_eyeL_smile01";
+            string eyeR = blinking ? "face00_eyeR_close" : "face01_eyeR_smile01";
+
+            int mouthIdx = Mathf.Abs((int)((t * 5.2f + phase * 2f))) % LiveSingMouths.Length;
+            face.Apply(eyeL, eyeR, LiveSingMouths[mouthIdx]);
+        }
+
+        // ====================================================================
+        // Clean, Non-Overlapping IMGUI Studio Interface
+        // ====================================================================
 
         void OnGUI()
         {
-            GUI.color = new Color(0, 0, 0, 0.72f);
-            GUI.DrawTexture(new Rect(0, 0, Screen.width, 28), Texture2D.whiteTexture);
-            GUI.color = Color.white;
-            GUI.Label(new Rect(12, 6, Screen.width - 24, 22), _status);
-            DrawModeBar();
+            UiTheme.BeginFrame();
 
-            if (_cards != null && _cards.Visible)
-            {
-                _cards.Draw();
-                return;
-            }
-            if (_sprites != null && _sprites.Visible)
-            {
-                _sprites.Draw();
-                return;
-            }
-            if (_room != null && _room.Visible)
-            {
-                _room.Draw();
-                return;
-            }
+            // Fullscreen modal overlays draw their own header + [← Back (Esc)] button
+            if (_cards != null && _cards.Visible) { _cards.Draw(); return; }
+            if (_sprites != null && _sprites.Visible) { _sprites.Draw(); return; }
+            if (_room != null && _room.Visible) { _room.Draw(); return; }
             if (_browser != null && _browser.Visible)
             {
+                DrawTopHeader();
                 _browser.Draw();
                 return;
             }
 
             if (_comicMode)
             {
-                if (_comicTex != null)
-                {
-                    float w = _comicTex.width, h = _comicTex.height;
-                    float scale = Mathf.Min((Screen.width - 24f) / w, (Screen.height - 64f) / h);
-                    var rect = new Rect((Screen.width - w * scale) * 0.5f,
-                                        36f + (Screen.height - 64f - h * scale) * 0.5f,
-                                        w * scale, h * scale);
-                    GUI.DrawTexture(rect, _comicTex, ScaleMode.ScaleToFit, true);
-                }
-
-                GUI.color = new Color(0, 0, 0, 0.55f);
-                GUI.DrawTexture(new Rect(0, Screen.height - 24, Screen.width, 24), Texture2D.whiteTexture);
-                GUI.color = Color.white;
-                GUI.Label(new Rect(12, Screen.height - 21, Screen.width - 24, 20),
-                    "←/→ panel · M back to the idol · Esc quit");
+                DrawTopHeader();
+                DrawComicOverlay();
                 return;
             }
 
             if (_storyMode && _story != null && _story.Lines.Count > 0)
             {
-                _storyVisuals?.DrawBackdrop();
-                float width = Mathf.Min(Screen.width - 48f, 900f);
-                var area = new Rect((Screen.width - width) * 0.5f, Screen.height - 218f, width, 170f);
-                GUI.color = new Color(0, 0, 0, 0.82f);
-                GUI.DrawTexture(area, Texture2D.whiteTexture);
-                GUI.color = Color.white;
-
-                var line = _story.Lines[_storyAt];
-                GUI.Label(new Rect(area.x + 14, area.y + 8, area.width - 28, 22),
-                    $"{_storyAt + 1}/{_story.Lines.Count}" +
-                    (line.Speaker != null ? "  ·  " + line.Speaker : ""));
-                GUI.Label(new Rect(area.x + 14, area.y + 34, area.width - 28, area.height - 62),
-                          line.Text, new GUIStyle(GUI.skin.label) { wordWrap = true });
-                GUI.Label(new Rect(area.x + 14, area.y + area.height - 22, area.width - 28, 18),
-                    "space/→ next · ← back · Y viewer · Esc quit");
+                DrawTopHeader();
+                DrawStoryOverlay();
                 return;
             }
 
-            if (_showList) DrawIdolList();
-            if (_builder?.Face != null) DrawFaceList();
-            if (_showSceneControls) DrawSceneControls();
-            if (_showSongs && _live != null) DrawSongList();
-            if (_live?.Current != null) DrawTransport();
+            if (_hideUi)
+            {
+                var pill = new Rect(Screen.width - 142f, 10f, 132f, 26f);
+                UiTheme.RegisterRect(pill);
+                if (GUI.Button(pill, "Show UI (Tab / Esc)", UiTheme.Button))
+                    _hideUi = false;
+                return;
+            }
 
-            GUI.color = new Color(0, 0, 0, 0.55f);
-            GUI.DrawTexture(new Rect(0, Screen.height - 24, Screen.width, 24), Texture2D.whiteTexture);
-            GUI.color = Color.white;
-            GUI.Label(new Rect(12, Screen.height - 21, Screen.width - 24, 20),
-                "right-drag orbit · wheel zoom · ←/→ idol · ↑/↓ costume · F/G expression · A/Z accessory · [/] attach · L songs · M comics · Y story · C camera · R reframe · Esc quit");
+            DrawTopHeader();
+
+            float dockTop = 66f;
+            bool hasTransport = _live?.Current != null;
+            float dockBottomMargin = hasTransport ? 96f : 32f;
+            float dockHeight = Mathf.Max(220f, Screen.height - dockTop - dockBottomMargin);
+
+            DrawLeftDock(new Rect(10f, dockTop, _collapseLeft ? 40f : 302f, _collapseLeft ? 34f : dockHeight));
+            DrawRightInspector(new Rect(Screen.width - (_collapseRight ? 50f : 254f), dockTop,
+                                        _collapseRight ? 40f : 244f, _collapseRight ? 34f : Mathf.Min(dockHeight, 480f)));
+
+            if (hasTransport)
+                DrawTransportBar();
+
+            DrawFooterBar();
         }
 
-        /// <summary>The song list, one row per row of the game's own table.</summary>
-        void DrawSongList()
+        void DrawTopHeader()
         {
-            const float width = 260f;
-            var area = new Rect(8, 36, width, Mathf.Min(Screen.height - 120, 460));
-            GUI.color = new Color(0, 0, 0, 0.62f);
-            GUI.DrawTexture(area, Texture2D.whiteTexture);
-            GUI.color = Color.white;
+            UiTheme.DrawBox(new Rect(0, 0, Screen.width, 58f), true);
 
-            GUILayout.BeginArea(new Rect(area.x + 4, area.y + 4, area.width - 8, area.height - 8));
-            GUILayout.Label($"{_live.Songs.Count} songs");
+            // Row 1: Breadcrumb status + window actions
+            GUI.Label(new Rect(14f, 4f, Screen.width - 250f, 22f), _status, UiTheme.Title);
 
-            _songScroll = GUILayout.BeginScrollView(_songScroll);
-            for (int i = 0; i < _live.Songs.Count; i++)
+            if (GUI.Button(new Rect(Screen.width - 216f, 4f, 96f, 22f), "Hide UI (Tab)", UiTheme.Button))
+                _hideUi = true;
+            if (GUI.Button(new Rect(Screen.width - 114f, 4f, 104f, 22f),
+                           Screen.fullScreen ? "Windowed (F11)" : "Fullscreen (F11)", UiTheme.Button))
+                ToggleFullscreen();
+
+            // Row 2: Workspace Mode Tabs (left) + Model Exporters (right)
+            string[] modes = { "Idol 3D", "Live MV", "Story", "Cards", "2D Sprites", "3D Room", "Comics", "Assets" };
+            int activeMode = ActiveModeIndex();
+            float x = 12f, y = 30f, w = 84f, h = 24f;
+
+            for (int i = 0; i < modes.Length; i++)
             {
-                var song = _live.Songs[i];
-                bool current = i == _songAt;
-                if (GUILayout.Button((current ? "▶ " : "") + SongLabel(song)))
+                var style = i == activeMode ? UiTheme.TabActive : UiTheme.Tab;
+                if (GUI.Button(new Rect(x + i * (w + 4f), y, w, h), modes[i], style))
+                    SwitchWorkspaceMode(i);
+            }
+
+            if (_builder?.Root != null && !_storyMode && !_comicMode)
+            {
+                if (GUI.Button(new Rect(Screen.width - 178f, y, 80f, h), "Export glTF", UiTheme.Button))
+                    ExportCurrentModel(false);
+                if (GUI.Button(new Rect(Screen.width - 92f, y, 82f, h), "Export FBX", UiTheme.Button))
+                    ExportCurrentModel(true);
+            }
+        }
+
+        int ActiveModeIndex()
+        {
+            if (_browser != null && _browser.Visible) return 7;
+            if (_comicMode) return 6;
+            if (_room != null && _room.Visible) return 5;
+            if (_sprites != null && _sprites.Visible) return 4;
+            if (_cards != null && _cards.Visible) return 3;
+            if (_storyMode) return 2;
+            if (_leftTab == 1 || _live?.Current != null) return 1;
+            return 0;
+        }
+
+        void SwitchWorkspaceMode(int mode)
+        {
+            switch (mode)
+            {
+                case 0: // Idol 3D
+                    CloseOverlays();
+                    if (_storyMode) ExitStory();
+                    if (_comicMode) ExitComic();
+                    if (_live?.Current != null) StopLiveMv();
+                    _leftTab = 0;
+                    _collapseLeft = false;
+                    if (_builder == null && _idols.Count > 0)
+                        LoadIdol(_idolAt < 0 ? 0 : _idolAt, _costumeAt);
+                    break;
+
+                case 1: // Live MV
+                    CloseOverlays();
+                    if (_storyMode) ExitStory();
+                    if (_comicMode) ExitComic();
+                    _leftTab = 1;
+                    _collapseLeft = false;
+                    if (_live?.Current == null && _live != null && _live.Songs.Count > 0)
+                    {
+                        var first = _live.Songs.FirstOrDefault(s => _audio.HasAudio(s.MusicId)) ?? _live.Songs[0];
+                        StartSong(first.Id);
+                    }
+                    break;
+
+                case 2: // Story
+                    if (_story == null && _stories.Count > 0) LoadStory(_stories[0]);
+                    EnterStory();
+                    break;
+
+                case 3: // Cards
+                    if (EnsureCards() != null)
+                    {
+                        CloseOverlays();
+                        _cards.Visible = true;
+                        if (_cards.Count > 0) _cards.Open(0);
+                    }
+                    break;
+
+                case 4: // 2D Sprites
+                    if (EnsureSprites() != null)
+                    {
+                        CloseOverlays();
+                        _sprites.Visible = true;
+                        _sprites.Open(_idolAt >= 0 && _idolAt < _idols.Count ? _idols[_idolAt] : _wantChara);
+                    }
+                    break;
+
+                case 5: // 3D Room
+                    if (EnsureRoom() != null)
+                    {
+                        CloseOverlays();
+                        _room.Visible = true;
+                        _room.Open(0);
+                    }
+                    break;
+
+                case 6: // Comics
+                    if (_comics.Count > 0)
+                    {
+                        CloseOverlays();
+                        if (_storyMode) ExitStory();
+                        _comicMode = true;
+                        LoadComic(_comicAt < 0 ? 0 : _comicAt);
+                    }
+                    break;
+
+                case 7: // Assets
+                    if (EnsureBrowser() != null)
+                    {
+                        CloseOverlays();
+                        _browser.Visible = true;
+                    }
+                    break;
+            }
+        }
+
+        void DrawLeftDock(Rect area)
+        {
+            if (_collapseLeft)
+            {
+                UiTheme.RegisterRect(area);
+                if (GUI.Button(area, "▶", UiTheme.Button)) _collapseLeft = false;
+                return;
+            }
+
+            UiTheme.DrawBox(area);
+
+            // Dock tab switcher + collapse button
+            float tabW = (area.width - 46f) * 0.5f;
+            if (GUI.Button(new Rect(area.x + 6f, area.y + 6f, tabW, 24f), "Idols & Outfits",
+                           _leftTab == 0 ? UiTheme.TabActive : UiTheme.Tab))
+                _leftTab = 0;
+            if (GUI.Button(new Rect(area.x + 10f + tabW, area.y + 6f, tabW, 24f), "Songs & Cast",
+                           _leftTab == 1 ? UiTheme.TabActive : UiTheme.Tab))
+                _leftTab = 1;
+            if (GUI.Button(new Rect(area.xMax - 32f, area.y + 6f, 26f, 24f), "◀", UiTheme.Button))
+            {
+                _collapseLeft = true;
+                return;
+            }
+
+            var inner = new Rect(area.x + 8f, area.y + 36f, area.width - 16f, area.height - 42f);
+            if (_leftTab == 0)
+                DrawIdolAndCostumeTab(inner);
+            else
+                DrawLiveAndUnitTab(inner);
+        }
+
+        void DrawIdolAndCostumeTab(Rect inner)
+        {
+            // Search box
+            GUI.Label(new Rect(inner.x, inner.y + 2f, 48f, 20f), "Search:", UiTheme.Subtitle);
+            string nextQ = GUI.TextField(new Rect(inner.x + 50f, inner.y, inner.width - 84f, 22f), _idolSearch, UiTheme.SearchField);
+            if (_idolSearch.Length > 0 && GUI.Button(new Rect(inner.xMax - 30f, inner.y, 30f, 22f), "✕", UiTheme.Button))
+                nextQ = "";
+            if (nextQ != _idolSearch)
+            {
+                _idolSearch = nextQ;
+                RebuildIdolFilter();
+            }
+
+            // Reserve bottom 96px for the selected idol's Costumes selector
+            float costumeBoxH = 96f;
+            float listTop = inner.y + 28f;
+            float listH = Mathf.Max(80f, inner.height - 28f - costumeBoxH - 6f);
+
+            var listRect = new Rect(inner.x, listTop, inner.width, listH);
+            const float rowH = 24f;
+            var contentRect = new Rect(0, 0, listRect.width - 18f, _filteredIdols.Count * rowH);
+
+            _idolScroll = GUI.BeginScrollView(listRect, _idolScroll, contentRect);
+            int firstVis = Mathf.Max(0, Mathf.FloorToInt(_idolScroll.y / rowH) - 2);
+            int lastVis = Mathf.Min(_filteredIdols.Count - 1, Mathf.CeilToInt((_idolScroll.y + listRect.height) / rowH) + 2);
+
+            for (int f = firstVis; f <= lastVis; f++)
+            {
+                int idx = _filteredIdols[f];
+                var row = new Rect(0, f * rowH, contentRect.width, rowH - 1f);
+                if (f % 2 == 1 && idx != _idolAt) UiTheme.DrawRowStripe(row);
+
+                string id = _idols[idx];
+                int count = _headsById[id].Count;
+                string name = _labels?.IdolName(id);
+                string label = name != null ? $"{name}  [{id}]  ({count})" : $"Idol {id}  ({count})";
+
+                if (GUI.Button(row, label, idx == _idolAt ? UiTheme.ListRowSelected : UiTheme.ListRow))
                 {
-                    StartSong(song.Id);
-                    _showSongs = true;
+                    if (_editingUnitSlot >= 0)
+                    {
+                        AssignUnitSlot(_editingUnitSlot, _headsById[id][0]);
+                        _editingUnitSlot = -1;
+                        _leftTab = 1;
+                    }
+                    else
+                    {
+                        LoadIdol(idx, 0);
+                    }
                 }
             }
-            GUILayout.EndScrollView();
-            GUILayout.EndArea();
+            GUI.EndScrollView();
+
+            // Costumes strip for currently selected idol
+            float cTop = listRect.yMax + 6f;
+            GUI.Label(new Rect(inner.x, cTop, inner.width, 18f),
+                      $"Costumes ({(_idolAt >= 0 ? _headsById[_idols[_idolAt]].Count : 0)}) — ↑ / ↓",
+                      UiTheme.Section);
+
+            if (_idolAt >= 0 && _idolAt < _idols.Count)
+            {
+                var costumes = _headsById[_idols[_idolAt]];
+                var cView = new Rect(inner.x, cTop + 20f, inner.width, costumeBoxH - 22f);
+                var cContent = new Rect(0, 0, inner.width - 18f, costumes.Count * 23f);
+                _costumeScroll = GUI.BeginScrollView(cView, _costumeScroll, cContent);
+                for (int c = 0; c < costumes.Count; c++)
+                {
+                    BodyCatalog.ParseHeadName(costumes[c], out _, out string dressId);
+                    string cLabel = $"Dress {dressId}   ({Path.GetFileNameWithoutExtension(costumes[c])})";
+                    var cRow = new Rect(0, c * 23f, cContent.width, 22f);
+                    if (GUI.Button(cRow, cLabel, c == _costumeAt ? UiTheme.ListRowSelected : UiTheme.ListRow))
+                        LoadIdol(_idolAt, c);
+                }
+                GUI.EndScrollView();
+            }
+        }
+
+        void AssignUnitSlot(int slot, string headBundle)
+        {
+            if (slot < 0 || slot >= 5 || string.IsNullOrEmpty(headBundle)) return;
+            _unitHeads[slot] = headBundle;
+            _autoCast = false;
+            if (slot == 0)
+            {
+                BodyCatalog.ParseHeadName(headBundle, out string cid, out string did);
+                int idx = cid != null ? _idols.IndexOf(cid) : -1;
+                if (idx >= 0) LoadIdol(idx, 0, did);
+            }
+            else if (_live?.Current != null)
+            {
+                StartSong(_live.Current.Id);
+            }
+        }
+
+        void DrawLiveAndUnitTab(Rect inner)
+        {
+            float y = inner.y;
+
+            // Unit Formation section (UmaViewer-style 5-slot cast selector)
+            GUI.Label(new Rect(inner.x, y, 110f, 20f), "Stage Formation", UiTheme.Section);
+            if (GUI.Button(new Rect(inner.x + 110f, y - 1f, 84f, 21f),
+                           _unitMode ? "5-Idol Unit" : "Solo Idol",
+                           _unitMode ? UiTheme.ButtonActive : UiTheme.Button))
+            {
+                _unitMode = !_unitMode;
+                if (_live?.Current != null) StartSong(_live.Current.Id);
+            }
+            if (GUI.Button(new Rect(inner.x + 198f, y - 1f, inner.width - 198f, 21f),
+                           _autoCast ? "Auto Cast ✓" : "Custom Cast",
+                           _autoCast ? UiTheme.ButtonActive : UiTheme.Button))
+            {
+                _autoCast = !_autoCast;
+                if (_autoCast && _live?.Current != null) StartSong(_live.Current.Id);
+            }
+            y += 24f;
+
+            int slotsToShow = _unitMode ? 5 : 1;
+            for (int s = 0; s < slotsToShow; s++)
+            {
+                string head = _unitHeads[s];
+                BodyCatalog.ParseHeadName(head, out string cid, out string did);
+                string nm = cid != null ? (_labels?.IdolName(cid) ?? cid) : "(empty)";
+                string slotText = $"{SlotShortLabels[s]}: {nm} · {did ?? "0001"}";
+
+                bool picking = _editingUnitSlot == s;
+                if (GUI.Button(new Rect(inner.x, y, inner.width - 54f, 21f),
+                               picking ? $"Select idol for {SlotShortLabels[s]}..." : slotText,
+                               picking ? UiTheme.ButtonPink : UiTheme.ListRow))
+                {
+                    // Quick-assign currently viewed idol, or open Idol tab to pick any idol
+                    if (_editingUnitSlot == s)
+                    {
+                        _editingUnitSlot = -1;
+                    }
+                    else
+                    {
+                        _editingUnitSlot = s;
+                        _leftTab = 0;
+                    }
+                }
+                if (GUI.Button(new Rect(inner.xMax - 50f, y, 50f, 21f), "Next ▸", UiTheme.Button))
+                {
+                    int curIdx = cid != null ? _idols.IndexOf(cid) : 0;
+                    string nextId = _idols[(Mathf.Max(0, curIdx) + 1) % _idols.Count];
+                    AssignUnitSlot(s, _headsById[nextId][0]);
+                }
+                y += 22f;
+            }
+
+            y += 6f;
+            // Song search + Audio filter
+            string nextSq = GUI.TextField(new Rect(inner.x, y, inner.width - 78f, 22f), _songSearch, UiTheme.SearchField);
+            bool nextAudio = _audioOnlySongs;
+            if (GUI.Button(new Rect(inner.xMax - 74f, y, 74f, 22f), "♪ Audio",
+                           _audioOnlySongs ? UiTheme.ButtonActive : UiTheme.Button))
+                nextAudio = !_audioOnlySongs;
+
+            if (nextSq != _songSearch || nextAudio != _audioOnlySongs)
+            {
+                _songSearch = nextSq;
+                _audioOnlySongs = nextAudio;
+                RebuildSongFilter();
+            }
+            y += 26f;
+
+            GUI.Label(new Rect(inner.x, y, inner.width, 18f),
+                      $"Songs ({_filteredSongs.Count} / {_live?.Songs.Count ?? 0})", UiTheme.Section);
+            y += 20f;
+
+            var listRect = new Rect(inner.x, y, inner.width, Mathf.Max(60f, inner.yMax - y));
+            const float rowH = 24f;
+            var contentRect = new Rect(0, 0, listRect.width - 18f, _filteredSongs.Count * rowH);
+
+            _songScroll = GUI.BeginScrollView(listRect, _songScroll, contentRect);
+            int firstVis = Mathf.Max(0, Mathf.FloorToInt(_songScroll.y / rowH) - 2);
+            int lastVis = Mathf.Min(_filteredSongs.Count - 1, Mathf.CeilToInt((_songScroll.y + listRect.height) / rowH) + 2);
+
+            for (int f = firstVis; f <= lastVis; f++)
+            {
+                int sIdx = _filteredSongs[f];
+                var song = _live.Songs[sIdx];
+                var row = new Rect(0, f * rowH, contentRect.width, rowH - 1f);
+                if (f % 2 == 1 && sIdx != _songAt) UiTheme.DrawRowStripe(row);
+
+                bool current = sIdx == _songAt && _live.Current != null;
+                string label = (current ? "▶ " : "") + SongLabel(song);
+                if (GUI.Button(row, label, current ? UiTheme.ListRowSelected : UiTheme.ListRow))
+                    StartSong(song.Id);
+            }
+            GUI.EndScrollView();
         }
 
         string SongLabel(LiveStage.Song song)
         {
             string name = _labels?.SongName(song.MusicId);
             string label = name != null ? $"{song.Id}  {name}" : song.Label;
-            return _audio != null && _audio.HasAudio(song.MusicId) ? "♪ " + label : label;
+            return _audio != null && _audio.HasAudio(song.MusicId) ? "♪ " + label : "   " + label;
         }
 
-        /// <summary>Playhead, pause and scrub for the song that is playing.</summary>
-        void DrawTransport()
+        void DrawRightInspector(Rect area)
         {
-            float width = Mathf.Min(Screen.width - 32f, 560f);
-            var area = new Rect((Screen.width - width) * 0.5f, Screen.height - 84f, width, 52f);
-            GUI.color = new Color(0, 0, 0, 0.62f);
-            GUI.DrawTexture(area, Texture2D.whiteTexture);
-            GUI.color = Color.white;
+            if (_collapseRight)
+            {
+                UiTheme.RegisterRect(area);
+                if (GUI.Button(area, "◀", UiTheme.Button)) _collapseRight = false;
+                return;
+            }
+
+            UiTheme.DrawBox(area);
+
+            float tabW = (area.width - 44f) * 0.5f;
+            if (GUI.Button(new Rect(area.x + 6f, area.y + 6f, tabW, 24f), "Face & Gear",
+                           _rightTab == 0 ? UiTheme.TabActive : UiTheme.Tab))
+                _rightTab = 0;
+            if (GUI.Button(new Rect(area.x + 10f + tabW, area.y + 6f, tabW, 24f), "Light & Cam",
+                           _rightTab == 1 ? UiTheme.TabActive : UiTheme.Tab))
+                _rightTab = 1;
+            if (GUI.Button(new Rect(area.xMax - 32f, area.y + 6f, 26f, 24f), "▶", UiTheme.Button))
+            {
+                _collapseRight = true;
+                return;
+            }
+
+            var inner = new Rect(area.x + 10f, area.y + 36f, area.width - 20f, area.height - 44f);
+            if (_rightTab == 0)
+                DrawFaceAndAccessoryTab(inner);
+            else
+                DrawLightingAndCameraTab(inner);
+        }
+
+        void DrawFaceAndAccessoryTab(Rect inner)
+        {
+            float y = inner.y;
+            GUI.Label(new Rect(inner.x, y, inner.width, 18f), "Camera Framing", UiTheme.Section);
+            y += 20f;
+
+            float bw = (inner.width - 8f) / 3f;
+            if (GUI.Button(new Rect(inner.x, y, bw, 22f), "Full (R)", UiTheme.Button))
+            {
+                _liveCam = false;
+                _cam.fieldOfView = _freeFov;
+                Frame();
+                PlaceCamera();
+            }
+            if (GUI.Button(new Rect(inner.x + bw + 4f, y, bw, 22f), "Bust", UiTheme.Button))
+                HeadShot();
+            if (GUI.Button(new Rect(inner.x + (bw + 4f) * 2f, y, bw, 22f), "Face", UiTheme.Button))
+                FaceCloseUp();
+            y += 28f;
+
+            GUI.Label(new Rect(inner.x, y, inner.width, 18f), "Expressions (F / G)", UiTheme.Section);
+            y += 20f;
+
+            var presets = FaceSet.Presets;
+            for (int i = 0; i < presets.Length && y + 22f <= inner.yMax - 76f; i++)
+            {
+                bool active = presets[i].Name == _face;
+                if (GUI.Button(new Rect(inner.x, y, inner.width, 21f), presets[i].Name,
+                               active ? UiTheme.ListRowSelected : UiTheme.ListRow))
+                    ApplyFace(presets[i].Name);
+                y += 22f;
+            }
+
+            y = Mathf.Max(y + 6f, inner.yMax - 70f);
+            GUI.Label(new Rect(inner.x, y, inner.width, 18f),
+                      _accAt >= 0 ? $"Accessory: acc{_accessories[_accAt]}" : "Accessories (A / Z)",
+                      UiTheme.Section);
+            y += 20f;
+
+            if (GUI.Button(new Rect(inner.x, y, bw, 22f), "◀ Prev", UiTheme.Button)) CycleAccessory(-1);
+            if (GUI.Button(new Rect(inner.x + bw + 4f, y, bw, 22f), "Next ▶", UiTheme.Button)) CycleAccessory(1);
+            if (GUI.Button(new Rect(inner.x + (bw + 4f) * 2f, y, bw, 22f), "Clear", UiTheme.Button))
+            {
+                _accAt = -1;
+                ClearAccessory();
+            }
+            y += 25f;
+
+            if (GUI.Button(new Rect(inner.x, y, inner.width, 21f),
+                           $"Attach Bone: {_builder?.LastAttachBone ?? _attachBone ?? CgssSkeleton.DefaultAttachBone}",
+                           UiTheme.Button))
+                CycleAttachBone(1);
+        }
+
+        void DrawLightingAndCameraTab(Rect inner)
+        {
+            GUILayout.BeginArea(inner);
+
+            GUILayout.Label($"Key Light Intensity: {_lightIntensity:F2}", UiTheme.Section);
+            float ni = GUILayout.HorizontalSlider(_lightIntensity, 0.2f, 2.5f);
+            GUILayout.Space(6f);
+
+            GUILayout.Label($"Elevation: {_lightElevation:F0}°", UiTheme.Subtitle);
+            float ne = GUILayout.HorizontalSlider(_lightElevation, -20f, 85f);
+
+            GUILayout.Label($"Azimuth: {_lightAzimuth:F0}°", UiTheme.Subtitle);
+            float na = GUILayout.HorizontalSlider(_lightAzimuth, -180f, 180f);
+
+            if (Mathf.Abs(ni - _lightIntensity) > 0.01f ||
+                Mathf.Abs(ne - _lightElevation) > 0.5f ||
+                Mathf.Abs(na - _lightAzimuth) > 0.5f)
+            {
+                _lightIntensity = ni;
+                _lightElevation = ne;
+                _lightAzimuth = na;
+                ApplySceneSettings();
+            }
+
+            GUILayout.Space(8f);
+            GUILayout.Label($"Free Camera FOV: {_freeFov:F0}°", UiTheme.Section);
+            float nfov = GUILayout.HorizontalSlider(_freeFov, 14f, 60f);
+            if (Mathf.Abs(nfov - _freeFov) > 0.2f)
+            {
+                _freeFov = nfov;
+                if (!_liveCam) _cam.fieldOfView = _freeFov;
+            }
+
+            GUILayout.Space(10f);
+            string[] bgNames = { "Studio Dark", "Slate Gray", "Pure White", "Chroma Green", "Pitch Black" };
+            if (GUILayout.Button($"Backdrop: {bgNames[_bgPreset % bgNames.Length]}", UiTheme.Button, GUILayout.Height(24f)))
+            {
+                _bgPreset = (_bgPreset + 1) % bgNames.Length;
+                ApplySceneSettings();
+            }
+
+            if (_live?.Current != null && _live.HasDirectorCamera)
+            {
+                GUILayout.Space(8f);
+                if (GUILayout.Button(_liveCam ? "Camera: Cutt Director (C)" : "Camera: Free Orbit (C)",
+                                     _liveCam ? UiTheme.ButtonActive : UiTheme.Button, GUILayout.Height(26f)))
+                {
+                    _liveCam = !_liveCam;
+                    if (!_liveCam) _cam.fieldOfView = _freeFov;
+                    RefreshStatus();
+                }
+            }
+
+            GUILayout.EndArea();
+        }
+
+        void DrawTransportBar()
+        {
+            float width = Mathf.Min(Screen.width - 28f, 680f);
+            var area = new Rect((Screen.width - width) * 0.5f, Screen.height - 88f, width, 58f);
+            UiTheme.DrawBox(area, true);
 
             var song = _live.Current;
             var jacket = _liveEffects?.Jacket(song.MusicId);
+            float leftPad = 10f;
             if (jacket != null)
-                GUI.DrawTexture(new Rect(area.x + area.width - 54, area.y + 3, 48, 48),
-                                jacket, ScaleMode.ScaleToFit, true);
+            {
+                GUI.DrawTexture(new Rect(area.x + 6f, area.y + 5f, 48f, 48f), jacket, ScaleMode.ScaleToFit, true);
+                leftPad = 62f;
+            }
 
-            GUI.Label(new Rect(area.x + 8, area.y + 4, area.width - (jacket != null ? 72 : 16), 18),
-                $"{SongLabel(song)}  ·  {song.Motion}  ·  {_live.Time:F2} / {_live.Length:F2}s" +
-                (_audio != null && _audio.HasClip ? "  ·  " + _audio.Status : ""));
+            string timeStr = $"{FormatClock(_live.Time)} / {FormatClock(_live.Length)}";
+            GUI.Label(new Rect(area.x + leftPad, area.y + 5f, area.width - leftPad - 210f, 20f),
+                      SongLabel(song), UiTheme.Title);
+            GUI.Label(new Rect(area.xMax - 204f, area.y + 5f, 92f, 20f), timeStr, UiTheme.Subtitle);
 
-            if (GUI.Button(new Rect(area.x + 8, area.y + 24, 54, 20), _live.Playing ? "pause" : "play"))
+            if (GUI.Button(new Rect(area.xMax - 110f, area.y + 4f, 102f, 22f),
+                           _liveCam ? "Director Cam" : "Free Cam",
+                           _liveCam ? UiTheme.ButtonActive : UiTheme.Button))
+            {
+                _liveCam = !_liveCam;
+                if (!_liveCam) _cam.fieldOfView = _freeFov;
+                RefreshStatus();
+            }
+
+            float bx = area.x + leftPad;
+            float by = area.y + 30f;
+            if (GUI.Button(new Rect(bx, by, 58f, 22f), _live.Playing ? "⏸ Pause" : "▶ Play", UiTheme.ButtonActive))
             {
                 if (_live.Playing) _live.Pause();
                 else _live.Resume();
             }
-            if (GUI.Button(new Rect(area.x + 66, area.y + 24, 48, 20), _live.Loop ? "loop" : "once"))
+            bx += 62f;
+
+            if (GUI.Button(new Rect(bx, by, 52f, 22f), _live.Loop ? "Loop" : "Once",
+                           _live.Loop ? UiTheme.ButtonActive : UiTheme.Button))
                 _live.Loop = !_live.Loop;
-            if (GUI.Button(new Rect(area.x + 118, area.y + 24, 48, 20), $"{_live.Speed:0.##}x"))
+            bx += 56f;
+
+            if (GUI.Button(new Rect(bx, by, 46f, 22f), $"{_live.Speed:0.##}x", UiTheme.Button))
             {
-                float[] speeds = { 0.25f, 0.5f, 1f, 1.5f, 2f };
+                float[] speeds = { 0.5f, 1f, 1.5f, 2f, 0.25f };
                 int cur = Array.FindIndex(speeds, s => Mathf.Abs(s - _live.Speed) < 0.05f);
                 _live.Speed = speeds[(cur + 1) % speeds.Length];
             }
+            bx += 50f;
 
-            float track = area.width - 178f;
-            float at = _live.Length > 0.001f ? _live.Time / _live.Length : 0f;
-            float seek = GUI.HorizontalSlider(new Rect(area.x + 172, area.y + 30, track, 16), at, 0f, 1f);
-            if (Mathf.Abs(seek - at) > 0.001f) _live.Seek(seek * _live.Length);
+            if (GUI.Button(new Rect(bx, by, 50f, 22f), "■ Stop", UiTheme.Button))
+            {
+                StopLiveMv();
+                return;
+            }
+            bx += 58f;
+
+            float sliderW = Mathf.Max(60f, area.xMax - bx - 12f);
+            float ratio = _live.Length > 0.001f ? _live.Time / _live.Length : 0f;
+            float seek = GUI.HorizontalSlider(new Rect(bx, by + 5f, sliderW, 16f), ratio, 0f, 1f);
+            if (Mathf.Abs(seek - ratio) > 0.002f)
+                _live.Seek(seek * _live.Length);
+        }
+
+        static string FormatClock(float sec)
+        {
+            int total = Mathf.Max(0, Mathf.FloorToInt(sec));
+            return $"{total / 60:D2}:{total % 60:D2}";
+        }
+
+        void DrawComicOverlay()
+        {
+            if (_comicTex != null)
+            {
+                float w = _comicTex.width, h = _comicTex.height;
+                float scale = Mathf.Min((Screen.width - 48f) / w, (Screen.height - 110f) / h);
+                var rect = new Rect((Screen.width - w * scale) * 0.5f,
+                                    64f + (Screen.height - 100f - h * scale) * 0.5f,
+                                    w * scale, h * scale);
+                GUI.DrawTexture(rect, _comicTex, ScaleMode.ScaleToFit, true);
+            }
+
+            if (GUI.Button(new Rect(Screen.width - 116f, 66f, 104f, 26f), "← Back (Esc)", UiTheme.Button))
+                ExitComic();
+
+            DrawFooterText("← / → Next / Prev Comic  ·  Esc / M: Return to 3D Viewer");
+        }
+
+        void DrawStoryOverlay()
+        {
+            _storyVisuals?.DrawBackdrop();
+            if (GUI.Button(new Rect(Screen.width - 116f, 66f, 104f, 26f), "← Back (Esc)", UiTheme.Button))
+            {
+                ExitStory();
+                return;
+            }
+
+            float width = Mathf.Min(Screen.width - 48f, 900f);
+            var area = new Rect((Screen.width - width) * 0.5f, Screen.height - 214f, width, 174f);
+            UiTheme.DrawBox(area, true);
+
+            var line = _story.Lines[_storyAt];
+            GUI.Label(new Rect(area.x + 16f, area.y + 10f, area.width - 32f, 22f),
+                      $"[{_storyAt + 1}/{_story.Lines.Count}]" +
+                      (line.Speaker != null ? "   " + line.Speaker : ""),
+                      UiTheme.Title);
+            GUI.Label(new Rect(area.x + 16f, area.y + 38f, area.width - 32f, area.height - 68f),
+                      line.Text, UiTheme.Body);
+            GUI.Label(new Rect(area.x + 16f, area.yMax - 24f, area.width - 32f, 18f),
+                      "Space / →: Next Line  ·  ←: Previous  ·  Esc / Y: Return to 3D Viewer",
+                      UiTheme.Hint);
+        }
+
+        void DrawFooterBar()
+        {
+            DrawFooterText("Right-drag: Orbit  ·  Middle/Shift-drag: Pan  ·  Wheel: Zoom  ·  Space: Play/Pause  ·  C: Director/Free Cam  ·  Tab / Esc: Toggle UI  ·  F11: Fullscreen");
+        }
+
+        static void DrawFooterText(string text)
+        {
+            var bar = new Rect(0, Screen.height - 24f, Screen.width, 24f);
+            UiTheme.DrawBox(bar, true);
+            GUI.Label(new Rect(12f, Screen.height - 22f, Screen.width - 24f, 20f), text, UiTheme.Hint);
         }
 
         void EnsureKeyLight()
@@ -1403,43 +2061,14 @@ namespace CGSSViewer.App
             {
                 Color[] bgs =
                 {
-                    new Color(0.07f, 0.08f, 0.10f),
-                    new Color(0.22f, 0.23f, 0.25f),
-                    new Color(0.92f, 0.92f, 0.92f),
+                    new Color(0.07f, 0.08f, 0.11f),
+                    new Color(0.20f, 0.22f, 0.26f),
+                    new Color(0.92f, 0.93f, 0.95f),
                     new Color(0.05f, 0.55f, 0.15f),
                     Color.black,
                 };
                 _cam.backgroundColor = bgs[_bgPreset % bgs.Length];
             }
-        }
-
-        void DrawSceneControls()
-        {
-            var area = new Rect(Screen.width - 230f, 36f, 222f, 148f);
-            GUI.color = new Color(0, 0, 0, 0.72f);
-            GUI.DrawTexture(area, Texture2D.whiteTexture);
-            GUI.color = Color.white;
-
-            GUILayout.BeginArea(new Rect(area.x + 8, area.y + 6, area.width - 16, area.height - 12));
-            GUILayout.Label($"Light intensity: {_lightIntensity:F2}");
-            float ni = GUILayout.HorizontalSlider(_lightIntensity, 0f, 3f);
-            GUILayout.Label($"Light angle: {_lightElevation:F0}° / {_lightAzimuth:F0}°");
-            float ne = GUILayout.HorizontalSlider(_lightElevation, -20f, 85f);
-            float na = GUILayout.HorizontalSlider(_lightAzimuth, -180f, 180f);
-            if (Mathf.Abs(ni - _lightIntensity) > 0.01f || Mathf.Abs(ne - _lightElevation) > 0.5f || Mathf.Abs(na - _lightAzimuth) > 0.5f)
-            {
-                _lightIntensity = ni;
-                _lightElevation = ne;
-                _lightAzimuth = na;
-                ApplySceneSettings();
-            }
-            string[] bgNames = { "Dark", "Gray", "White", "Green", "Black" };
-            if (GUILayout.Button($"Background: {bgNames[_bgPreset % bgNames.Length]}"))
-            {
-                _bgPreset = (_bgPreset + 1) % bgNames.Length;
-                ApplySceneSettings();
-            }
-            GUILayout.EndArea();
         }
 
         CardGallery EnsureCards() => _cards ??= Safe(() =>
@@ -1470,11 +2099,10 @@ namespace CGSSViewer.App
             Directory.CreateDirectory(Path.GetDirectoryName(outPath));
             File.WriteAllText(outPath,
                 "# Performance Benchmark Report\n\n" +
-                $"| Metric | Measured |\n|---|---|\n" +
+                "| Metric | Measured |\n|---|---|\n" +
                 $"| Warm model load | {swWarm.ElapsedMilliseconds} ms |\n" +
                 $"| Interactive FPS (60 frames) | {fps:F1} |\n" +
                 $"| Total allocated memory | {memMb} MB |\n");
-            Debug.Log($"[bench] warm={swWarm.ElapsedMilliseconds}ms fps={fps:F1} mem={memMb}MB -> {outPath}");
             Application.Quit();
         }
 
@@ -1486,79 +2114,29 @@ namespace CGSSViewer.App
             bool ok = fbx
                 ? ModelExporter.ExportFbxAscii(_builder.Root, dir, stem, out string path, out string err)
                 : ModelExporter.ExportGltf(_builder.Root, dir, stem, out path, out err);
-            _status = ok ? $"exported {(fbx ? "FBX" : "glTF")} -> {path}" : $"export failed: {err}";
-            Debug.Log("[export] " + _status);
+            _status = ok ? $"Exported {(fbx ? "FBX" : "glTF")} -> {path}" : $"Export failed: {err}";
         }
 
-        void DrawFaceList()
+        IEnumerator CaptureWithGui()
         {
-            const float width = 150f;
-            var presets = FaceSet.Presets;
-            var area = new Rect(Screen.width - width - 8, 36, width, presets.Length * 22f + 8);
-            GUI.color = new Color(0, 0, 0, 0.6f);
-            GUI.DrawTexture(area, Texture2D.whiteTexture);
-            GUI.color = Color.white;
-
-            for (int i = 0; i < presets.Length; i++)
-            {
-                var row = new Rect(area.x + 4, area.y + 4 + i * 22f, width - 8, 20f);
-                if (presets[i].Name == _face)
-                {
-                    GUI.color = new Color(0.25f, 0.5f, 0.9f, 0.6f);
-                    GUI.DrawTexture(row, Texture2D.whiteTexture);
-                    GUI.color = Color.white;
-                }
-
-                if (GUI.Button(row, presets[i].Name, GUIStyle.none)) ApplyFace(presets[i].Name);
-            }
-        }
-
-        void DrawIdolList()
-        {
-            const float width = 220f;
-            var area = new Rect(8, 36, width, Screen.height - 72);
-            GUI.color = new Color(0, 0, 0, 0.6f);
-            GUI.DrawTexture(area, Texture2D.whiteTexture);
-            GUI.color = Color.white;
-
-            var view = new Rect(area.x + 4, area.y + 4, area.width - 8, area.height - 8);
-            float rowHeight = 22f;
-            var content = new Rect(0, 0, view.width - 20, _idols.Count * rowHeight);
-
-            _scroll = GUI.BeginScrollView(view, _scroll, content);
-            for (int i = 0; i < _idols.Count; i++)
-            {
-                var row = new Rect(0, i * rowHeight, content.width, rowHeight);
-                if (i == _idolAt)
-                {
-                    GUI.color = new Color(0.25f, 0.5f, 0.9f, 0.6f);
-                    GUI.DrawTexture(row, Texture2D.whiteTexture);
-                    GUI.color = Color.white;
-                }
-
-                string id = _idols[i];
-                int costumes = _headsById[id].Count;
-                string name = _labels?.IdolName(id);
-                string rowText = name != null ? $"{name}  {id}  ({costumes})" : $"{id}   ({costumes})";
-                if (GUI.Button(row, rowText, GUIStyle.none))
-                {
-                    _scroll.y = Mathf.Max(0f, i * rowHeight - view.height * 0.5f);
-                    LoadIdol(i, 0);
-                }
-            }
-            GUI.EndScrollView();
-
-            GUI.Label(new Rect(area.x + 6, area.y + area.height - 20, area.width - 12, 18),
-                $"{_idols.Count} idols");
+            yield return new WaitForSeconds(0.8f);
+            yield return new WaitForEndOfFrame();
+            var tex = new Texture2D(Screen.width, Screen.height, TextureFormat.RGB24, false);
+            tex.ReadPixels(new Rect(0, 0, Screen.width, Screen.height), 0, 0);
+            tex.Apply();
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_shotGui)));
+            File.WriteAllBytes(_shotGui, tex.EncodeToPNG());
+            DestroyImmediate(tex);
+            Debug.Log($"[shot-gui] wrote {_shotGui}");
+            yield return new WaitForSeconds(0.15f);
+            Application.Quit();
         }
 
         IEnumerator Capture()
         {
             yield return new WaitForSeconds(0.4f);
 
-            DumpTextures();
-
-            var rt = RenderTexture.GetTemporary(1024, 1024, 24);
+            var rt = RenderTexture.GetTemporary(1280, 720, 24);
             var previous = _cam.targetTexture;
             _cam.targetTexture = rt;
             _cam.Render();
@@ -1570,46 +2148,6 @@ namespace CGSSViewer.App
 
             yield return new WaitForSeconds(0.2f);
             Application.Quit();
-        }
-
-        /// <summary>
-        /// With --shot, also report what each material is actually bound to and
-        /// save the first two textures, so a white render can be blamed on the
-        /// texture or on the shader instead of guessed at.
-        /// </summary>
-        void DumpTextures()
-        {
-            if (_builder?.Root == null) return;
-
-            int saved = 0;
-            foreach (var renderer in _builder.Root.GetComponentsInChildren<Renderer>(true))
-            {
-                var material = renderer.sharedMaterials.FirstOrDefault(m => m != null);
-                var texture = material != null ? material.mainTexture : null;
-                Debug.Log($"[tex] {renderer.name}: shader={(material != null ? material.shader.name : "none")} " +
-                          $"texture={(texture != null ? texture.name : "none")}" +
-                          (texture is Texture2D t ? $" {t.width}x{t.height} {t.format}" : ""));
-
-                if (texture is Texture2D t2)
-                {
-                    Debug.Log($"[tex] {t2.name}: readable={t2.isReadable}");
-                    try
-                    {
-                        var raw = t2.GetRawTextureData();
-                        Debug.Log($"[tex] {t2.name}: raw {raw.Length} bytes, first={(raw.Length > 0 ? raw[0].ToString("X2") : "none")}");
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.Log($"[tex] {t2.name}: raw failed {e.GetType().Name} {e.Message}");
-                    }
-                }
-
-                if (texture != null && saved < 2)
-                {
-                    TextureExport.Save(texture, Path.ChangeExtension(_shot, $"_tex{saved}.png"));
-                    saved++;
-                }
-            }
         }
     }
 }

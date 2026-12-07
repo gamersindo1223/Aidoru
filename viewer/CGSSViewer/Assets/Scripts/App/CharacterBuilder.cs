@@ -2,48 +2,37 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using CGSSViewer.Assets;
+using CGSSViewer.Generated;
 using UnityEngine;
 
 namespace CGSSViewer.App
 {
     /// <summary>
     /// Assembles one playable idol from the game's own bundles: head prefab,
-    /// body mesh, body texture, rebuilt materials, head hung on the body's neck.
-    ///
-    /// This is the runtime twin of the Editor's ModelViewer, and the only place
-    /// that knows how the two rigs fit together. The body carries the body bones
-    /// plus <c>Head</c>/<c>Neck</c>; the head carries the face and hair bones
-    /// plus its own <c>Head</c>/<c>Neck</c> stubs, and only those names are
-    /// shared, so the head keeps its own hierarchy and is moved as a whole until
-    /// its stub <c>Head</c> bone lands exactly on the body's.
+    /// body mesh, body texture, rebuilt toon/cutout materials, head hung on the
+    /// body's neck.
     /// </summary>
     public sealed class CharacterBuilder : IDisposable
     {
         static Shader _opaque;
         static Shader _transparent;
+        static Shader _additive;
 
         readonly BundleIndex _index;
         readonly BundleHost _host;
         readonly Dictionary<string, string> _bodies;
+        readonly BodyCatalog _catalog;
         readonly List<UnityEngine.Object> _created = new List<UnityEngine.Object>();
         readonly List<UnityEngine.Object> _accessory = new List<UnityEngine.Object>();
 
         public GameObject Root { get; private set; }
-
-        /// <summary>
-        /// The body prefab, which is the root of the animatable skeleton: a
-        /// dance clip is authored against this hierarchy, so it is what an
-        /// <see cref="UnityEngine.Animator"/> has to sit on.
-        /// </summary>
         public GameObject Body { get; private set; }
+        public GameObject Head { get; private set; }
         public string Error { get; private set; }
         public string CharaId { get; private set; }
+        public string DressId { get; private set; }
         public string BodyName { get; private set; }
-
-        /// <summary>The bone the last accessory was hung from, or null.</summary>
         public string LastAttachBone { get; private set; }
-
-        /// <summary>The head's expression clips, or null when it has none.</summary>
         public FaceSet Face { get; private set; }
 
         public CharacterBuilder(BundleIndex index, BundleHost host, Dictionary<string, string> bodies)
@@ -54,30 +43,57 @@ namespace CGSSViewer.App
             LoadShaders();
         }
 
+        public CharacterBuilder(BundleIndex index, BundleHost host, BodyCatalog catalog)
+        {
+            _index = index;
+            _host = host;
+            _catalog = catalog;
+            LoadShaders();
+        }
+
         static void LoadShaders()
         {
             _opaque ??= Resources.Load<Shader>("CGSSOpaque");
             _transparent ??= Resources.Load<Shader>("CGSSTransparent");
-            if (_opaque == null) _opaque = Shader.Find("Unlit/Texture");
-            if (_transparent == null) _transparent = Shader.Find("Unlit/Transparent");
+            _additive ??= Resources.Load<Shader>("CGSSAdditive");
+            if (_opaque == null) _opaque = Shader.Find("CGSS/Opaque") ?? Shader.Find(CgssShaders.UnlitOpaque);
+            if (_transparent == null) _transparent = Shader.Find("CGSS/Transparent") ?? Shader.Find(CgssShaders.UnlitTransparent);
+            if (_additive == null) _additive = Shader.Find("CGSS/Additive") ?? _transparent;
         }
 
-        /// <summary>
-        /// A material in one of the viewer's own shaders. Everything from a
-        /// bundle needs this: the game's shaders do not load on Windows, so any
-        /// renderer drawn from the cache is rebuilt here.
-        /// </summary>
         public static Material NewMaterial(Texture texture, bool transparent = false)
         {
             LoadShaders();
-            return new Material(transparent ? _transparent : _opaque) { mainTexture = texture };
+            var mat = new Material(transparent ? _transparent : _opaque) { mainTexture = texture };
+            return mat;
         }
 
-        /// <summary>"3d_chara_head_0020_9001.unity3d" -> "0020".</summary>
+        public static Material NewTintedMaterial(Texture texture, Color tint, bool transparent = false)
+        {
+            LoadShaders();
+            var mat = new Material(transparent ? _transparent : _opaque) { mainTexture = texture };
+            if (mat.HasProperty("_Color")) mat.SetColor("_Color", tint);
+            return mat;
+        }
+
+        public static Material NewAdditiveMaterial(Texture texture, Color tint)
+        {
+            LoadShaders();
+            var mat = new Material(_additive) { mainTexture = texture };
+            if (mat.HasProperty("_Color")) mat.SetColor("_Color", tint);
+            return mat;
+        }
+
         public static string CharaIdOf(string headName)
         {
-            var parts = headName.Split('_');
-            return parts.Length > 3 && parts[3].Length >= 3 ? parts[3] : null;
+            BodyCatalog.ParseHeadName(headName, out string charaId, out _);
+            return charaId;
+        }
+
+        public static string DressIdOf(string headName)
+        {
+            BodyCatalog.ParseHeadName(headName, out _, out string dressId);
+            return dressId;
         }
 
         public bool Build(string headName)
@@ -86,6 +102,11 @@ namespace CGSSViewer.App
             try
             {
                 var headBundle = _host.Load(headName);
+                if (headBundle == null)
+                {
+                    Error = headName + ": failed to load bundle";
+                    return false;
+                }
                 var headAssets = headBundle.LoadAllAssets();
                 var prefab = headAssets.OfType<GameObject>().FirstOrDefault();
                 if (prefab == null)
@@ -94,18 +115,22 @@ namespace CGSSViewer.App
                     return false;
                 }
 
-                var textures = TexturesOf(headName, headAssets);
+                var textures = LoadHeadTextures(headName, headAssets);
                 var head = UnityEngine.Object.Instantiate(prefab);
                 head.name = prefab.name;
+                Head = head;
                 Remap(head, textures, null);
 
                 Face = FaceSet.From(head.transform, headAssets.OfType<RuntimeAnimatorController>().FirstOrDefault());
                 Root = head;
-                CharaId = CharaIdOf(headName);
+                BodyCatalog.ParseHeadName(headName, out string charaId, out string dressId);
+                CharaId = charaId;
+                DressId = dressId;
 
-                if (CharaId != null && _bodies.TryGetValue(CharaId, out var bodyName))
+                string bodyName = ResolveBodyBundle(charaId, dressId);
+                if (!string.IsNullOrEmpty(bodyName))
                 {
-                    var body = AttachBody(head, bodyName);
+                    var body = AttachBody(head, bodyName, charaId, dressId);
                     if (body != null) Root = body;
                 }
 
@@ -119,9 +144,25 @@ namespace CGSSViewer.App
             }
         }
 
-        GameObject AttachBody(GameObject head, string bodyName)
+        string ResolveBodyBundle(string charaId, string dressId)
+        {
+            if (_catalog != null)
+                return _catalog.ResolveBodyMesh(charaId, dressId);
+
+            if (_bodies != null)
+            {
+                if (dressId != null && _bodies.TryGetValue(dressId, out string byDress)) return byDress;
+                if (charaId != null && _bodies.TryGetValue(charaId, out string byChara)) return byChara;
+                if (_bodies.TryGetValue("0001", out string common)) return common;
+            }
+            return null;
+        }
+
+        GameObject AttachBody(GameObject head, string bodyName, string charaId, string dressId)
         {
             var bodyBundle = _host.Load(bodyName);
+            if (bodyBundle == null) return null;
+
             var bodyAssets = bodyBundle.LoadAllAssets();
             var bodyPrefab = bodyAssets.OfType<GameObject>().FirstOrDefault();
             if (bodyPrefab == null)
@@ -135,20 +176,18 @@ namespace CGSSViewer.App
             Body = body;
 
             var bodyTextures = TexturesOf(bodyName, bodyAssets).ToList();
-            Texture bodyTexture = LoadBodyTexture(bodyName, bodyTextures);
+            Texture bodyTexture = LoadBodyTexture(bodyName, charaId, dressId, bodyTextures);
             Remap(body, bodyTextures, bodyTexture);
             BodyName = bodyName;
 
-            Transform bodyHead = FindBone(body, "Head");
-            Transform bodyNeck = FindBone(body, "Neck") ?? bodyHead;
-            Transform headHead = FindBone(head, "Head");
+            Transform bodyHead = FindBone(body, CgssSkeleton.HeadBone);
+            Transform bodyNeck = FindBone(body, CgssSkeleton.NeckBone) ?? bodyHead;
+            Transform headHead = FindBone(head, CgssSkeleton.HeadBone);
 
-            if (bodyNeck != null && headHead != null)
+            if (bodyNeck != null && headHead != null && bodyHead != null)
             {
                 head.transform.SetParent(bodyNeck, true);
 
-                // Rigid offset that carries the head's own Head bone onto the
-                // body's, applied to the whole head hierarchy at once.
                 var from = Matrix4x4.TRS(headHead.position, headHead.rotation, Vector3.one);
                 var to = Matrix4x4.TRS(bodyHead.position, bodyHead.rotation, Vector3.one);
                 var moved = to * from.inverse * head.transform.localToWorldMatrix;
@@ -161,9 +200,6 @@ namespace CGSSViewer.App
                 head.transform.SetParent(body.transform, true);
             }
 
-            Debug.Log($"[chara] {bodyName}: {bodyAssets.Length} assets, " +
-                      $"{body.GetComponentsInChildren<Transform>(true).Length} bones, " +
-                      $"body texture {(bodyTexture != null ? bodyTexture.name : "none")}");
             return body;
         }
 
@@ -174,11 +210,33 @@ namespace CGSSViewer.App
             return null;
         }
 
-        /// <summary>
-        /// The bundle's textures: the viewer's own decode when it produced any,
-        /// otherwise whatever Unity loaded. The fallback matters only in the
-        /// Editor, where Unity can still decode ETC.
-        /// </summary>
+        Texture2D[] LoadHeadTextures(string headName, UnityEngine.Object[] assets)
+        {
+            // Prefer Rich (_hq) head textures when cached on disk for crisper face/hair detail.
+            if (headName.EndsWith(CgssBundles.Unity3dExt, StringComparison.Ordinal) && !headName.Contains("_hq"))
+            {
+                string hqName = headName.Substring(0, headName.Length - CgssBundles.Unity3dExt.Length) + "_hq" + CgssBundles.Unity3dExt;
+                if (_index != null && _index.TryGet(hqName, out var hqInfo) && hqInfo.Present)
+                {
+                    try
+                    {
+                        var hqTex = _host.Textures(hqName);
+                        if (hqTex != null && hqTex.Count > 0)
+                        {
+                            var baseTex = TexturesOf(headName, assets);
+                            var merged = new List<Texture2D>(hqTex);
+                            foreach (var bt in baseTex)
+                                if (bt != null && !merged.Any(x => x != null && string.Equals(x.name, bt.name, StringComparison.OrdinalIgnoreCase)))
+                                    merged.Add(bt);
+                            return merged.ToArray();
+                        }
+                    }
+                    catch (Exception) { }
+                }
+            }
+            return TexturesOf(headName, assets);
+        }
+
         Texture2D[] TexturesOf(string bundleName, UnityEngine.Object[] assets)
         {
             var decoded = _host.Textures(bundleName);
@@ -187,26 +245,40 @@ namespace CGSSViewer.App
                 : assets.OfType<Texture2D>().ToArray();
         }
 
-        /// <summary>
-        /// The body's texture lives in its own bundle,
-        /// <c>3d_tx_body&lt;id&gt;_a_b_c</c>, named after the mesh bundle.
-        /// </summary>
-        Texture LoadBodyTexture(string bodyName, List<Texture2D> textures)
+        Texture LoadBodyTexture(string bodyName, string charaId, string dressId, List<Texture2D> textures)
         {
-            string stem = bodyName.Replace("3d_md_body", "3d_tx_body").Replace(".unity3d", "");
-            if (_index.TryGet(stem + ".unity3d", out var info) && info.Present)
+            var candidates = new List<string>(3);
+            if (_catalog != null)
             {
+                string resolved = _catalog.ResolveBodyTexture(charaId, dressId, bodyName);
+                if (!string.IsNullOrEmpty(resolved)) candidates.Add(resolved);
+            }
+
+            string stem = bodyName.Replace(CgssBundles.BodyMeshPrefix, CgssBundles.BodyTexPrefix)
+                                  .Replace(CgssBundles.Unity3dExt, "");
+            if (!stem.EndsWith("_hq", StringComparison.Ordinal))
+                candidates.Add(stem + "_hq" + CgssBundles.Unity3dExt);
+            candidates.Add(stem + CgssBundles.Unity3dExt);
+            if (stem.EndsWith("_hq", StringComparison.Ordinal))
+                candidates.Add(stem.Substring(0, stem.Length - 3) + CgssBundles.Unity3dExt);
+
+            foreach (string texBundle in candidates)
+            {
+                if (_index == null || !_index.TryGet(texBundle, out var info) || !info.Present) continue;
                 try
                 {
-                    var decoded = _host.Textures(stem + ".unity3d");
+                    var decoded = _host.Textures(texBundle)
+                        .Where(t => t != null && !IsMaskTexture(t.name))
+                        .ToList();
                     if (decoded.Count > 0)
                     {
                         textures.AddRange(decoded);
                         return decoded.OrderByDescending(t => (long)t.width * t.height).First();
                     }
 
-                    var texture = _host.Load(stem + ".unity3d").LoadAllAssets()
-                        .OfType<Texture2D>().FirstOrDefault();
+                    var texture = _host.Load(texBundle)?.LoadAllAssets()
+                        .OfType<Texture2D>()
+                        .FirstOrDefault(t => !IsMaskTexture(t.name));
                     if (texture != null)
                     {
                         textures.Add(texture);
@@ -215,10 +287,23 @@ namespace CGSSViewer.App
                 }
                 catch (Exception e)
                 {
-                    Debug.Log($"[chara] {stem}: texture load failed, {e.Message}");
+                    Debug.LogWarning($"[chara] {texBundle}: texture load failed, {e.Message}");
                 }
             }
-            return textures.OrderByDescending(t => (long)t.width * t.height).FirstOrDefault();
+
+            return textures
+                .Where(t => t != null && !IsMaskTexture(t.name))
+                .OrderByDescending(t => (long)t.width * t.height)
+                .FirstOrDefault();
+        }
+
+        static bool IsMaskTexture(string texName)
+        {
+            if (string.IsNullOrEmpty(texName)) return false;
+            string low = texName.ToLowerInvariant();
+            return low.EndsWith("_multi", StringComparison.Ordinal)
+                || low.EndsWith("_spec", StringComparison.Ordinal)
+                || low.Contains("_ctrl");
         }
 
         void Remap(GameObject go, IList<Texture2D> textures, Texture preferred)
@@ -226,12 +311,16 @@ namespace CGSSViewer.App
             foreach (var renderer in go.GetComponentsInChildren<Renderer>(true))
             {
                 var mesh = MeshOf(renderer);
-                int slots = renderer.sharedMaterials.Length;
+                var origMats = renderer.sharedMaterials;
+                int slots = origMats != null ? origMats.Length : 0;
                 if (slots == 0) slots = mesh != null ? Mathf.Max(1, mesh.subMeshCount) : 1;
 
                 var rebuilt = new Material[slots];
                 for (int i = 0; i < slots; i++)
-                    rebuilt[i] = BuildMaterial(renderer, textures, preferred);
+                {
+                    Material orig = origMats != null && i < origMats.Length ? origMats[i] : null;
+                    rebuilt[i] = BuildMaterial(renderer, orig, textures, preferred);
+                }
                 renderer.sharedMaterials = rebuilt;
 
                 if (renderer is SkinnedMeshRenderer skinned) skinned.updateWhenOffscreen = true;
@@ -245,54 +334,75 @@ namespace CGSSViewer.App
             return filter != null ? filter.sharedMesh : null;
         }
 
-        Material BuildMaterial(Renderer renderer, IList<Texture2D> textures, Texture preferred)
+        Material BuildMaterial(Renderer renderer, Material origMat, IList<Texture2D> textures, Texture preferred)
         {
-            Texture texture = preferred ?? PickTexture(renderer, textures);
-            Shader shader = LooksTransparent(renderer) ? _transparent : _opaque;
+            bool isCheek = LooksTransparent(renderer, origMat);
+            Texture texture = isCheek
+                ? PickTexture(renderer, origMat, textures)
+                : (preferred ?? PickTexture(renderer, origMat, textures));
+            Shader shader = isCheek ? _transparent : _opaque;
 
             var material = new Material(shader) { mainTexture = texture };
+            if (material.HasProperty("_Cutoff"))
+            {
+                string low = NameOf(renderer, origMat).ToLowerInvariant();
+                // Face/eye/mouth planes do not alpha-cut skin; lace/lashes/ribbons use crisp cutout
+                float cutoff = (low.Contains("face") || low.Contains("skin")) ? 0.02f : 0.25f;
+                material.SetFloat("_Cutoff", cutoff);
+            }
             _created.Add(material);
             return material;
         }
 
-        static bool LooksTransparent(Renderer renderer)
+        static bool LooksTransparent(Renderer renderer, Material origMat)
         {
-            string name = NameOf(renderer).ToLowerInvariant();
-            return name.Contains("cheek") || name.Contains("hair") || name.Contains("eye")
-                   || name.Contains("brow") || name.Contains("mouth");
+            string name = NameOf(renderer, origMat).ToLowerInvariant();
+            // Only cheek blush overlays and explicit alpha/glass parts use ZWrite-Off alpha blend.
+            // Hair, eyes, brows, mouths, and outfits use ZWrite-On alpha-cutout for proper depth sorting!
+            return name.Contains("cheek") || name.Contains("glass") || name.Contains("_alpha");
         }
 
-        static string NameOf(Renderer renderer)
+        static string NameOf(Renderer renderer, Material origMat)
         {
             var mesh = MeshOf(renderer);
-            return renderer.name + " " + (mesh != null ? mesh.name : "");
+            return renderer.name + " "
+                 + (mesh != null ? mesh.name : "") + " "
+                 + (origMat != null ? origMat.name : "");
         }
 
-        static Texture PickTexture(Renderer renderer, IList<Texture2D> textures)
+        static Texture PickTexture(Renderer renderer, Material origMat, IList<Texture2D> textures)
         {
             if (textures == null || textures.Count == 0) return null;
 
-            string name = NameOf(renderer).ToLowerInvariant();
+            string name = NameOf(renderer, origMat).ToLowerInvariant();
             if (name.Contains("cheek"))
             {
-                var cheek = textures.FirstOrDefault(t => t.name.ToLowerInvariant().Contains("cheek"));
+                var cheek = textures.FirstOrDefault(t => t != null && t.name.ToLowerInvariant().Contains("cheek"));
                 if (cheek != null) return cheek;
             }
 
+            if (origMat != null && origMat.mainTexture != null)
+            {
+                string want = origMat.mainTexture.name;
+                var exact = textures.FirstOrDefault(t => t != null &&
+                    string.Equals(t.name, want, StringComparison.OrdinalIgnoreCase));
+                if (exact != null) return exact;
+            }
+
             return textures
-                       .Where(t => !t.name.ToLowerInvariant().Contains("cheek"))
+                       .Where(t => t != null && !t.name.ToLowerInvariant().Contains("cheek") && !IsMaskTexture(t.name))
                        .OrderByDescending(t => (long)t.width * t.height)
                        .FirstOrDefault()
                    ?? textures[0];
         }
 
-        /// <summary>World bounds of everything under the root.</summary>
         public static Bounds WorldBounds(GameObject root)
         {
             bool any = false;
             var bounds = new Bounds();
             foreach (var renderer in root.GetComponentsInChildren<Renderer>(true))
             {
+                if (!renderer.enabled) continue;
                 var mesh = MeshOf(renderer);
                 var box = mesh != null
                     ? TransformBox(renderer.transform.localToWorldMatrix, mesh.bounds)
@@ -301,7 +411,7 @@ namespace CGSSViewer.App
                 if (!any) { bounds = box; any = true; }
                 else bounds.Encapsulate(box);
             }
-            return any ? bounds : new Bounds(Vector3.zero, Vector3.one * 0.1f);
+            return any ? bounds : new Bounds(root.transform.position, Vector3.one * 0.5f);
         }
 
         static Bounds TransformBox(Matrix4x4 matrix, Bounds local)
@@ -319,18 +429,6 @@ namespace CGSSViewer.App
             return world;
         }
 
-        /// <summary>
-        /// Hangs an accessory on the character. The mesh is authored in the
-        /// space of the bone it hangs from — its own <c>Position</c> node sits
-        /// a few centimetres off the skull — so it is parented with an identity
-        /// local transform and needs no placement arithmetic.
-        ///
-        /// The material is rebuilt here for the same reason as everywhere else:
-        /// the game's shader does not load on Windows. Its texture ships in a
-        /// separate bundle, <c>3d_tx_acc&lt;id&gt;_&lt;variant&gt;</c>. Accessories
-        /// without UVs are drawn from a flat colour taken from that texture, as
-        /// they would otherwise sample one arbitrary texel.
-        /// </summary>
         public bool AddAccessory(string id, int variant = 0, string attachBone = null)
         {
             try
@@ -353,7 +451,7 @@ namespace CGSSViewer.App
                 return false;
             }
 
-            string meshName = "3d_md_acc" + id + ".unity3d";
+            string meshName = CgssBundles.AccessoryMeshPrefix + id + CgssBundles.Unity3dExt;
             var bundle = _host.Load(meshName);
             if (bundle == null)
             {
@@ -370,7 +468,6 @@ namespace CGSSViewer.App
             }
             else
             {
-                // Some accessories ship as a bare mesh with no prefab.
                 var mesh = assets.OfType<Mesh>().FirstOrDefault();
                 if (mesh == null)
                 {
@@ -414,7 +511,6 @@ namespace CGSSViewer.App
             return true;
         }
 
-        /// <summary>Takes the accessory off again, leaving the character intact.</summary>
         public void RemoveAccessory()
         {
             foreach (var created in _accessory)
@@ -423,15 +519,11 @@ namespace CGSSViewer.App
             LastAttachBone = null;
         }
 
-        /// <summary>
-        /// The bones an accessory can hang from, in the order the viewer cycles
-        /// them: the crown, the temples, the hands, the chest.
-        /// </summary>
         public IReadOnlyList<string> AttachBones()
         {
             if (Root == null) return Array.Empty<string>();
 
-            var wanted = new[] { "Head_Attach", "Head_Attach_L01", "Head_Attach_R01",
+            var wanted = new[] { CgssSkeleton.DefaultAttachBone, "Head_Attach_L01", "Head_Attach_R01",
                                  "Hand_Attach_L", "Hand_Attach_R" };
             var found = new List<string>();
             var transforms = Root.GetComponentsInChildren<Transform>(true);
@@ -449,30 +541,30 @@ namespace CGSSViewer.App
                 if (chosen != null) return chosen;
             }
 
-            var attach = transforms.FirstOrDefault(t => t.name == "Head_Attach");
+            var attach = transforms.FirstOrDefault(t => t.name == CgssSkeleton.DefaultAttachBone);
             if (attach != null) return attach;
 
-            var head = transforms.FirstOrDefault(t => t.name == "Head");
+            var head = transforms.FirstOrDefault(t => t.name == CgssSkeleton.HeadBone);
             return head != null ? head : Root.transform;
         }
 
-        /// <summary>The texture bundles of an accessory, best variant first.</summary>
         List<Texture2D> AccessoryTextures(string id, int variant)
         {
             var found = new List<Texture2D>();
-            foreach (string name in new[] { $"3d_tx_acc{id}_{variant}.unity3d", $"3d_tx_acc{id}_0.unity3d" })
+            foreach (string name in new[]
             {
-                if (!_index.TryGet(name, out var info) || !info.Present) continue;
+                $"{CgssBundles.AccessoryTexPrefix}{id}_{variant}_hq{CgssBundles.Unity3dExt}",
+                $"{CgssBundles.AccessoryTexPrefix}{id}_{variant}{CgssBundles.Unity3dExt}",
+                $"{CgssBundles.AccessoryTexPrefix}{id}_0{CgssBundles.Unity3dExt}",
+            })
+            {
+                if (_index == null || !_index.TryGet(name, out var info) || !info.Present) continue;
                 if (found.Count > 0) break;
-                found.AddRange(_host.Textures(name));
+                found.AddRange(_host.Textures(name).Where(t => t != null && !IsMaskTexture(t.name)));
             }
             return found;
         }
 
-        /// <summary>
-        /// A one-pixel texture of an atlas's average colour, for accessories
-        /// that carry no UVs and so cannot address the atlas themselves.
-        /// </summary>
         Texture2D FlatColour(IList<Texture2D> textures)
         {
             var source = textures[0];
@@ -505,7 +597,14 @@ namespace CGSSViewer.App
             foreach (var created in _created)
                 if (created != null) UnityEngine.Object.Destroy(created);
             _created.Clear();
-            Root = null;
+
+            if (Root != null)
+            {
+                UnityEngine.Object.Destroy(Root);
+                Root = null;
+            }
+            Body = null;
+            Head = null;
         }
     }
 }

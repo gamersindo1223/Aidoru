@@ -178,3 +178,24 @@
 
 ### Blockers
 - None.
+
+
+## 2026-12-07 — UI Overhaul, 100% Full-Body Catalog & Game-Accurate 5-Idol Live MV Scene
+
+### What was done
+1. **Hierarchical `Esc` & Window UX (`ViewerApp.cs`, `CardGallery.cs`, `SpriteViewer.cs`, `RoomViewer.cs`):**
+   - Removed all `if (Input.GetKeyDown(KeyCode.Escape)) Application.Quit()` calls so pressing `Esc` never terminates the desktop app.
+   - Implemented hierarchical `Esc` navigation: closes active modal overlays (`Cards`, `2D Sprites`, `3D Room`, `Assets`, `Story`, `Comics`), dismisses unit-slot pickers, or toggles clean borderless UI-hidden viewport mode (`Tab` / `Esc`), with explicit `← Back (Esc)` header buttons on every overlay.
+2. **100% Full-Body Costume Resolution + Rich `_hq` Assets (`BodyCatalog.cs`, `CharacterBuilder.cs`):**
+   - Built `BodyCatalog` indexing all `1,068` body dress meshes/textures (`3d_md_body*` & `3d_tx_body*`, preferring Rich `_hq` variants and excluding `_multi`/`_spec` masks) paired with `chara_data.json` `(height, weight, bust, skin)` and `live_data_position.json` performer lineups.
+   - Resolved `(charaId, dressId)` directly from `3d_chara_head_<chara>_<dress>.unity3d` (fixing the bug where `0083_9005` Kirarin Robo and 865 other costumes loaded as `head only`).
+3. **CGSS Toon, Alpha-Cutout & Stage Additive Shaders (`CGSSOpaque.shader`, `CGSSTransparent.shader`, `CGSSAdditive.shader`, `BuildApp.cs`):**
+   - Upgraded `CGSS/Opaque` to soft half-Lambert anime ramp shading with warm shadow floor, rim highlight, double-sided skirt/ribbon normal flip, and `ZWrite On` alpha cutout (`_Cutoff`) so hair, eyes, lashes, and outfits depth-sort cleanly and respond to the directional key light.
+   - Added `CGSS/Additive` (`Blend SrcAlpha One`, luminance-weighted alpha) for concert stage spotlights, footlights, washlights, and mirror-scan beams, and registered all three shaders in `EnsureAlwaysIncludedShaders`.
+4. **Game-Accurate 5-Idol Live MV & 60fps `Cutt` Director Camera (`CuttTimeline.cs`, `LiveStage.cs`, `LiveEffects.cs`, `SerializedFile.cs`):**
+   - Extended `SerializedFile` TypeTree parsing to `Material` (`21`), `Shader` (`48`), and `MonoBehaviour` (`114`).
+   - Implemented `CuttTimeline` reading `cameraPosKeys`, `cameraLookAtKeys`, `cameraFovKeys`, and `cameraRollKeys` directly from `3d_cutt_*.unity3d` at 60fps using Cygames's destination-key interpolation rules (`Step`, `Linear`, `Hermite Curve`, `Bezier`) and live character bone tracking (`Face`, `Chest`, `Waist`, `Foot`, `Wrists`, `ConstHeight*`).
+   - Upgraded `LiveStage` to drive up to **5 formation idols** (`Center`, `Left1`, `Right1`, `Left2`, `Right2`) in lockstep, added `string.Format` support for multi-slot `an_chr_sonXXXX_{0:D2}_legacy` choreography (unlocking 235 multi-motion songs), and rebuilt `3d_stage_*` per-material textures/shaders instead of applying a single texture across the entire stage.
+5. **Non-Overlapping Studio UI (`UiTheme.cs`, `ViewerApp.cs`):**
+   - Created `UiTheme` with crisp dark-slate panels, explicit white/slate typography, hover/active states, and UI pointer hit-testing (`IsPointerOverUi`) so scrolling lists never drags the 3D camera.
+   - Reorganized `ViewerApp` into non-overlapping Top Header + Tabbed Left Dock (`Idols & Outfits` with search + costume list | `Songs & Cast` with 5-slot unit editor + song search) + Tabbed Right Inspector (`Face & Gear` | `Light & Cam`) + Bottom Live Transport Bar.

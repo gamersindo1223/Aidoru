@@ -186,8 +186,13 @@ namespace CGSSViewer.App
             Fill(new Rect(0, 0, Screen.width, HeaderHeight),
                  new Color(0.08f, 0.10f, 0.14f, 1f));
             GUI.Label(new Rect(Margin, 0, 220f, HeaderHeight), "Card gallery", _titleStyle);
-            GUI.Label(new Rect(230f, 0, Screen.width - 230f - Margin, HeaderHeight),
+            GUI.Label(new Rect(230f, 0, Screen.width - 340f - Margin, HeaderHeight),
                       HeaderText(), _headerStyle);
+            if (GUI.Button(new Rect(Screen.width - 96f, 6f, 86f, 24f), "← Back (Esc)", UiTheme.Button))
+            {
+                Visible = false;
+                return;
+            }
 
             if (_cards.Count == 0)
             {

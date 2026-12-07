@@ -228,8 +228,13 @@ namespace CGSSViewer.App
             Fill(new Rect(0, 0, Screen.width, Screen.height), new Color(0.02f, 0.03f, 0.04f, 0.98f));
             Fill(new Rect(0, 0, Screen.width, HeaderHeight), new Color(0.08f, 0.10f, 0.14f, 1f));
             GUI.Label(new Rect(Margin, 0, 200f, HeaderHeight), "Room viewer", _titleStyle);
-            GUI.Label(new Rect(210f, 0, Screen.width - 210f - Margin, HeaderHeight),
+            GUI.Label(new Rect(210f, 0, Screen.width - 320f - Margin, HeaderHeight),
                       HeaderText(), _headerStyle);
+            if (GUI.Button(new Rect(Screen.width - 96f, 6f, 86f, 24f), "← Back (Esc)", UiTheme.Button))
+            {
+                Visible = false;
+                return;
+            }
 
             var area = new Rect(0, HeaderHeight, Screen.width,
                                 Mathf.Max(10f, Screen.height - HeaderHeight - FooterHeight));
