@@ -27,9 +27,63 @@ namespace CGSSViewer.App
             public string Name;
             public string ShaderName;
             public string MainTexName;
+            public Vector2 MainTexScale;
+            public Vector2 MainTexOffset;
+            public string AlphaTexName;
+            public string ControlMapName;
+            public string SpecTexName;
             public string FilterTexName;
+            public Vector2 FilterTexScale;
+            public Vector2 FilterTexOffset;
             public Color Tint;
+            public Color MulColor0;
+            public Color MulColor1;
+            public bool HasMulColor0;
+            public bool HasMulColor1;
+            public Color SpecColor;
+            public Color RimColor;
+            public Vector4 UvAdjust;
+            public float ColorPower;
+            public bool HasColorPower;
+            public float MonitorColorPower;
+            public bool HasMonitorColorPower;
+            public float Cutoff;
+            public float DisableSpecular;
+            public float SpecPower;
+            public float SpecRate;
+            public float RimPower;
+            public float RimRate;
             public int RenderQueue;
+        }
+
+        public struct Color1Key
+        {
+            public int Frame;
+            public int InterpolateType;
+            public int EasingType;
+            public CurvePoint[] Curve;
+            public Color Color;
+            public float Power;
+        }
+
+        public struct Color2Key
+        {
+            public int Frame;
+            public int InterpolateType;
+            public int EasingType;
+            public CurvePoint[] Curve;
+            public Color Color1;
+            public Color Color2;
+            public float Power;
+        }
+
+        public struct MonitorKey
+        {
+            public int Frame;
+            public int DispId;
+            public float Speed;
+            public int PlayStartOffsetFrame;
+            public float ColorPower;
         }
 
         public struct CurvePoint
@@ -93,8 +147,16 @@ namespace CGSSViewer.App
         public readonly List<LookAtKey> LookAtKeys = new List<LookAtKey>();
         public readonly List<FovKey> FovKeys = new List<FovKey>();
         public readonly List<RollKey> RollKeys = new List<RollKey>();
+        public readonly Dictionary<string, List<Color1Key>> Color1Tracks =
+            new Dictionary<string, List<Color1Key>>(StringComparer.OrdinalIgnoreCase);
+        public readonly Dictionary<string, List<Color2Key>> Color2Tracks =
+            new Dictionary<string, List<Color2Key>>(StringComparer.OrdinalIgnoreCase);
+        public readonly Dictionary<string, List<MonitorKey>> MonitorTracks =
+            new Dictionary<string, List<MonitorKey>>(StringComparer.OrdinalIgnoreCase);
 
         public bool HasCamera => PosKeys.Count > 0 && LookAtKeys.Count > 0;
+        public bool HasLighting => Color1Tracks.Count > 0 || Color2Tracks.Count > 0;
+        public bool HasMonitors => MonitorTracks.Count > 0;
 
         // Cached bone lookup per dancer root so 60fps evaluation allocates nothing.
         readonly Dictionary<Transform, DancerBones> _boneCache = new Dictionary<Transform, DancerBones>();
@@ -134,6 +196,106 @@ namespace CGSSViewer.App
             if (Mathf.Abs(roll) > 0.001f)
                 rotation = rotation * Quaternion.Euler(0f, 0f, roll);
 
+            return true;
+        }
+
+        public bool EvaluateColor1(string trackName, float timeSeconds, out Color color, out float power)
+        {
+            color = Color.white;
+            power = 1f;
+            if (!Color1Tracks.TryGetValue(trackName, out var keys) || keys == null || keys.Count == 0)
+                return false;
+
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            if (keys.Count == 1 || frame <= keys[0].Frame)
+            {
+                color = keys[0].Color;
+                power = keys[0].Power;
+                return true;
+            }
+            int last = keys.Count - 1;
+            if (frame >= keys[last].Frame)
+            {
+                color = keys[last].Color;
+                power = keys[last].Power;
+                return true;
+            }
+
+            int idx = FindSegment(keys, frame, k => k.Frame);
+            var a = keys[idx];
+            var b = keys[idx + 1];
+            if (b.InterpolateType == 0 || b.Frame <= a.Frame)
+            {
+                color = a.Color;
+                power = a.Power;
+                return true;
+            }
+            float t = EvalRatio(frame, a.Frame, b.Frame, b.InterpolateType, b.EasingType, b.Curve);
+            color = Color.LerpUnclamped(a.Color, b.Color, t);
+            power = Mathf.LerpUnclamped(a.Power, b.Power, t);
+            return true;
+        }
+
+        public bool EvaluateColor2(string trackName, float timeSeconds, out Color color1, out Color color2, out float power)
+        {
+            color1 = Color.white;
+            color2 = Color.white;
+            power = 1f;
+            if (!Color2Tracks.TryGetValue(trackName, out var keys) || keys == null || keys.Count == 0)
+                return false;
+
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            if (keys.Count == 1 || frame <= keys[0].Frame)
+            {
+                color1 = keys[0].Color1;
+                color2 = keys[0].Color2;
+                power = keys[0].Power;
+                return true;
+            }
+            int last = keys.Count - 1;
+            if (frame >= keys[last].Frame)
+            {
+                color1 = keys[last].Color1;
+                color2 = keys[last].Color2;
+                power = keys[last].Power;
+                return true;
+            }
+
+            int idx = FindSegment(keys, frame, k => k.Frame);
+            var a = keys[idx];
+            var b = keys[idx + 1];
+            if (b.InterpolateType == 0 || b.Frame <= a.Frame)
+            {
+                color1 = a.Color1;
+                color2 = a.Color2;
+                power = a.Power;
+                return true;
+            }
+            float t = EvalRatio(frame, a.Frame, b.Frame, b.InterpolateType, b.EasingType, b.Curve);
+            color1 = Color.LerpUnclamped(a.Color1, b.Color1, t);
+            color2 = Color.LerpUnclamped(a.Color2, b.Color2, t);
+            power = Mathf.LerpUnclamped(a.Power, b.Power, t);
+            return true;
+        }
+
+        public bool EvaluateMonitor(string trackName, float timeSeconds, out MonitorKey activeKey, out float clipTimeSeconds)
+        {
+            activeKey = default;
+            clipTimeSeconds = timeSeconds;
+            if (!MonitorTracks.TryGetValue(trackName, out var keys) || keys == null || keys.Count == 0)
+                return false;
+
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            MonitorKey chosen = keys[0];
+            for (int i = 0; i < keys.Count; i++)
+            {
+                if (keys[i].Frame <= frame) chosen = keys[i];
+                else break;
+            }
+            activeKey = chosen;
+            float speed = chosen.Speed > 0.01f ? chosen.Speed : 1f;
+            float localFrames = Mathf.Max(0f, (frame - chosen.Frame) * speed + chosen.PlayStartOffsetFrame);
+            clipTimeSeconds = localFrames / TargetFps;
             return true;
         }
 
@@ -415,6 +577,9 @@ namespace CGSSViewer.App
             var archive = BundleArchive.TryRead(plainUnityFs);
             if (archive == null) return null;
 
+            CuttTimeline merged = null;
+            int bestCamIndex = int.MaxValue;
+
             foreach (var node in archive.Nodes)
             {
                 if (node.Path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase) ||
@@ -436,11 +601,37 @@ namespace CGSSViewer.App
                     var root = ReadDynamicObject(bytes, obj.Offset, obj.Offset + obj.Size, tree);
                     if (root == null) continue;
 
-                    var timeline = BuildTimelineFromDict(root);
-                    if (timeline != null && timeline.HasCamera) return timeline;
+                    var sheet = BuildTimelineFromDict(root);
+                    if (sheet == null) continue;
+                    if (!sheet.HasCamera && !sheet.HasLighting && !sheet.HasMonitors) continue;
+
+                    merged ??= new CuttTimeline();
+                    int camIdx = GetInt(root, "targetCameraIndex", 0);
+                    if (sheet.HasCamera && (!merged.HasCamera || camIdx < bestCamIndex))
+                    {
+                        bestCamIndex = camIdx;
+                        merged.PosKeys.Clear();
+                        merged.PosKeys.AddRange(sheet.PosKeys);
+                        merged.LookAtKeys.Clear();
+                        merged.LookAtKeys.AddRange(sheet.LookAtKeys);
+                        merged.FovKeys.Clear();
+                        merged.FovKeys.AddRange(sheet.FovKeys);
+                        merged.RollKeys.Clear();
+                        merged.RollKeys.AddRange(sheet.RollKeys);
+                    }
+
+                    foreach (var kv in sheet.Color1Tracks)
+                        if (!merged.Color1Tracks.ContainsKey(kv.Key))
+                            merged.Color1Tracks[kv.Key] = kv.Value;
+                    foreach (var kv in sheet.Color2Tracks)
+                        if (!merged.Color2Tracks.ContainsKey(kv.Key))
+                            merged.Color2Tracks[kv.Key] = kv.Value;
+                    foreach (var kv in sheet.MonitorTracks)
+                        if (!merged.MonitorTracks.ContainsKey(kv.Key))
+                            merged.MonitorTracks[kv.Key] = kv.Value;
                 }
             }
-            return null;
+            return merged;
         }
 
         public static Dictionary<string, StageMatInfo> ReadStageMaterials(byte[] plainUnityFs)
@@ -501,7 +692,23 @@ namespace CGSSViewer.App
                     {
                         Name = matName,
                         RenderQueue = GetInt(d, "m_CustomRenderQueue", -1),
+                        MainTexScale = Vector2.one,
+                        MainTexOffset = Vector2.zero,
+                        FilterTexScale = Vector2.one,
+                        FilterTexOffset = Vector2.zero,
                         Tint = Color.white,
+                        MulColor0 = Color.white,
+                        MulColor1 = Color.white,
+                        SpecColor = Color.white,
+                        RimColor = new Color(1f, 0.98f, 1f, 1f),
+                        UvAdjust = new Vector4(1f, 1f, 0f, 0f),
+                        ColorPower = 1f,
+                        MonitorColorPower = 1f,
+                        Cutoff = -1f,
+                        SpecPower = 15f,
+                        SpecRate = 1f,
+                        RimPower = 3.5f,
+                        RimRate = 0.6f,
                     };
 
                     if (d.TryGetValue("m_Shader", out object shObj) && shObj is Dictionary<string, object> shDict)
@@ -519,34 +726,127 @@ namespace CGSSViewer.App
                             {
                                 if (!(entry is Dictionary<string, object> pair)) continue;
                                 string prop = GetString(pair, "first");
-                                if (pair.TryGetValue("second", out object sec) && sec is Dictionary<string, object> env
-                                    && env.TryGetValue("m_Texture", out object tPtr) && tPtr is Dictionary<string, object> ptrDict)
+                                if (!(pair.TryGetValue("second", out object sec) && sec is Dictionary<string, object> env))
+                                    continue;
+
+                                Vector2 scale = GetVec2(env, "m_Scale", Vector2.one);
+                                Vector2 offset = GetVec2(env, "m_Offset", Vector2.zero);
+                                if (prop == "_MainTex" || prop == "_BaseMap")
+                                {
+                                    info.MainTexScale = scale;
+                                    info.MainTexOffset = offset;
+                                }
+                                else if (prop == "_FilterTex")
+                                {
+                                    info.FilterTexScale = scale;
+                                    info.FilterTexOffset = offset;
+                                }
+
+                                if (env.TryGetValue("m_Texture", out object tPtr) && tPtr is Dictionary<string, object> ptrDict)
                                 {
                                     long pid = GetLong(ptrDict, "m_PathID");
                                     if (pid != 0 && texNames.TryGetValue(pid, out string tName))
                                     {
-                                        if (prop == "_MainTex") info.MainTexName = tName;
-                                        else if (prop == "_FilterTex") info.FilterTexName = tName;
-                                        else if (string.IsNullOrEmpty(info.MainTexName)) info.MainTexName = tName;
+                                        switch (prop)
+                                        {
+                                            case "_MainTex":
+                                            case "_BaseMap":
+                                                info.MainTexName = tName;
+                                                break;
+                                            case "_MainTexAlpha":
+                                            case "_AlphaTex":
+                                                info.AlphaTexName = tName;
+                                                break;
+                                            case "_ControlMap":
+                                                info.ControlMapName = tName;
+                                                break;
+                                            case "_SpecTex":
+                                                info.SpecTexName = tName;
+                                                break;
+                                            case "_FilterTex":
+                                                info.FilterTexName = tName;
+                                                break;
+                                        }
                                     }
                                 }
                             }
                         }
+
+                        if (sp.TryGetValue("m_Floats", out object flObj) && flObj is List<object> flList)
+                        {
+                            foreach (var entry in flList)
+                            {
+                                if (!(entry is Dictionary<string, object> pair)) continue;
+                                string prop = GetString(pair, "first");
+                                float val = GetFloat(pair, "second", 0f);
+                                switch (prop)
+                                {
+                                    case "_ColorPower":
+                                        info.ColorPower = val;
+                                        info.HasColorPower = true;
+                                        break;
+                                    case "_MonitorColorPower":
+                                        info.MonitorColorPower = val;
+                                        info.HasMonitorColorPower = true;
+                                        break;
+                                    case "_Cutoff":
+                                    case "_AlphaCutoff":
+                                        info.Cutoff = val;
+                                        break;
+                                    case "_bSpecular":
+                                        info.DisableSpecular = val;
+                                        break;
+                                    case "_SpecPower":
+                                        info.SpecPower = val;
+                                        break;
+                                    case "_SpecRate":
+                                        info.SpecRate = val;
+                                        break;
+                                    case "_RimPower":
+                                        info.RimPower = val;
+                                        break;
+                                    case "_RimRate":
+                                        info.RimRate = val;
+                                        break;
+                                }
+                            }
+                        }
+
+                        bool hasExplicitColor = false;
                         if (sp.TryGetValue("m_Colors", out object colObj) && colObj is List<object> colList)
                         {
                             foreach (var entry in colList)
                             {
                                 if (!(entry is Dictionary<string, object> pair)) continue;
                                 string prop = GetString(pair, "first");
-                                if ((prop == "_Color" || prop == "_MulColor0") &&
-                                    pair.TryGetValue("second", out object sec) && sec is Dictionary<string, object> cd)
+                                if (!(pair.TryGetValue("second", out object sec) && sec is Dictionary<string, object> cd))
+                                    continue;
+
+                                Color c = ReadColorDict(cd);
+                                switch (prop)
                                 {
-                                    info.Tint = new Color(
-                                        GetFloat(cd, "r", 1f),
-                                        GetFloat(cd, "g", 1f),
-                                        GetFloat(cd, "b", 1f),
-                                        GetFloat(cd, "a", 1f));
-                                    if (prop == "_Color") break;
+                                    case "_Color":
+                                        info.Tint = c;
+                                        hasExplicitColor = true;
+                                        break;
+                                    case "_MulColor0":
+                                        info.MulColor0 = c;
+                                        info.HasMulColor0 = true;
+                                        if (!hasExplicitColor) info.Tint = c;
+                                        break;
+                                    case "_MulColor1":
+                                        info.MulColor1 = c;
+                                        info.HasMulColor1 = true;
+                                        break;
+                                    case "_SpecColor":
+                                        info.SpecColor = c;
+                                        break;
+                                    case "_RimColor":
+                                        info.RimColor = c;
+                                        break;
+                                    case "_UVAdjust":
+                                        info.UvAdjust = new Vector4(c.r, c.g, c.b, c.a);
+                                        break;
                                 }
                             }
                         }
@@ -630,7 +930,102 @@ namespace CGSSViewer.App
                 });
             }
 
+            foreach (var elem in GetObjectArray(root, "bgColor1List"))
+            {
+                string trackName = GetString(elem, "name");
+                if (string.IsNullOrEmpty(trackName)) continue;
+                var keys = new List<Color1Key>();
+                foreach (var kd in GetThisList(elem, "keys"))
+                {
+                    keys.Add(new Color1Key
+                    {
+                        Frame = GetInt(kd, "frame"),
+                        InterpolateType = GetInt(kd, "interpolateType"),
+                        EasingType = GetInt(kd, "easingType"),
+                        Curve = GetCurve(kd),
+                        Color = GetColorField(kd, "color", Color.white),
+                        Power = GetFloat(kd, "f32", 1f),
+                    });
+                }
+                if (keys.Count > 0) tl.Color1Tracks[trackName] = keys;
+            }
+
+            foreach (var elem in GetObjectArray(root, "bgColor2List"))
+            {
+                string trackName = GetString(elem, "name");
+                if (string.IsNullOrEmpty(trackName)) continue;
+                var keys = new List<Color2Key>();
+                foreach (var kd in GetThisList(elem, "keys"))
+                {
+                    keys.Add(new Color2Key
+                    {
+                        Frame = GetInt(kd, "frame"),
+                        InterpolateType = GetInt(kd, "interpolateType"),
+                        EasingType = GetInt(kd, "easingType"),
+                        Curve = GetCurve(kd),
+                        Color1 = GetColorField(kd, "color1", Color.white),
+                        Color2 = GetColorField(kd, "color2", Color.white),
+                        Power = GetFloat(kd, "f32", 1f),
+                    });
+                }
+                if (keys.Count > 0) tl.Color2Tracks[trackName] = keys;
+            }
+
+            foreach (var elem in GetObjectArray(root, "monitorControlList"))
+            {
+                string trackName = GetString(elem, "name");
+                if (string.IsNullOrEmpty(trackName)) continue;
+                var keys = new List<MonitorKey>();
+                foreach (var kd in GetThisList(elem, "keys"))
+                {
+                    keys.Add(new MonitorKey
+                    {
+                        Frame = GetInt(kd, "frame"),
+                        DispId = GetInt(kd, "dispID", 0),
+                        Speed = GetFloat(kd, "speed", 1f),
+                        PlayStartOffsetFrame = GetInt(kd, "playStartOffsetFrame", 0),
+                        ColorPower = GetFloat(kd, "colorPower", 1f),
+                    });
+                }
+                if (keys.Count > 0) tl.MonitorTracks[trackName] = keys;
+            }
+
             return tl;
+        }
+
+        static List<Dictionary<string, object>> GetObjectArray(Dictionary<string, object> root, string fieldName)
+        {
+            var res = new List<Dictionary<string, object>>();
+            if (!root.TryGetValue(fieldName, out object val) || val == null) return res;
+            if (val is Dictionary<string, object> wrap && wrap.TryGetValue("Array", out object inner))
+                val = inner;
+            if (!(val is List<object> raw)) return res;
+            foreach (var item in raw)
+                if (item is Dictionary<string, object> d) res.Add(d);
+            return res;
+        }
+
+        static Color ReadColorDict(Dictionary<string, object> cd)
+        {
+            return new Color(
+                GetFloat(cd, "r", 1f),
+                GetFloat(cd, "g", 1f),
+                GetFloat(cd, "b", 1f),
+                GetFloat(cd, "a", 1f));
+        }
+
+        static Color GetColorField(Dictionary<string, object> d, string name, Color def)
+        {
+            if (d.TryGetValue(name, out object co) && co is Dictionary<string, object> cd)
+                return ReadColorDict(cd);
+            return def;
+        }
+
+        static Vector2 GetVec2(Dictionary<string, object> d, string name, Vector2 def)
+        {
+            if (!d.TryGetValue(name, out object vo) || !(vo is Dictionary<string, object> vd))
+                return def;
+            return new Vector2(GetFloat(vd, "x", def.x), GetFloat(vd, "y", def.y));
         }
 
         static List<Dictionary<string, object>> GetThisList(Dictionary<string, object> root, string keyName)
@@ -805,8 +1200,8 @@ namespace CGSSViewer.App
                     return false;
                 dict[childName] = childVal;
 
-                // Early exit once all 4 camera tracks of LiveTimelineWorkSheet are parsed!
-                if (depth == 0 && childName == "cameraRollKeys" && dict.ContainsKey("cameraPosKeys"))
+                // Early exit once camera, bgColor, and monitorControl tracks of LiveTimelineWorkSheet are parsed!
+                if (depth == 0 && childName == "monitorControlList" && dict.ContainsKey("cameraPosKeys"))
                 {
                     while (idx < tree.Length && tree[idx].Level > myLevel) idx++;
                     result = dict;

@@ -107,11 +107,23 @@ namespace CGSSViewer.Assets
             var texture = new Texture2D(info.Width, info.Height, TextureFormat.RGBA32, useMipChain)
             {
                 name = info.Name,
-                wrapMode = TextureWrapMode.Clamp,
+                wrapModeU = ToWrapMode(info.WrapU),
+                wrapModeV = ToWrapMode(info.WrapV),
             };
             texture.SetPixels32(pixels);
             texture.Apply(useMipChain, false);
             return texture;
+        }
+
+        static TextureWrapMode ToWrapMode(int mode)
+        {
+            switch (mode)
+            {
+                case 1: return TextureWrapMode.Clamp;
+                case 2: return TextureWrapMode.Mirror;
+                case 3: return TextureWrapMode.MirrorOnce;
+                default: return TextureWrapMode.Repeat;
+            }
         }
     }
 }

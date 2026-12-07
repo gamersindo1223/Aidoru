@@ -8,25 +8,13 @@ using UnityEngine.Rendering;
 namespace CGSSViewer.App
 {
     /// <summary>
-    /// The live stage's screens and its audience: the song's UV movie, the
-    /// jacket art, and three rows of penlights in front of the stage.
+    /// Drives all live concert stage LED monitors (<c>movie_A</c>, <c>movie_A_2</c>,
+    /// <c>movie_B</c>, <c>movie_C</c>), synchronized <c>Cutt</c> <c>monitorControlList</c>
+    /// UV movie switching, jacket boards, and the 3D audience penlights.
     ///
-    /// Every image comes through <see cref="BundleHost.Textures"/>, because the
-    /// game's ETC1 textures are blank when Unity loads them in a player build.
-    /// The host owns those textures; this class only creates and destroys its
-    /// own materials, meshes and quads, and never calls
-    /// <see cref="BundleHost.UnloadAll"/> -- the stage is using the same cache.
-    ///
-    /// A UV bundle is one 512x512 atlas plus a JSON frame table:
-    ///
-    ///     3d_uvm_uv_movie_&lt;id&gt;_001.unity3d
-    ///     uv_movie_&lt;id&gt;_tex_00        512x512, 8x8 frames
-    ///     {"FrameInfo":{"Count":60,"Fps":30,"IsLoop":true,
-    ///                   "Size":{"x":0.125,"y":0.125},...},
-    ///      "FremePerImage":64,"FremePerWidth":8,"ImageCount":1,...}
-    ///
-    /// The misspelled FremePerImage/FremePerWidth keys are the game's own and
-    /// are parsed as they are.
+    /// Preserves <c>CGSS/StageMonitor</c> materials in-place so each stage's LED
+    /// dot-matrix reticulation filter (<c>_FilterTex</c>) and brightness curve
+    /// remain intact while animating UV movie frame cells.
     /// </summary>
     public sealed class LiveEffects : IDisposable
     {
@@ -35,42 +23,58 @@ namespace CGSSViewer.App
         const string UvBundlePrefix = "3d_uvm_";
         const string OwnPrefix = "live fx";
 
+        sealed class UvClip
+        {
+            public string BundleName;
+            public Texture2D Texture;
+            public int Frames;
+            public int Columns;
+            public int Rows;
+            public float Fps;
+            public bool IsLoop;
+        }
+
+        sealed class MonitorSlot
+        {
+            public Renderer Renderer;
+            public Material OriginalMaterial;
+            public Material InstanceMaterial;
+            public bool WasEnabled;
+            public string Channel;
+            public UvClip StaticClip;
+            public Texture2D StaticImage;
+            public UvClip ActiveClip;
+            public int LastFrame = -1;
+        }
+
         readonly BundleIndex _index;
         readonly BundleHost _host;
 
         readonly Dictionary<int, Texture2D> _jackets = new Dictionary<int, Texture2D>();
+        readonly Dictionary<string, UvClip> _uvCache = new Dictionary<string, UvClip>(StringComparer.OrdinalIgnoreCase);
+        readonly List<MonitorSlot> _monitors = new List<MonitorSlot>();
+        readonly List<UvClip> _availableClips = new List<UvClip>();
+        UvClip[] _songUvSlots = Array.Empty<UvClip>();
 
         GameObject _stageRoot;
+        CuttTimeline _timeline;
         bool _attached;
         bool _disposed;
         string _status = "live effects: ready";
 
-        // The movie screen. _uvRenderer is set when an existing stage screen
-        // was bound; _uvScreen is set when a quad had to be created instead.
-        Material _uvMaterial;
+        // Manual / single-screen UV state (for --uv CLI or bare stages without monitors)
+        UvClip _manualClip;
+        UvClip _primaryClip;
+        Material _quadUvMaterial;
         GameObject _uvScreen;
-        Renderer _uvRenderer;
-        Material _uvRendererOriginal;
-        bool _uvRendererWasEnabled;
-        bool _hasUv;
-        int _uvFrames;
-        int _uvColumns;
-        int _uvRows;
-        float _uvFps;
-        bool _uvLoop;
-        int _uvFrame = -1;
+        int _quadLastFrame = -1;
 
-        // The jacket board.
+        // Fallback jacket quad when stage has no monitor meshes
         Material _jacketMaterial;
         Texture2D _jacketTexture;
         GameObject _jacketBoard;
-        Renderer _jacketRenderer;
-        Material _jacketRendererOriginal;
-        bool _jacketRendererWasEnabled;
 
-        // The audience. One mesh and one material hold every penlight; the
-        // texture is a private alpha-masked copy so the atlas's black gaps do
-        // not draw as black rectangles.
+        // Audience cyalume penlights
         Material _cyalumeMaterial;
         Texture2D _cyalumeTexture;
         bool _cyalumeTextureOwned;
@@ -81,9 +85,6 @@ namespace CGSSViewer.App
         Pen[] _pens;
         bool _cyalumeVertexColors;
 
-        // The 3d_live song table, read lazily the first time a song is asked
-        // for. LiveStage reads the same CSV; this copy only needs the UV
-        // columns, so the two do not depend on each other.
         bool _songTableTried;
         List<SongRow> _songs;
 
@@ -93,17 +94,12 @@ namespace CGSSViewer.App
             _host = host ?? throw new ArgumentNullException(nameof(host));
         }
 
-        /// <summary>True while a UV movie is open and has a screen to draw on.</summary>
-        public bool HasUv => _hasUv && _uvMaterial != null;
+        /// <summary>True while at least one UV movie is active.</summary>
+        public bool HasUv => _primaryClip != null || _manualClip != null || _availableClips.Count > 0;
 
-        /// <summary>What the last operation did, for the log or the status bar.</summary>
+        /// <summary>What the last operation did, for logs or status display.</summary>
         public string Status => _status;
 
-        /// <summary>
-        /// The jacket texture for a music id, or null when the song has none.
-        /// The 264x264 _m texture is preferred over the 128x128 _s. Textures
-        /// belong to the host and stay cached there; this is just a lookup.
-        /// </summary>
         public Texture2D Jacket(int musicId)
         {
             if (_disposed || musicId <= 0) return null;
@@ -120,10 +116,8 @@ namespace CGSSViewer.App
             {
                 var textures = _host.Textures(bundleName);
                 var texture =
-                    textures.FirstOrDefault(t => t != null &&
-                        t.name.EndsWith("_m", StringComparison.Ordinal)) ??
-                    textures.FirstOrDefault(t => t != null &&
-                        t.name.EndsWith("_s", StringComparison.Ordinal)) ??
+                    textures.FirstOrDefault(t => t != null && t.name.EndsWith("_m", StringComparison.Ordinal)) ??
+                    textures.FirstOrDefault(t => t != null && t.name.EndsWith("_s", StringComparison.Ordinal)) ??
                     textures.FirstOrDefault(t => t != null);
                 if (texture == null) return null;
 
@@ -138,30 +132,207 @@ namespace CGSSViewer.App
         }
 
         /// <summary>
-        /// Opens one UV movie bundle and puts it on the stage's screen. The
-        /// name may be a bundle name ("3d_uvm_uv_movie_1000_001.unity3d"), the
-        /// short form ("uv_movie_1000_001") or either without the extension.
-        ///
-        /// The screen is the first stage renderer whose name looks like a
-        /// display (CGSS calls them movie_A/movie_B/movie_C); if the stage has
-        /// none, an 8m x 4.5m quad is created behind the stage at local
-        /// (0, 2.5, 6), facing -Z toward the dancers and the camera.
+        /// Explicitly opens one UV movie bundle (used by <c>--uv</c> CLI or direct preview)
+        /// and binds it to stage monitors (or a fallback quad if no stage is loaded yet).
         /// </summary>
         public bool OpenUv(string bundleName)
         {
             if (_disposed) return false;
 
-            string name = UvBundleName(bundleName);
-            if (name == null)
+            var clip = TryLoadUvClip(bundleName, out string reason);
+            if (clip == null)
             {
-                _status = "uv: no bundle name";
+                _status = reason;
                 return false;
             }
 
+            ClearMonitorsAndQuads();
+            _manualClip = clip;
+            _primaryClip = clip;
+            _availableClips.Clear();
+            _availableClips.Add(clip);
+            _songUvSlots = new[] { clip };
+
+            BindStageMonitorsOrQuad();
+
+            _status = $"uv {clip.BundleName}: {clip.Frames} frames @ {clip.Fps:0.##} fps, " +
+                      $"{clip.Columns}x{clip.Rows} grid, {clip.Texture.width}x{clip.Texture.height}" +
+                      (_monitors.Count > 0 ? $" -> {_monitors.Count} monitors" : " -> quad");
+            Debug.Log($"[fx] {_status}");
+            return true;
+        }
+
+        public bool FindUvForSong(int songId)
+        {
+            if (_disposed) return false;
+            if (songId <= 0)
+            {
+                _status = "uv: no song id";
+                return false;
+            }
+
+            LoadSongUvPalette(songId, songId);
+            if (_availableClips.Count > 0)
+            {
+                _primaryClip = _availableClips[0];
+                _manualClip = null;
+                ClearMonitorsAndQuads();
+                BindStageMonitorsOrQuad();
+                return true;
+            }
+
+            _status = "uv: no movie for song " + songId;
+            return false;
+        }
+
+        public void Attach(GameObject stageRoot, int songId, int musicId, CuttTimeline timeline = null)
+        {
+            if (_disposed) return;
+
+            var savedManual = _manualClip;
+            if (_attached) Detach();
+
+            _stageRoot = stageRoot;
+            _timeline = timeline;
+            _attached = true;
+            _manualClip = savedManual;
+
+            _jacketTexture = musicId > 0 ? Jacket(musicId) : null;
+
+            if (_manualClip != null)
+            {
+                _primaryClip = _manualClip;
+                _availableClips.Clear();
+                _availableClips.Add(_manualClip);
+                _songUvSlots = new[] { _manualClip };
+            }
+            else
+            {
+                LoadSongUvPalette(songId, musicId);
+                _primaryClip = _availableClips.Count > 0 ? _availableClips[0] : null;
+            }
+
+            BindStageMonitorsOrQuad();
+
+            var parts = new List<string>();
+            if (_availableClips.Count > 0)
+                parts.Add($"uv {_availableClips.Count} clips ({_monitors.Count} screens)");
+            else
+                parts.Add("uv none");
+
+            // Attach fallback jacket board only when stage had fewer than 2 monitors or no UV clips
+            bool jacket = false;
+            if (_jacketTexture != null && _monitors.Count == 0)
+                jacket = AttachFallbackJacketQuad();
+            else if (_jacketTexture != null)
+                jacket = true;
+            parts.Add(jacket ? "jacket " + musicId : "no jacket");
+
+            bool cyalume = AttachCyalume();
+            parts.Add(cyalume ? "cyalume " + (_pens != null ? _pens.Length : 0) : "no cyalume");
+
+            _status = string.Join(" | ", parts);
+            Debug.Log($"[fx] attach song={songId} music={musicId}: {_status}");
+        }
+
+        public void Tick(float time, bool playing)
+        {
+            if (_disposed) return;
+            if (float.IsNaN(time) || float.IsInfinity(time)) return;
+
+            TickMonitors(time);
+            if (playing) AnimateCyalume(time);
+        }
+
+        public void Detach()
+        {
+            ClearMonitorsAndQuads();
+            ClearFallbackJacketQuad();
+            ClearCyalume();
+            _availableClips.Clear();
+            _songUvSlots = Array.Empty<UvClip>();
+            _primaryClip = null;
+            _manualClip = null;
+            _jacketTexture = null;
+            _timeline = null;
+            _stageRoot = null;
+            _attached = false;
+            _status = "live effects: detached";
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            Detach();
+            _uvCache.Clear();
+            _jackets.Clear();
+            _songs = null;
+        }
+
+        // ----------------------------------------------------- Multi-Monitor UV
+
+        void LoadSongUvPalette(int songId, int musicId)
+        {
+            _availableClips.Clear();
+            _songUvSlots = Array.Empty<UvClip>();
+
+            if (EnsureSongTable())
+            {
+                var row = (songId > 0 ? _songs.FirstOrDefault(s => s.Id == songId) : null)
+                       ?? (musicId > 0 ? _songs.FirstOrDefault(s => s.MusicId == musicId) : null)
+                       ?? (songId > 0 ? _songs.FirstOrDefault(s => s.MusicId == songId) : null);
+                if (row != null && row.Uv.Count > 0)
+                {
+                    _songUvSlots = new UvClip[row.Uv.Count];
+                    for (int i = 0; i < row.Uv.Count; i++)
+                    {
+                        var clip = TryLoadUvClip(row.Uv[i], out _);
+                        _songUvSlots[i] = clip;
+                        if (clip != null && !_availableClips.Contains(clip))
+                            _availableClips.Add(clip);
+                    }
+                }
+            }
+
+            if (_availableClips.Count == 0 && songId > 0)
+            {
+                foreach (string fallback in new[]
+                {
+                    "3d_uvm_uv_movie_" + songId + "_001.unity3d",
+                    "3d_uvm_uv_movie_music" + songId + "_001.unity3d",
+                    musicId > 0 ? "3d_uvm_uv_movie_music" + musicId + "_001.unity3d" : null,
+                })
+                {
+                    if (fallback == null) continue;
+                    var clip = TryLoadUvClip(fallback, out _);
+                    if (clip != null)
+                    {
+                        _availableClips.Add(clip);
+                        _songUvSlots = new[] { clip };
+                        break;
+                    }
+                }
+            }
+        }
+
+        UvClip TryLoadUvClip(string rawName, out string error)
+        {
+            error = null;
+            string name = UvBundleName(rawName);
+            if (name == null)
+            {
+                error = "uv: no bundle name";
+                return null;
+            }
+
+            if (_uvCache.TryGetValue(name, out var cached) && cached != null && cached.Texture != null)
+                return cached;
+
             if (!_index.TryGet(name, out var info) || !info.Present)
             {
-                _status = "uv " + name + ": not in the cache";
-                return false;
+                error = "uv " + name + ": not in the cache";
+                return null;
             }
 
             UvMovieInfo movie;
@@ -174,8 +345,8 @@ namespace CGSSViewer.App
                     : bundle.LoadAllAssets().OfType<TextAsset>().FirstOrDefault();
                 if (text == null)
                 {
-                    _status = "uv " + name + ": no frame data";
-                    return false;
+                    error = "uv " + name + ": no frame data";
+                    return null;
                 }
 
                 movie = JsonUtility.FromJson<UvMovieInfo>(text.text);
@@ -187,30 +358,23 @@ namespace CGSSViewer.App
             }
             catch (Exception e)
             {
-                _status = "uv " + name + ": " + e.Message;
-                Debug.LogWarning($"[fx] {_status}");
-                return false;
+                error = "uv " + name + ": " + e.Message;
+                Debug.LogWarning($"[fx] {error}");
+                return null;
             }
 
-            if (movie == null || movie.FrameInfo == null || movie.FrameInfo.Count <= 0)
+            if (movie == null || movie.FrameInfo == null || movie.FrameInfo.Count <= 0 || texture == null)
             {
-                _status = "uv " + name + ": frame data is empty";
-                return false;
+                error = "uv " + name + ": empty frame table or texture";
+                return null;
             }
-            if (texture == null)
-            {
-                _status = "uv " + name + ": no texture decoded";
-                return false;
-            }
+
+            texture.wrapMode = TextureWrapMode.Clamp;
 
             int columns = movie.FremePerWidth;
-            int rows = movie.FremePerImage > 0 && columns > 0
-                ? movie.FremePerImage / columns
-                : 0;
+            int rows = movie.FremePerImage > 0 && columns > 0 ? movie.FremePerImage / columns : 0;
             if (columns <= 0 || rows <= 0)
             {
-                // Older tables omit the two Freme* fields; the frame size in
-                // FrameInfo.Size is the same information.
                 float cellWidth = movie.FrameInfo.Size != null ? movie.FrameInfo.Size.x : 0f;
                 float cellHeight = movie.FrameInfo.Size != null ? movie.FrameInfo.Size.y : 0f;
                 columns = cellWidth > 0f ? Mathf.Max(1, Mathf.RoundToInt(1f / cellWidth)) : 8;
@@ -223,256 +387,255 @@ namespace CGSSViewer.App
             frames = Mathf.Clamp(frames, 1, columns * rows);
             float fps = movie.FrameInfo.Fps > 0f ? movie.FrameInfo.Fps : 30f;
 
-            Material material;
-            try
+            var loaded = new UvClip
             {
-                material = NewScreenMaterial(texture);
-            }
-            catch (Exception e)
+                BundleName = name,
+                Texture = texture,
+                Frames = frames,
+                Columns = columns,
+                Rows = rows,
+                Fps = fps,
+                IsLoop = movie.FrameInfo.IsLoop,
+            };
+            _uvCache[name] = loaded;
+            return loaded;
+        }
+
+        void BindStageMonitorsOrQuad()
+        {
+            var foundScreens = FindMonitorRenderers(_stageRoot);
+            if (foundScreens.Count > 0)
             {
-                _status = "uv " + name + ": no usable shader: " + e.Message;
-                Debug.LogWarning($"[fx] {_status}");
-                return false;
-            }
-            if (material == null || material.shader == null)
-            {
-                if (material != null) UnityEngine.Object.Destroy(material);
-                _status = "uv " + name + ": no usable shader";
-                return false;
+                foreach (var screen in foundScreens)
+                {
+                    string channel = ClassifyMonitorChannel(screen);
+                    UvClip fallbackClip = ChooseFallbackClip(channel);
+                    Texture2D staticImg = (fallbackClip == null && _availableClips.Count == 0) ? _jacketTexture : null;
+                    if (fallbackClip == null && staticImg == null) continue;
+
+                    var origMat = screen.sharedMaterial;
+                    Material instMat;
+                    if (origMat != null && origMat.shader != null &&
+                        origMat.shader.name.IndexOf("StageMonitor", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        // Clone StageMonitor material so _FilterTex LED reticulation & _Color stay intact!
+                        instMat = new Material(origMat) { name = origMat.name + "_live" };
+                    }
+                    else
+                    {
+                        instMat = NewScreenMaterial(fallbackClip != null ? fallbackClip.Texture : staticImg);
+                    }
+
+                    var slot = new MonitorSlot
+                    {
+                        Renderer = screen,
+                        OriginalMaterial = origMat,
+                        InstanceMaterial = instMat,
+                        WasEnabled = screen.enabled,
+                        Channel = channel,
+                        StaticClip = fallbackClip,
+                        StaticImage = staticImg,
+                    };
+
+                    screen.sharedMaterial = instMat;
+                    screen.enabled = true;
+                    _monitors.Add(slot);
+                    ApplyMonitorSlot(slot, 0f);
+                }
+                return;
             }
 
-            ClearUv();
-
-            _uvMaterial = material;
-            _uvFrames = frames;
-            _uvColumns = columns;
-            _uvRows = rows;
-            _uvFps = fps;
-            _uvLoop = movie.FrameInfo.IsLoop;
-            _uvFrame = 0;
-
-            // Show frame zero immediately, so a paused stage is not showing
-            // the whole atlas for one frame before Tick runs.
-            float cellW = 1f / columns;
-            float cellH = 1f / rows;
-            _uvMaterial.mainTextureScale = new Vector2(cellW, cellH);
-            _uvMaterial.mainTextureOffset = new Vector2(0f, 1f - cellH);
-
-            var screen = FindScreenRenderer(_stageRoot, null, _jacketRenderer);
-            if (screen != null)
+            // No monitor mesh on stage (or bare scene): create fallback UV quad behind dancers
+            var quadClip = _manualClip ?? _primaryClip;
+            if (quadClip != null)
             {
-                _uvRenderer = screen;
-                _uvRendererOriginal = screen.sharedMaterial;
-                _uvRendererWasEnabled = screen.enabled;
-                screen.sharedMaterial = _uvMaterial;
-                screen.enabled = true;
-            }
-            else
-            {
-                _uvScreen = NewQuad(OwnPrefix + " uv screen", _uvMaterial,
+                _quadUvMaterial = NewScreenMaterial(quadClip.Texture);
+                _quadLastFrame = -1;
+                ApplyClipToMaterial(_quadUvMaterial, quadClip, 0f, ref _quadLastFrame);
+                _uvScreen = NewQuad(OwnPrefix + " uv screen", _quadUvMaterial,
                     _stageRoot != null ? _stageRoot.transform : null,
                     new Vector3(0f, 2.5f, 6f), new Vector2(8f, 4.5f));
             }
-
-            _hasUv = true;
-            _status = $"uv {name}: {frames} frames @ {fps:0.##} fps, " +
-                      $"{columns}x{rows} grid, {texture.width}x{texture.height}" +
-                      (screen != null ? " -> " + screen.name : " -> quad");
-            Debug.Log($"[fx] {_status}");
-            return true;
         }
 
-        /// <summary>
-        /// Finds the song's movie in 3d_live's uv_movie00..uv_movie15 columns.
-        /// The id may be the song row's id or its music id; when the table has
-        /// no usable row the numeric fallback uv_movie_&lt;id&gt;_001 is tried.
-        /// </summary>
-        public bool FindUvForSong(int songId)
+        UvClip ChooseFallbackClip(string channel)
         {
-            if (_disposed) return false;
-            if (songId <= 0)
-            {
-                _status = "uv: no song id";
-                return false;
-            }
+            if (_manualClip != null) return _manualClip;
+            if (_availableClips.Count == 0) return null;
 
-            if (EnsureSongTable())
+            switch (channel)
             {
-                var row = _songs.FirstOrDefault(s => s.Id == songId) ??
-                          _songs.FirstOrDefault(s => s.MusicId == songId);
-                if (row != null)
-                {
-                    foreach (string value in row.Uv)
+                case "MonitorB":
+                    return _availableClips.Count > 1 ? _availableClips[1] : _availableClips[0];
+                case "MonitorC":
+                    // Prefer stage-specific UV movie (e.g. uv_movie_3001_001) or 3rd clip if present
+                    return _availableClips.Count > 2
+                        ? _availableClips[Mathf.Min(3, _availableClips.Count - 1)]
+                        : _availableClips[_availableClips.Count - 1];
+                default:
+                    // Prefer free/music rich graphics over solid wipe slot 0 when no timeline is present
+                    if (_timeline == null && _availableClips.Count > 1)
                     {
-                        string name = UvBundleName(value);
-                        if (name == null) continue;
-                        if (!_index.TryGet(name, out var info) || !info.Present) continue;
-                        if (OpenUv(name)) return true;
+                        var rich = _availableClips.FirstOrDefault(c =>
+                            c.BundleName.Contains("music") || c.BundleName.Contains("free"));
+                        if (rich != null) return rich;
                     }
-                }
+                    return _availableClips[0];
             }
-
-            // A few songs point at movie bundles that were never published;
-            // a numeric id sometimes still has its own movie.
-            string numeric = "3d_uvm_uv_movie_" + songId + "_001.unity3d";
-            if (_index.TryGet(numeric, out var direct) && direct.Present && OpenUv(numeric))
-                return true;
-            string named = "3d_uvm_uv_movie_music" + songId + "_001.unity3d";
-            if (_index.TryGet(named, out var music) && music.Present && OpenUv(named))
-                return true;
-
-            _status = "uv: no movie for song " + songId;
-            return false;
         }
 
-        /// <summary>
-        /// Puts the song's effects on a stage: the UV screen, the jacket art
-        /// and the audience. Calling this again replaces the previous song's
-        /// effects. A movie chosen earlier with <see cref="OpenUv"/> is kept,
-        /// so --uv can override the song's own choice.
-        /// </summary>
-        public void Attach(GameObject stageRoot, int songId, int musicId)
+        UvClip ResolveDispClip(int dispId)
         {
-            if (_disposed) return;
+            // In CGSS Cutt monitorControlList, dispID is 1-based into uvmovie00..uvmovie15
+            int idx = dispId - 1;
+            if (idx >= 0 && idx < _songUvSlots.Length && _songUvSlots[idx] != null)
+                return _songUvSlots[idx];
+            if (dispId >= 0 && dispId < _songUvSlots.Length && _songUvSlots[dispId] != null)
+                return _songUvSlots[dispId];
+            return null;
+        }
 
-            if (_attached) Detach();
-            _stageRoot = stageRoot;
-            _attached = true;
+        void TickMonitors(float time)
+        {
+            for (int i = 0; i < _monitors.Count; i++)
+                ApplyMonitorSlot(_monitors[i], time);
 
-            var parts = new List<string>();
+            var quadClip = _manualClip ?? _primaryClip;
+            if (_uvScreen != null && _quadUvMaterial != null && quadClip != null)
+                ApplyClipToMaterial(_quadUvMaterial, quadClip, time, ref _quadLastFrame);
+        }
 
-            if (HasUv)
+        void ApplyMonitorSlot(MonitorSlot slot, float time)
+        {
+            if (slot.InstanceMaterial == null) return;
+
+            UvClip clip = slot.StaticClip;
+            float sampleTime = time;
+
+            if (_manualClip == null && _timeline != null &&
+                _timeline.EvaluateMonitor(slot.Channel, time, out var key, out float localTime))
             {
-                // A movie opened before the stage was known was drawn on a
-                // scene-root quad; move it onto the stage's own screen now.
-                if (_uvScreen != null && _stageRoot != null)
+                var fromDisp = ResolveDispClip(key.DispId);
+                if (fromDisp != null)
                 {
-                    _uvScreen.transform.SetParent(_stageRoot.transform, false);
-                    BindUvToStage();
+                    clip = fromDisp;
+                    sampleTime = localTime;
                 }
-                parts.Add("uv " + _uvFrames + "f");
             }
-            else
+
+            if (clip != null)
             {
-                bool opened = false;
-                if (songId > 0) opened = FindUvForSong(songId);
-                if (!opened && musicId > 0 && musicId != songId)
-                    opened = FindUvForSong(musicId);
-                parts.Add(opened ? "uv " + _uvFrames + "f" : "uv none");
+                if (slot.ActiveClip != clip)
+                {
+                    slot.ActiveClip = clip;
+                    slot.LastFrame = -1;
+                    slot.InstanceMaterial.mainTexture = clip.Texture;
+                }
+                ApplyClipToMaterial(slot.InstanceMaterial, clip, sampleTime, ref slot.LastFrame);
             }
-
-            _jacketTexture = musicId > 0 ? Jacket(musicId) : null;
-            bool jacket = _jacketTexture != null && AttachJacketBoard();
-            parts.Add(jacket ? "jacket " + musicId : "no jacket");
-
-            bool cyalume = AttachCyalume();
-            parts.Add(cyalume ? "cyalume " + (_pens != null ? _pens.Length : 0) : "no cyalume");
-
-            _status = string.Join(" | ", parts);
-            Debug.Log($"[fx] attach song={songId} music={musicId}: {_status}");
+            else if (slot.StaticImage != null && slot.InstanceMaterial.mainTexture != slot.StaticImage)
+            {
+                slot.InstanceMaterial.mainTexture = slot.StaticImage;
+                slot.InstanceMaterial.mainTextureScale = Vector2.one;
+                slot.InstanceMaterial.mainTextureOffset = Vector2.zero;
+            }
         }
 
-        /// <summary>
-        /// Advances the movie and the audience. The movie follows the song's
-        /// absolute playhead, so scrubbing works even while paused; the
-        /// penlights only move while the song is playing.
-        /// </summary>
-        public void Tick(float time, bool playing)
+        static void ApplyClipToMaterial(Material mat, UvClip clip, float time, ref int lastFrame)
         {
-            if (_disposed) return;
-            if (float.IsNaN(time) || float.IsInfinity(time)) return;
+            if (mat == null || clip == null || clip.Frames <= 0) return;
 
-            TickUv(time);
-            if (playing) AnimateCyalume(time);
-        }
-
-        /// <summary>Removes the effects from the stage and frees their objects.</summary>
-        public void Detach()
-        {
-            ClearUv();
-            ClearJacketBoard();
-            ClearCyalume();
-            _jacketTexture = null;
-            _stageRoot = null;
-            _attached = false;
-            _status = "live effects: detached";
-        }
-
-        public void Dispose()
-        {
-            if (_disposed) return;
-            _disposed = true;
-            Detach();
-            _jackets.Clear();
-            _songs = null;
-        }
-
-        // ---------------------------------------------------------------- UV
-
-        void TickUv(float time)
-        {
-            if (_uvMaterial == null || _uvFrames <= 0) return;
-
-            int frame = Mathf.FloorToInt(Mathf.Max(0f, time) * _uvFps);
-            if (_uvLoop)
-                frame = ((frame % _uvFrames) + _uvFrames) % _uvFrames;
+            int frame = Mathf.FloorToInt(Mathf.Max(0f, time) * clip.Fps);
+            if (clip.IsLoop)
+                frame = ((frame % clip.Frames) + clip.Frames) % clip.Frames;
             else
-                frame = Mathf.Clamp(frame, 0, _uvFrames - 1);
-            if (frame == _uvFrame) return;
-            _uvFrame = frame;
+                frame = Mathf.Clamp(frame, 0, clip.Frames - 1);
 
-            int columns = Mathf.Max(1, _uvColumns);
-            int rows = Mathf.Max(1, _uvRows);
+            if (frame == lastFrame) return;
+            lastFrame = frame;
+
+            int columns = Mathf.Max(1, clip.Columns);
+            int rows = Mathf.Max(1, clip.Rows);
             int column = frame % columns;
             int row = frame / columns;
             float cellW = 1f / columns;
             float cellH = 1f / rows;
 
-            _uvMaterial.mainTextureScale = new Vector2(cellW, cellH);
-            _uvMaterial.mainTextureOffset =
-                new Vector2(column * cellW, 1f - (row + 1) * cellH);
+            mat.mainTextureScale = new Vector2(cellW, cellH);
+            mat.mainTextureOffset = new Vector2(column * cellW, 1f - (row + 1) * cellH);
         }
 
-        void BindUvToStage()
+        void ClearMonitorsAndQuads()
         {
-            if (_uvMaterial == null || _uvScreen == null || _stageRoot == null) return;
-
-            var screen = FindScreenRenderer(_stageRoot, null, _jacketRenderer);
-            if (screen == null) return;
-
-            _uvRenderer = screen;
-            _uvRendererOriginal = screen.sharedMaterial;
-            _uvRendererWasEnabled = screen.enabled;
-            screen.sharedMaterial = _uvMaterial;
-            screen.enabled = true;
-
-            UnityEngine.Object.Destroy(_uvScreen);
-            _uvScreen = null;
-        }
-
-        void ClearUv()
-        {
-            if (_uvRenderer != null)
+            for (int i = 0; i < _monitors.Count; i++)
             {
-                if (_uvRendererOriginal != null)
-                    _uvRenderer.sharedMaterial = _uvRendererOriginal;
-                _uvRenderer.enabled = _uvRendererWasEnabled;
+                var m = _monitors[i];
+                if (m.Renderer != null)
+                {
+                    if (m.OriginalMaterial != null)
+                        m.Renderer.sharedMaterial = m.OriginalMaterial;
+                    m.Renderer.enabled = m.WasEnabled;
+                }
+                if (m.InstanceMaterial != null)
+                    UnityEngine.Object.Destroy(m.InstanceMaterial);
             }
-            _uvRenderer = null;
-            _uvRendererOriginal = null;
+            _monitors.Clear();
 
             if (_uvScreen != null) UnityEngine.Object.Destroy(_uvScreen);
             _uvScreen = null;
 
-            if (_uvMaterial != null) UnityEngine.Object.Destroy(_uvMaterial);
-            _uvMaterial = null;
-
-            _hasUv = false;
-            _uvFrame = -1;
-            _uvFrames = 0;
+            if (_quadUvMaterial != null) UnityEngine.Object.Destroy(_quadUvMaterial);
+            _quadUvMaterial = null;
+            _quadLastFrame = -1;
         }
 
-        /// <summary>"uv_movie_1000_001" -> "3d_uvm_uv_movie_1000_001.unity3d".</summary>
+        static List<Renderer> FindMonitorRenderers(GameObject root)
+        {
+            var result = new List<Renderer>();
+            if (root == null) return result;
+
+            foreach (var renderer in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (renderer == null || !renderer.enabled) continue;
+                string objectName = renderer.gameObject.name;
+                if (objectName.StartsWith(OwnPrefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var mat = renderer.sharedMaterial;
+                string shaderName = mat != null && mat.shader != null ? mat.shader.name : "";
+                string matName = mat != null ? mat.name : "";
+                string combined = (objectName + " " + matName).ToLowerInvariant();
+
+                // Skip additive overlay Movie_D
+                if (combined.Contains("movie_d")) continue;
+
+                bool isStageMonitor = shaderName.IndexOf("StageMonitor", StringComparison.OrdinalIgnoreCase) >= 0
+                    || combined.Contains("movie_a")
+                    || combined.Contains("movie_b")
+                    || combined.Contains("movie_c")
+                    || combined.Contains("movie")
+                    || combined.Contains("monitor")
+                    || combined.Contains("screen");
+
+                if (isStageMonitor)
+                    result.Add(renderer);
+            }
+            return result;
+        }
+
+        static string ClassifyMonitorChannel(Renderer renderer)
+        {
+            string matName = renderer.sharedMaterial != null ? renderer.sharedMaterial.name : "";
+            string combined = (renderer.gameObject.name + " " + matName).ToLowerInvariant();
+            if (combined.Contains("movie_c") || combined.Contains("monitor_c") || combined.Contains("monitorc"))
+                return "MonitorC";
+            if (combined.Contains("movie_b") || combined.Contains("monitor_b") || combined.Contains("monitorb"))
+                return "MonitorB";
+            if (combined.Contains("movie_d") || combined.Contains("monitor_d") || combined.Contains("monitord"))
+                return "MonitorD";
+            return "MonitorA";
+        }
+
         static string UvBundleName(string bundleName)
         {
             if (string.IsNullOrWhiteSpace(bundleName)) return null;
@@ -490,57 +653,27 @@ namespace CGSSViewer.App
 
         // ------------------------------------------------------------ jacket
 
-        bool AttachJacketBoard()
+        bool AttachFallbackJacketQuad()
         {
-            ClearJacketBoard();
+            ClearFallbackJacketQuad();
             if (_jacketTexture == null) return false;
 
-            Material material;
-            try
+            _jacketMaterial = NewScreenMaterial(_jacketTexture);
+            if (_jacketMaterial == null || _jacketMaterial.shader == null)
             {
-                material = NewScreenMaterial(_jacketTexture);
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning($"[fx] jacket material: {e.Message}");
+                if (_jacketMaterial != null) UnityEngine.Object.Destroy(_jacketMaterial);
+                _jacketMaterial = null;
                 return false;
             }
-            if (material == null || material.shader == null)
-            {
-                if (material != null) UnityEngine.Object.Destroy(material);
-                return false;
-            }
-            _jacketMaterial = material;
 
-            var screen = FindScreenRenderer(_stageRoot, _uvRenderer, null);
-            if (screen != null)
-            {
-                _jacketRenderer = screen;
-                _jacketRendererOriginal = screen.sharedMaterial;
-                _jacketRendererWasEnabled = screen.enabled;
-                screen.sharedMaterial = _jacketMaterial;
-                screen.enabled = true;
-            }
-            else
-            {
-                _jacketBoard = NewQuad(OwnPrefix + " jacket", _jacketMaterial,
-                    _stageRoot != null ? _stageRoot.transform : null,
-                    new Vector3(7.5f, 2.2f, 5f), new Vector2(2.4f, 2.4f));
-            }
+            _jacketBoard = NewQuad(OwnPrefix + " jacket", _jacketMaterial,
+                _stageRoot != null ? _stageRoot.transform : null,
+                new Vector3(7.5f, 2.2f, 5f), new Vector2(2.4f, 2.4f));
             return true;
         }
 
-        void ClearJacketBoard()
+        void ClearFallbackJacketQuad()
         {
-            if (_jacketRenderer != null)
-            {
-                if (_jacketRendererOriginal != null)
-                    _jacketRenderer.sharedMaterial = _jacketRendererOriginal;
-                _jacketRenderer.enabled = _jacketRendererWasEnabled;
-            }
-            _jacketRenderer = null;
-            _jacketRendererOriginal = null;
-
             if (_jacketBoard != null) UnityEngine.Object.Destroy(_jacketBoard);
             _jacketBoard = null;
 
@@ -568,9 +701,6 @@ namespace CGSSViewer.App
             }
             catch (Exception e)
             {
-                // GetPixels32 needs a readable texture; the decoded ones are,
-                // but if that ever changes a flat black background is better
-                // than losing the whole audience.
                 Debug.LogWarning($"[fx] cyalume mask: {e.Message}");
                 _cyalumeTexture = source;
                 _cyalumeTextureOwned = false;
@@ -612,11 +742,6 @@ namespace CGSSViewer.App
             return true;
         }
 
-        /// <summary>
-        /// The audience's penlight texture. 3d_cyalume_m000 has one 512x512
-        /// atlas of penlights, 8 cells across and 16 down; the other bundles
-        /// carry several, so the _001 one is preferred.
-        /// </summary>
         Texture2D CyalumeSource()
         {
             string name = CyalumeBundle;
@@ -648,11 +773,6 @@ namespace CGSSViewer.App
             }
         }
 
-        /// <summary>
-        /// A copy of the atlas whose alpha follows brightness. The penlights
-        /// are bright strokes on black; without this the black gaps between
-        /// them would draw as black quads.
-        /// </summary>
         static Texture2D MaskedCyalume(Texture2D source)
         {
             var pixels = source.GetPixels32();
@@ -698,7 +818,6 @@ namespace CGSSViewer.App
             {
                 for (int i = 0; i < perRow; i++)
                 {
-                    // The audience stands in front of the stage (+Z), three staggered rows deep.
                     var pen = new Pen
                     {
                         X = -8.8f + i * 0.45f + row * 0.22f,
@@ -749,8 +868,6 @@ namespace CGSSViewer.App
             _cyalumeMesh.uv = uvs;
             _cyalumeMesh.colors32 = _cyalumeColors;
             _cyalumeMesh.triangles = triangles;
-            // A fixed bound covers the sway; recalculating it every frame
-            // would be wasted work for 120 quads.
             _cyalumeMesh.bounds = new Bounds(
                 new Vector3(0f, 1f, 9f), new Vector3(26f, 4f, 8f));
         }
@@ -821,47 +938,10 @@ namespace CGSSViewer.App
                 color.a);
         }
 
-        // ------------------------------------------------------------ shared
-
-        /// <summary>
-        /// The first renderer under the stage whose name reads as a display.
-        /// CGSS names its screens movie_A/movie_B/movie_C; screen, monitor and
-        /// uv are accepted too so a re-authored stage still binds.
-        /// </summary>
-        static Renderer FindScreenRenderer(GameObject root, Renderer excludeA, Renderer excludeB)
-        {
-            if (root == null) return null;
-
-            Renderer best = null;
-            int bestScore = 0;
-            foreach (var renderer in root.GetComponentsInChildren<Renderer>(true))
-            {
-                if (renderer == null || !renderer.enabled || renderer == excludeA || renderer == excludeB)
-                    continue;
-
-                string objectName = renderer.gameObject.name;
-                if (objectName.StartsWith(OwnPrefix, StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                string matName = renderer.sharedMaterial != null ? renderer.sharedMaterial.name.ToLowerInvariant() : "";
-                string name = (objectName + " " + matName).ToLowerInvariant();
-                int score = 0;
-                if (name.Contains("movie_a")) score = 6;
-                else if (name.Contains("movie")) score = 5;
-                else if (name.Contains("screen")) score = 3;
-                else if (name.Contains("monitor")) score = 3;
-                else if (name.Contains("uv")) score = 2;
-                if (score > bestScore)
-                {
-                    best = renderer;
-                    bestScore = score;
-                }
-            }
-            return best;
-        }
-
         static Material NewScreenMaterial(Texture texture)
         {
+            var stageMon = Resources.Load<Shader>("CGSSStageMonitor") ?? Shader.Find("CGSS/StageMonitor");
+            if (stageMon != null) return new Material(stageMon) { mainTexture = texture };
             var shader = Shader.Find("Unlit/Texture");
             if (shader != null) return new Material(shader) { mainTexture = texture };
             return CharacterBuilder.NewMaterial(texture);
@@ -869,8 +949,6 @@ namespace CGSSViewer.App
 
         Material NewCyalumeMaterial(Texture texture)
         {
-            // Sprites/Default is the one built-in unlit shader that multiplies
-            // the vertex colours used for the per-penlight tints.
             var sprites = Shader.Find("Sprites/Default");
             if (sprites != null)
             {
@@ -887,9 +965,6 @@ namespace CGSSViewer.App
         static GameObject NewQuad(string name, Material material, Transform parent,
                                   Vector3 localPosition, Vector2 size)
         {
-            // Built by hand rather than with CreatePrimitive: a primitive comes
-            // with a MeshCollider, and the viewer does not ship the Physics
-            // module just to delete it again.
             var go = new GameObject(name);
             go.AddComponent<MeshFilter>().sharedMesh = UnitQuad();
             go.AddComponent<MeshRenderer>();
@@ -908,7 +983,6 @@ namespace CGSSViewer.App
 
         static Mesh _unitQuad;
 
-        /// <summary>A 1x1 quad centred on the origin, facing -Z, shared by every screen.</summary>
         static Mesh UnitQuad()
         {
             if (_unitQuad != null) return _unitQuad;
@@ -988,9 +1062,9 @@ namespace CGSSViewer.App
                     int.TryParse(cells[music].Trim(), out int musicId))
                     row.MusicId = musicId;
 
+                // Keep positional alignment with uvmovie00..uvmovie15 so 1-based Cutt dispID indexes accurately!
                 foreach (int column in uvColumns)
-                    if (column < cells.Count && cells[column].Trim().Length > 0)
-                        row.Uv.Add(cells[column].Trim());
+                    row.Uv.Add(column < cells.Count ? cells[column].Trim() : "");
                 songs.Add(row);
             }
             return songs;
@@ -1037,8 +1111,6 @@ namespace CGSSViewer.App
             cells.Add(cell.ToString());
             return cells;
         }
-
-        // ------------------------------------------------------------ data
 
         [Serializable]
         sealed class UvSize

@@ -199,3 +199,18 @@
 5. **Non-Overlapping Studio UI (`UiTheme.cs`, `ViewerApp.cs`):**
    - Created `UiTheme` with crisp dark-slate panels, explicit white/slate typography, hover/active states, and UI pointer hit-testing (`IsPointerOverUi`) so scrolling lists never drags the 3D camera.
    - Reorganized `ViewerApp` into non-overlapping Top Header + Tabbed Left Dock (`Idols & Outfits` with search + costume list | `Songs & Cast` with 5-slot unit editor + song search) + Tabbed Right Inspector (`Face & Gear` | `Light & Cam`) + Bottom Live Transport Bar.
+
+
+## 2026-12-07 — Authentic Cygames Character & Stage Shaders, HQ Head/Wrap Fixes & Multi-Monitor Cutt Live Scene
+
+### What was done
+1. **Rich (`_hq`) Head Loader & Serialized `GLTextureSettings` Wrap Modes (`ViewerApp.cs`, `CharacterBuilder.cs`, `SerializedFile.cs`, `BundleTextures.cs`):**
+   - Indexed both `3d_chara_head_<chara>_<dress>.unity3d` and `3d_chara_head_<chara>_<dress>_hq.unity3d` (including 7-digit unit/anniversary dress IDs, `1,103` total costumes), preferring Rich `_hq` bundles and selecting the `SkinnedMeshRenderer` model prefab (`md_chr*`) rather than auxiliary `pf_chr*_sweatlocator_hq` prefabs — resolving all `266` Rich-only head bundles (such as `0102_1014` Yuka Nakano) that previously failed with `no GameObject inside`.
+   - Kept head textures matched to the instantiated head mesh bundle so SD and HQ UV layouts never mix, and parsed `GLTextureSettings` (`m_WrapU`, `m_WrapV`, `m_WrapMode`) in `SerializedFile.cs` / `BundleTextures.cs` instead of hardcoding `TextureWrapMode.Clamp` — fixing UDIM-offset eyeball UVs (`0123_1633` Michiru Ohara) and tiled stage textures/LED reticulation grids.
+2. **Authentic Cygames Character Shader Suite (`CGSSOpaque.shader`, `CGSSCheek.shader`, `CharacterBuilder.cs`):**
+   - Implemented Cygames `CharaDefaultRich` shading in `CGSS/Opaque`: non-clipping `<= 1.0` anime shading (preserving folds and lace on white outfits like `0013`), `_ControlMap` (`_multi` `R`=specular, `B`=rim mask preventing face/eye washout), `_SpecTex` (`_spec` `lerp` highlights), `_obj` hat/crown submesh texture binding, `CharaMayuRich` outline suppression on eyebrows, and a `Cull Front` vertex-color-weighted (`v.color.r`) view-space anime cel outline pass.
+   - Added `CGSS/Cheek` (`Transparent2Tex` split-alpha `cheek_C` + `cheek_A`).
+3. **Complete Stage Shader Suite, LED Reticulation & 60fps `Cutt` Lighting/Monitors (`CGSSStageOpaque.shader`, `CGSSStageMonitor.shader`, `CGSSStageMultiply.shader`, `CGSSStageSplitAlpha.shader`, `CGSSAdditive.shader`, `CuttTimeline.cs`, `LiveStage.cs`, `LiveEffects.cs`):**
+   - Added vertex-color + `BgBL` ambient `CGSS/StageOpaque`, LED dot-matrix reticulated `CGSS/StageMonitor` (`_FilterTex` + `m_Scale` + `_MonitorColorPower`), `Blend DstColor Zero` `CGSS/StageMultiply` stage shadows, `CGSS/StageSplitAlpha`, and dual-color `StageAddLight1`/`StageAddLightV` `CGSS/Additive`.
+   - Stopped assigning fallback stage atlases to untextured `ParticleSystemRenderer`s (`light_01..05`), `StageVertexAlphaAdditiveUVNoAmbient` (`Light_001` / `Movie_D`), and UV monitor meshes (`movie_A`, `movie_B`, `movie_C`).
+   - Extended `CuttTimeline` to merge `bgColor1List` (`BgBL`, `CharaCenter`, `CharaOther`), `bgColor2List` (`BgWashA..F`, `BgFootA`), and `monitorControlList` (`MonitorA`, `MonitorB`, `MonitorC` 1-based `dispID` switching across `uvmovie00..uvmovie15`) across all `LiveTimelineWorkSheet` objects in `3d_cutt_*.unity3d`, and bound all stage monitors in-place in `LiveEffects`.

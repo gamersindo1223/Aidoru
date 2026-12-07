@@ -39,6 +39,19 @@ namespace CGSSViewer.App
             public AnimationClip Clip;
         }
 
+        struct WashLightBinding
+        {
+            public Material Material;
+            public string TrackName;
+        }
+
+        static Shader _shStageOpaque;
+        static Shader _shStageMonitor;
+        static Shader _shStageMultiply;
+        static Shader _shStageSplitAlpha;
+        static Shader _shStageAdditive;
+        static Texture2D _darkScreenTex;
+
         static readonly string[] StandSlotNames = { "Center", "Left1", "Right1", "Left2", "Right2" };
         static readonly Vector3[] DefaultStandOffsets =
         {
@@ -55,6 +68,8 @@ namespace CGSSViewer.App
         readonly List<Transform> _dancerRoots = new List<Transform>(5);
         readonly List<GameObject> _anchors = new List<GameObject>(5);
         readonly List<Material> _stageMaterials = new List<Material>();
+        readonly List<Material> _ambientMaterials = new List<Material>();
+        readonly List<WashLightBinding> _washLights = new List<WashLightBinding>();
 
         AnimationClip _primaryClip;
         bool _playing;
@@ -72,6 +87,7 @@ namespace CGSSViewer.App
 
         public bool HasStage => _stage != null;
         public bool HasDirectorCamera => _cuttTimeline != null && _cuttTimeline.HasCamera;
+        public CuttTimeline Timeline => _cuttTimeline;
         public GameObject StageRoot => _stage;
         public int ActiveDancerCount => _dancers.Count;
 
@@ -408,6 +424,7 @@ namespace CGSSViewer.App
                 d.Anim.Sample();
             }
             TickCamera();
+            TickStageLighting(Time);
         }
 
         public void Tick(float delta)
@@ -442,6 +459,7 @@ namespace CGSSViewer.App
             }
 
             TickCamera();
+            TickStageLighting(Time);
         }
 
         void StopDancers()
@@ -524,7 +542,9 @@ namespace CGSSViewer.App
             string stageName = _host.Has(hqStage) ? hqStage : (_host.Has(sdStage) ? sdStage : rawStage);
 
             var stageBundle = TryLoad(stageName);
-            var stagePrefab = stageBundle?.LoadAllAssets().OfType<GameObject>().FirstOrDefault();
+            var stagePrefab = stageBundle?.LoadAllAssets().OfType<GameObject>()
+                .FirstOrDefault(go => go != null && go.GetComponentInChildren<Renderer>(true) != null)
+                ?? stageBundle?.LoadAllAssets().OfType<GameObject>().FirstOrDefault();
             if (stagePrefab != null)
             {
                 var geometry = UnityEngine.Object.Instantiate(stagePrefab);
@@ -536,12 +556,35 @@ namespace CGSSViewer.App
                 else geometry.transform.SetParent(_stage.transform, false);
             }
 
+            TickStageLighting(0f);
             SyncFormationToStage();
             return _stage != null;
         }
 
+        static void EnsureStageShaders()
+        {
+            _shStageOpaque ??= Resources.Load<Shader>("CGSSStageOpaque") ?? Shader.Find("CGSS/StageOpaque");
+            _shStageMonitor ??= Resources.Load<Shader>("CGSSStageMonitor") ?? Shader.Find("CGSS/StageMonitor");
+            _shStageMultiply ??= Resources.Load<Shader>("CGSSStageMultiply") ?? Shader.Find("CGSS/StageMultiply");
+            _shStageSplitAlpha ??= Resources.Load<Shader>("CGSSStageSplitAlpha") ?? Shader.Find("CGSS/StageSplitAlpha");
+            _shStageAdditive ??= Resources.Load<Shader>("CGSSAdditive") ?? Shader.Find("CGSS/Additive");
+
+            if (_darkScreenTex == null)
+            {
+                _darkScreenTex = new Texture2D(2, 2, TextureFormat.RGBA32, false)
+                {
+                    name = "stage_dark_screen",
+                    wrapMode = TextureWrapMode.Clamp,
+                };
+                var dark = new Color32(14, 16, 22, 255);
+                _darkScreenTex.SetPixels32(new[] { dark, dark, dark, dark });
+                _darkScreenTex.Apply();
+            }
+        }
+
         void RemapStageMaterials(GameObject stageGeometry, string stageBundleName)
         {
+            EnsureStageShaders();
             var textures = _host.Textures(stageBundleName);
             Dictionary<string, CuttTimeline.StageMatInfo> matInfos;
             try
@@ -555,20 +598,39 @@ namespace CGSSViewer.App
 
             foreach (var renderer in stageGeometry.GetComponentsInChildren<Renderer>(true))
             {
+                // Disable particle placeholder renderers or renderers with no serialized material slots (e.g. light_01..05)
+                string rType = renderer.GetType().Name;
                 var origMats = renderer.sharedMaterials;
-                int count = origMats != null && origMats.Length > 0 ? origMats.Length : 1;
+                if (rType.IndexOf("Particle", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    origMats == null || origMats.Length == 0 || origMats.All(m => m == null))
+                {
+                    renderer.enabled = false;
+                    continue;
+                }
+
+                int count = origMats.Length;
                 var rebuilt = new Material[count];
                 bool hideRenderer = false;
+                string rendererLow = renderer.gameObject.name.ToLowerInvariant();
 
                 for (int i = 0; i < count; i++)
                 {
-                    Material orig = origMats != null && i < origMats.Length ? origMats[i] : null;
-                    string matName = CleanMatName(orig != null ? orig.name : renderer.name);
+                    Material orig = origMats[i];
+                    if (orig == null)
+                    {
+                        hideRenderer = true;
+                        rebuilt[i] = CharacterBuilder.NewTintedMaterial(null, new Color(1, 1, 1, 0), true);
+                        _stageMaterials.Add(rebuilt[i]);
+                        continue;
+                    }
+
+                    string matName = CleanMatName(orig.name);
                     matInfos.TryGetValue(matName, out var info);
 
                     string shaderLow = (info.ShaderName ?? "").ToLowerInvariant();
                     string matLow = matName.ToLowerInvariant();
 
+                    // 1. Confetti placeholders
                     if (shaderLow.Contains("confettinotex") || matLow.Contains("confetti"))
                     {
                         hideRenderer = true;
@@ -577,46 +639,246 @@ namespace CGSSViewer.App
                         continue;
                     }
 
-                    Texture2D tex = MatchStageTexture(textures, orig, info, matName);
-                    Color tint = info.Name != null ? info.Tint : Color.white;
+                    // 2. Additive UV overlay monitor (e.g. Movie_D / Light_001 with StageVertexAlphaAdditiveUVNoAmbient)
+                    bool isAdditiveUv = shaderLow.Contains("vertexalphaadditiveuv") || matLow.Contains("movie_d");
+                    if (isAdditiveUv && string.IsNullOrEmpty(info.MainTexName))
+                    {
+                        hideRenderer = true;
+                        rebuilt[i] = CharacterBuilder.NewTintedMaterial(null, new Color(1, 1, 1, 0), true);
+                        _stageMaterials.Add(rebuilt[i]);
+                        continue;
+                    }
 
+                    // 3. Stage LED Monitors & Runway UV Screens (movie_A, movie_A_2, movie_B, movie_C)
+                    bool isMonitor = shaderLow.Contains("stagemonitor")
+                        || matLow.Contains("movie") || rendererLow.Contains("movie")
+                        || matLow.Contains("monitor") || rendererLow.Contains("monitor")
+                        || (shaderLow.Contains("stagedefaultuv") && string.IsNullOrEmpty(info.MainTexName));
+
+                    if (isMonitor && _shStageMonitor != null)
+                    {
+                        Texture2D initFeed = ExactStageTexture(textures, info.MainTexName) ?? _darkScreenTex;
+                        Texture2D filterTex = ExactStageTexture(textures, info.FilterTexName);
+                        var monMat = new Material(_shStageMonitor) { mainTexture = initFeed };
+
+                        if (filterTex != null)
+                        {
+                            filterTex.wrapMode = TextureWrapMode.Repeat;
+                            monMat.SetTexture("_FilterTex", filterTex);
+                            monMat.SetTextureScale("_FilterTex", info.FilterTexScale);
+                            monMat.SetTextureOffset("_FilterTex", info.FilterTexOffset);
+                            monMat.SetFloat("_UseFilter", 1f);
+                            float pwr = info.HasMonitorColorPower
+                                ? Mathf.Clamp(info.MonitorColorPower, 0.5f, 2.2f)
+                                : 1.6f;
+                            monMat.SetFloat("_MonitorColorPower", pwr);
+                        }
+
+                        // StageMonitor uses _MulColor0; StageDefaultUV ignores Unity's legacy _Color=(0.5,0.5,0.5)
+                        Color monColor = info.HasMulColor0 ? info.MulColor0 : Color.white;
+                        monMat.SetColor("_Color", monColor);
+                        if (info.Name != null) monMat.SetVector("_UVAdjust", info.UvAdjust);
+                        monMat.name = matName;
+                        _stageMaterials.Add(monMat);
+                        rebuilt[i] = monMat;
+                        continue;
+                    }
+
+                    // 4. Multiply Stage Shadows (StageShadow / StageMultiplyBlendUV -> Blend DstColor Zero)
+                    bool isShadow = shaderLow.Contains("shadow") || shaderLow.Contains("multiply")
+                        || matLow.EndsWith("_shadow", StringComparison.Ordinal);
+                    if (isShadow && _shStageMultiply != null)
+                    {
+                        Texture2D shTex = ExactStageTexture(textures, info.MainTexName)
+                            ?? MatchStageTexture(textures, orig, info, matName);
+                        if (shTex == null)
+                        {
+                            hideRenderer = true;
+                            rebuilt[i] = CharacterBuilder.NewTintedMaterial(null, new Color(1, 1, 1, 0), true);
+                        }
+                        else
+                        {
+                            var shMat = new Material(_shStageMultiply) { mainTexture = shTex };
+                            if (info.Name != null)
+                            {
+                                shMat.mainTextureScale = info.MainTexScale;
+                                shMat.mainTextureOffset = info.MainTexOffset;
+                                shMat.SetColor("_Color", info.Tint);
+                            }
+                            shMat.name = matName;
+                            rebuilt[i] = shMat;
+                        }
+                        _stageMaterials.Add(rebuilt[i]);
+                        continue;
+                    }
+
+                    // 5. Additive Volumetric Spotlights / WashLights / Lasers (StageAddLight1 & StageAddLightV)
                     bool isAdditive = shaderLow.Contains("addlight") || shaderLow.Contains("additive")
+                        || shaderLow.Contains("laser")
                         || matLow.Contains("washlight") || matLow.Contains("footlight")
                         || matLow.Contains("mirrorscan") || matLow.Contains("cilinglight")
                         || matLow.Contains("ceilinglight") || matLow.Contains("laser")
                         || matLow.Contains("flare") || matLow.Contains("shaft");
-
-                    bool isMirror = shaderLow.Contains("mirrorreflection") || matLow.EndsWith("_mirror", StringComparison.Ordinal);
-                    bool isShadow = shaderLow.Contains("shadow") || matLow.EndsWith("_shadow", StringComparison.Ordinal);
-
-                    Material mat;
                     if (isAdditive)
                     {
-                        Color beamColor = new Color(tint.r, tint.g, tint.b, Mathf.Clamp(tint.a * 0.42f, 0.12f, 0.55f));
-                        mat = CharacterBuilder.NewAdditiveMaterial(tex, beamColor);
+                        Texture2D beamTex = ExactStageTexture(textures, info.MainTexName)
+                            ?? (orig.mainTexture != null ? ExactStageTexture(textures, orig.mainTexture.name) : null);
+                        if (beamTex == null)
+                        {
+                            hideRenderer = true;
+                            rebuilt[i] = CharacterBuilder.NewTintedMaterial(null, new Color(1, 1, 1, 0), true);
+                            _stageMaterials.Add(rebuilt[i]);
+                            continue;
+                        }
+
+                        var addMat = new Material(_shStageAdditive) { mainTexture = beamTex };
+                        if (info.Name != null)
+                        {
+                            addMat.mainTextureScale = info.MainTexScale;
+                            addMat.mainTextureOffset = info.MainTexOffset;
+                            addMat.SetColor("_MulColor0", info.HasMulColor0 ? info.MulColor0 : info.Tint);
+                            addMat.SetColor("_MulColor1", info.HasMulColor1 ? info.MulColor1 : Color.white);
+                            addMat.SetFloat("_ColorPower", info.HasColorPower ? info.ColorPower : 1f);
+                        }
+
+                        bool isDual = shaderLow.Contains("addlightv") || matLow.Contains("washlight") || matLow.Contains("footlight");
+                        addMat.SetFloat("_UseDualColor", isDual ? 1f : 0f);
+                        addMat.name = matName;
+                        _stageMaterials.Add(addMat);
+                        rebuilt[i] = addMat;
+
+                        string washTrack = ResolveWashTrackName(matLow, rendererLow);
+                        if (washTrack != null)
+                            _washLights.Add(new WashLightBinding { Material = addMat, TrackName = washTrack });
+                        continue;
                     }
-                    else if (isMirror)
+
+                    // 6. Split-Alpha / AlphaTest / Transparent stage elements
+                    bool isSplitAlpha = !string.IsNullOrEmpty(info.AlphaTexName)
+                        || shaderLow.Contains("trasparentalpha") || shaderLow.Contains("transparentalpha")
+                        || shaderLow.Contains("alphatest") || shaderLow.Contains("transparent");
+                    if (isSplitAlpha && _shStageSplitAlpha != null)
                     {
-                        mat = CharacterBuilder.NewTintedMaterial(tex, new Color(0.14f, 0.16f, 0.22f, 1f), false);
+                        Texture2D mainTex = MatchStageTexture(textures, orig, info, matName);
+                        Texture2D alphaTex = ExactStageTexture(textures, info.AlphaTexName);
+                        var spMat = new Material(_shStageSplitAlpha) { mainTexture = mainTex };
+                        if (alphaTex != null)
+                        {
+                            spMat.SetTexture("_MainTexAlpha", alphaTex);
+                            spMat.SetFloat("_HasAlphaTex", 1f);
+                        }
+                        if (info.Name != null)
+                        {
+                            spMat.mainTextureScale = info.MainTexScale;
+                            spMat.mainTextureOffset = info.MainTexOffset;
+                            spMat.SetColor("_Color", info.Tint);
+                        }
+                        if (shaderLow.Contains("alphatest"))
+                        {
+                            spMat.SetFloat("_Cutoff", info.Cutoff > 0f ? info.Cutoff : 0.35f);
+                            spMat.SetFloat("_ZWrite", 1f);
+                            spMat.renderQueue = 2450;
+                        }
+                        bool useAmb = !shaderLow.Contains("noambient");
+                        spMat.SetFloat("_UseAmbient", useAmb ? 1f : 0f);
+                        if (useAmb) _ambientMaterials.Add(spMat);
+                        spMat.name = matName;
+                        _stageMaterials.Add(spMat);
+                        rebuilt[i] = spMat;
+                        continue;
                     }
-                    else if (isShadow)
+
+                    // 7. Stage Mirror & Standard Stage Opaque (vertex color + Cutt BgBL ambient)
+                    bool isMirror = shaderLow.Contains("mirrorreflection") || matLow.EndsWith("_mirror", StringComparison.Ordinal);
+                    Texture2D opTex = MatchStageTexture(textures, orig, info, matName);
+                    Material opMat;
+                    if (_shStageOpaque != null)
                     {
-                        hideRenderer = true;
-                        mat = CharacterBuilder.NewTintedMaterial(null, new Color(1, 1, 1, 0), true);
+                        opMat = new Material(_shStageOpaque) { mainTexture = opTex };
+                        if (info.Name != null)
+                        {
+                            opMat.mainTextureScale = info.MainTexScale;
+                            opMat.mainTextureOffset = info.MainTexOffset;
+                            opMat.SetVector("_UVAdjust", info.UvAdjust);
+                        }
+                        Color c = isMirror
+                            ? new Color(0.18f, 0.20f, 0.26f, 1f)
+                            : (info.Name != null ? info.Tint : Color.white);
+                        opMat.SetColor("_Color", c);
+                        bool useAmb = !isMirror && !shaderLow.Contains("noambient");
+                        opMat.SetFloat("_UseAmbient", useAmb ? 1f : 0f);
+                        if (useAmb) _ambientMaterials.Add(opMat);
                     }
                     else
                     {
-                        mat = CharacterBuilder.NewTintedMaterial(tex, tint, false);
+                        opMat = CharacterBuilder.NewTintedMaterial(opTex, info.Name != null ? info.Tint : Color.white, false);
                     }
 
-                    mat.name = matName;
-                    _stageMaterials.Add(mat);
-                    rebuilt[i] = mat;
+                    opMat.name = matName;
+                    _stageMaterials.Add(opMat);
+                    rebuilt[i] = opMat;
                 }
 
                 renderer.sharedMaterials = rebuilt;
                 if (hideRenderer) renderer.enabled = false;
             }
+        }
+
+        static string ResolveWashTrackName(string matLow, string rendererLow)
+        {
+            string s = matLow + " " + rendererLow;
+            if (s.Contains("washlight_a")) return "BgWashA";
+            if (s.Contains("washlight_b")) return "BgWashB";
+            if (s.Contains("washlight_c")) return "BgWashC";
+            if (s.Contains("washlight_d")) return "BgWashD";
+            if (s.Contains("washlight_e")) return "BgWashE";
+            if (s.Contains("washlight_f")) return "BgWashF";
+            if (s.Contains("footlight")) return "BgFootA";
+            return null;
+        }
+
+        void TickStageLighting(float timeSeconds)
+        {
+            if (_cuttTimeline == null) return;
+
+            if (_ambientMaterials.Count > 0 &&
+                _cuttTimeline.EvaluateColor1("BgBL", timeSeconds, out Color ambCol, out float ambPow))
+            {
+                float gain = Mathf.Clamp(ambPow + 0.35f, 0.62f, 1.05f);
+                Color balanced = Color.Lerp(Color.white, ambCol * gain, 0.68f);
+                balanced.a = 1f;
+                for (int i = 0; i < _ambientMaterials.Count; i++)
+                {
+                    var m = _ambientMaterials[i];
+                    if (m != null) m.SetColor("_AmbientColor", balanced);
+                }
+            }
+
+            for (int i = 0; i < _washLights.Count; i++)
+            {
+                var w = _washLights[i];
+                if (w.Material == null) continue;
+                if (_cuttTimeline.EvaluateColor2(w.TrackName, timeSeconds, out Color c1, out Color c2, out float p))
+                {
+                    w.Material.SetColor("_MulColor0", c1);
+                    w.Material.SetColor("_MulColor1", c2);
+                    w.Material.SetFloat("_ColorPower", Mathf.Clamp(p, 0f, 1.4f));
+                }
+            }
+        }
+
+        public void EvaluateCharacterLighting(out Color centerTint, out Color otherTint)
+        {
+            centerTint = Color.white;
+            otherTint = Color.white;
+            if (_cuttTimeline == null) return;
+
+            if (_cuttTimeline.EvaluateColor1("CharaCenter", Time, out Color cc, out _))
+                centerTint = Color.Lerp(Color.white, new Color(cc.r, cc.g, cc.b, 1f), 0.35f);
+            if (_cuttTimeline.EvaluateColor1("CharaOther", Time, out Color co, out _))
+                otherTint = Color.Lerp(Color.white, new Color(co.r, co.g, co.b, 1f), 0.35f);
+            else
+                otherTint = centerTint;
         }
 
         static string CleanMatName(string raw)
@@ -628,19 +890,24 @@ namespace CGSSViewer.App
                 : raw;
         }
 
+        static Texture2D ExactStageTexture(IReadOnlyList<Texture2D> textures, string wanted)
+        {
+            if (textures == null || string.IsNullOrEmpty(wanted)) return null;
+            return textures.FirstOrDefault(t => t != null &&
+                string.Equals(t.name, wanted, StringComparison.OrdinalIgnoreCase));
+        }
+
         static Texture2D MatchStageTexture(IReadOnlyList<Texture2D> textures, Material orig,
                                            CuttTimeline.StageMatInfo info, string matName)
         {
             if (textures == null || textures.Count == 0) return null;
 
             string wanted = !string.IsNullOrEmpty(info.MainTexName) ? info.MainTexName
-                : (!string.IsNullOrEmpty(info.FilterTexName) ? info.FilterTexName
-                : (orig != null && orig.mainTexture != null ? orig.mainTexture.name : null));
+                : (orig != null && orig.mainTexture != null ? orig.mainTexture.name : null);
 
             if (!string.IsNullOrEmpty(wanted))
             {
-                var exact = textures.FirstOrDefault(t => t != null &&
-                    string.Equals(t.name, wanted, StringComparison.OrdinalIgnoreCase));
+                var exact = ExactStageTexture(textures, wanted);
                 if (exact != null) return exact;
             }
 
@@ -764,6 +1031,8 @@ namespace CGSSViewer.App
             foreach (var m in _stageMaterials)
                 if (m != null) UnityEngine.Object.Destroy(m);
             _stageMaterials.Clear();
+            _ambientMaterials.Clear();
+            _washLights.Clear();
 
             if (_stage != null) UnityEngine.Object.Destroy(_stage);
             _stage = null;

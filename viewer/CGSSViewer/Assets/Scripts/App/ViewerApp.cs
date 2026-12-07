@@ -17,13 +17,14 @@ namespace CGSSViewer.App
         static readonly string[] SlotShortLabels = { "C", "L1", "R1", "L2", "R2" };
         static readonly string[] LiveSingMouths =
         {
-            "face00_mouth_close",
+            "face00_mouth_smile",
             "face00_mouth_a",
             "face00_mouth_i",
             "face00_mouth_u",
             "face00_mouth_e",
             "face00_mouth_o",
-            "face01_mouth_smile01",
+            "face00_mouth_laugh",
+            "face00_mouth_close",
         };
 
         BundleIndex _index;
@@ -51,6 +52,7 @@ namespace CGSSViewer.App
         string _accsDir;
         string _face = "normal";
         string _wantSong;
+        float _wantSeek = -1f;
         string _wantComic;
         string _livesDir;
         bool _wantSongs;
@@ -243,6 +245,14 @@ namespace CGSSViewer.App
             {
                 _leftTab = 1;
                 StartSong(songId);
+                if (_wantSeek >= 0f && _live?.Current != null)
+                {
+                    _live.Pause();
+                    _live.Seek(_wantSeek);
+                    _liveEffects?.Tick(_wantSeek, true);
+                    TickLiveFaces(_wantSeek);
+                    SyncLiveCharaLighting();
+                }
             }
             if (!string.IsNullOrEmpty(_livesDir)) StartCoroutine(CaptureLive());
 
@@ -483,6 +493,7 @@ namespace CGSSViewer.App
 
             if (_builder?.Root != null)
             {
+                _builder.SetCharaColor(Color.white);
                 _builder.Root.transform.SetParent(null, false);
                 _builder.Root.transform.position = Vector3.zero;
                 _builder.Root.transform.rotation = Quaternion.identity;
@@ -578,7 +589,9 @@ namespace CGSSViewer.App
                 if (_live.Songs[i].Id == song.Id) { _songAt = i; break; }
 
             if (_liveEffects != null && _live.StageRoot != null)
-                _liveEffects.Attach(_live.StageRoot, song.Id, song.MusicId);
+                _liveEffects.Attach(_live.StageRoot, song.Id, song.MusicId, _live.Timeline);
+
+            SyncLiveCharaLighting();
 
             if (_audioPlayback != null) StopCoroutine(_audioPlayback);
             _audioPlayback = StartCoroutine(_audio.Play(song.MusicId));
@@ -631,6 +644,11 @@ namespace CGSSViewer.App
                     case "--acc": _wantAcc = Next(args, ref i); break;
                     case "--accs": _accsDir = Next(args, ref i); break;
                     case "--song": _wantSong = Next(args, ref i); break;
+                    case "--seek":
+                        if (float.TryParse(Next(args, ref i), System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out float sk))
+                            _wantSeek = sk;
+                        break;
                     case "--lives": _livesDir = Next(args, ref i); break;
                     case "--songs": _wantSongs = true; break;
                     case "--jukebox": _jukebox = true; break;
@@ -666,6 +684,9 @@ namespace CGSSViewer.App
 
         void BuildCatalog()
         {
+            var headMap = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+            var accSet = new HashSet<string>(StringComparer.Ordinal);
+
             foreach (var name in _index.Names)
             {
                 if (!_index.TryGet(name, out var info) || !info.Present) continue;
@@ -673,16 +694,24 @@ namespace CGSSViewer.App
                 if (name.StartsWith(CgssBundles.CharaHeadPrefix, StringComparison.Ordinal) &&
                     name.EndsWith(CgssBundles.Unity3dExt, StringComparison.Ordinal))
                 {
+                    if (name.Contains("_flare") || name.Contains("_sub")) continue;
                     string stem = name.Substring(0, name.Length - CgssBundles.Unity3dExt.Length);
+                    bool isHq = stem.EndsWith("_hq", StringComparison.Ordinal);
+                    if (isHq) stem = stem.Substring(0, stem.Length - 3);
+
                     var parts = stem.Split('_');
                     if (parts.Length != 5 ||
                         parts[3].Length != 4 || !parts[3].All(char.IsDigit) ||
-                        parts[4].Length != 4 || !parts[4].All(char.IsDigit)) continue;
+                        parts[4].Length < 4 || !parts[4].All(char.IsDigit)) continue;
 
                     string id = parts[3];
-                    if (!_headsById.TryGetValue(id, out var list))
-                        _headsById[id] = list = new List<string>();
-                    list.Add(name);
+                    string dress = parts[4];
+                    if (!headMap.TryGetValue(id, out var byDress))
+                        headMap[id] = byDress = new Dictionary<string, string>(StringComparer.Ordinal);
+
+                    // Prefer Rich (_hq) head bundle per (chara, dress) so mesh UVs & HQ textures match
+                    if (!byDress.TryGetValue(dress, out string existing) || (isHq && !existing.Contains("_hq")))
+                        byDress[dress] = name;
                 }
                 else if (name.StartsWith(CgssBundles.BodyMeshPrefix, StringComparison.Ordinal) &&
                          name.EndsWith(CgssBundles.Unity3dExt, StringComparison.Ordinal))
@@ -696,11 +725,13 @@ namespace CGSSViewer.App
                 else if (name.StartsWith(CgssBundles.AccessoryMeshPrefix, StringComparison.Ordinal) &&
                          name.EndsWith(CgssBundles.Unity3dExt, StringComparison.Ordinal))
                 {
-                    if (name.Contains("_hq") || name.Contains("_flare") || name.Contains("_sub")) continue;
+                    if (name.Contains("_flare") || name.Contains("_sub")) continue;
                     int pLen = CgssBundles.AccessoryMeshPrefix.Length;
                     string id = name.Substring(pLen, name.Length - pLen - CgssBundles.Unity3dExt.Length);
+                    if (id.EndsWith("_hq", StringComparison.Ordinal))
+                        id = id.Substring(0, id.Length - 3);
                     if (id.Length == 0 || !id.All(char.IsDigit)) continue;
-                    _accessories.Add(id);
+                    accSet.Add(id);
                 }
                 else if (name.StartsWith(CgssBundles.ComicPrefix, StringComparison.Ordinal) &&
                          name.EndsWith("_m.unity3d", StringComparison.Ordinal))
@@ -716,9 +747,14 @@ namespace CGSSViewer.App
                 }
             }
 
-            foreach (var list in _headsById.Values) list.Sort(StringComparer.Ordinal);
+            foreach (var kv in headMap)
+            {
+                var sorted = kv.Value.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => p.Value).ToList();
+                _headsById[kv.Key] = sorted;
+            }
+
             _idols.AddRange(_headsById.Keys.OrderBy(k => k, StringComparer.Ordinal));
-            _accessories.Sort(StringComparer.Ordinal);
+            _accessories.AddRange(accSet.OrderBy(k => k, StringComparer.Ordinal));
             _comics.Sort(StringComparer.Ordinal);
             _stories.Sort(StringComparer.Ordinal);
         }
@@ -1022,6 +1058,7 @@ namespace CGSSViewer.App
                 _live.Seek(t);
                 _liveEffects?.Tick(t, true);
                 TickLiveFaces(t);
+                SyncLiveCharaLighting();
                 yield return null;
                 if (_liveCam && _live.CameraPose(out Vector3 camAt, out Quaternion camRot, out float camFov))
                 {
@@ -1302,6 +1339,7 @@ namespace CGSSViewer.App
                 _live.Tick(Time.deltaTime);
                 _liveEffects?.Tick(_live.Time, _live.Playing);
                 _audio?.Sync(_live.Playing, _live.Time);
+                SyncLiveCharaLighting();
                 if (_live.Playing) TickLiveFaces(_live.Time);
 
                 if (!typing)
@@ -1336,6 +1374,15 @@ namespace CGSSViewer.App
             }
         }
 
+        void SyncLiveCharaLighting()
+        {
+            if (_live == null) return;
+            _live.EvaluateCharacterLighting(out Color centerTint, out Color otherTint);
+            _builder?.SetCharaColor(centerTint);
+            for (int i = 0; i < _unitBuilders.Length; i++)
+                _unitBuilders[i]?.SetCharaColor(otherTint);
+        }
+
         void TickLiveFaces(float t)
         {
             AnimateDancerFace(_builder?.Face, t, 0f);
@@ -1348,10 +1395,11 @@ namespace CGSSViewer.App
             if (face == null) return;
             float blinkCycle = (t + phase) % 4.4f;
             bool blinking = blinkCycle > 4.24f && blinkCycle < 4.38f;
-            string eyeL = blinking ? "face00_eyeL_close" : "face01_eyeL_smile01";
-            string eyeR = blinking ? "face00_eyeR_close" : "face01_eyeR_smile01";
+            bool happySquint = !blinking && ((t * 0.25f + phase * 0.3f) % 4f > 3.2f);
+            string eyeL = blinking ? "face00_eyeL_close" : (happySquint ? "face00_eyeL_closeSmile" : "face00_eyeL_open");
+            string eyeR = blinking ? "face00_eyeR_close" : (happySquint ? "face00_eyeR_closeSmile" : "face00_eyeR_open");
 
-            int mouthIdx = Mathf.Abs((int)((t * 5.2f + phase * 2f))) % LiveSingMouths.Length;
+            int mouthIdx = Mathf.Abs((int)(t * 4.8f + phase * 2f)) % LiveSingMouths.Length;
             face.Apply(eyeL, eyeR, LiveSingMouths[mouthIdx]);
         }
 

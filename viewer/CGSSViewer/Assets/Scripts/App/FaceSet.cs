@@ -31,6 +31,8 @@ namespace CGSSViewer.App
 
         PlayableGraph _graph;
         bool _playing;
+        string _curL, _curR, _curM;
+        bool _hasApplied;
 
         FaceSet(Animator animator, IEnumerable<AnimationClip> clips)
         {
@@ -123,6 +125,9 @@ namespace CGSSViewer.App
         /// </summary>
         public bool Apply(string leftEye, string rightEye, string mouth)
         {
+            if (_hasApplied && leftEye == _curL && rightEye == _curR && mouth == _curM)
+                return true;
+
             var chosen = new List<AnimationClip>();
             foreach (string key in new[] { leftEye, rightEye, mouth })
             {
@@ -137,6 +142,10 @@ namespace CGSSViewer.App
 
             Stop();
             Restore();
+            _curL = leftEye;
+            _curR = rightEye;
+            _curM = mouth;
+            _hasApplied = true;
 
             if (chosen.Count == 0) return true;
 

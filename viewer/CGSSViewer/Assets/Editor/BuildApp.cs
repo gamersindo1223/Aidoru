@@ -29,8 +29,13 @@ namespace CGSSViewer.EditorTools
             {
                 EnsureAlwaysIncludedShaders(
                     "CGSS/Opaque",
+                    "CGSS/Cheek",
                     "CGSS/Transparent",
                     "CGSS/Additive",
+                    "CGSS/StageOpaque",
+                    "CGSS/StageMonitor",
+                    "CGSS/StageMultiply",
+                    "CGSS/StageSplitAlpha",
                     CgssShaders.UnlitOpaque,
                     CgssShaders.UnlitTransparent,
                     CgssShaders.SpritesDefault,

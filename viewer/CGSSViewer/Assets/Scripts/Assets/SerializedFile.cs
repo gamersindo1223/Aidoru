@@ -48,6 +48,8 @@ namespace CGSSViewer.Assets
             public string StreamPath;
             public long StreamOffset;
             public uint StreamSize;
+            public int WrapU;
+            public int WrapV;
         }
 
         public uint Version;
@@ -385,6 +387,32 @@ namespace CGSSViewer.Assets
                     {
                         if (!SkipGenericNode(d, ref p, end, tree, ref idx))
                             return false;
+                    }
+                }
+                if ((node.MetaFlag & AlignMetaFlag) != 0) p = (p + 3) & ~3;
+                return true;
+            }
+
+            if (fieldName == "m_TextureSettings" || fieldType == "GLTextureSettings")
+            {
+                int myLevel = node.Level;
+                idx++;
+                while (idx < tree.Length && tree[idx].Level > myLevel)
+                {
+                    string subName = tree[idx].Name;
+                    if (tree[idx].ByteSize == 4 && (idx + 1 >= tree.Length || tree[idx + 1].Level <= tree[idx].Level))
+                    {
+                        if (p + 4 > end) return false;
+                        int sv = ReadI32(d, ref p);
+                        if (subName == "m_WrapU") tex.WrapU = sv;
+                        else if (subName == "m_WrapV") tex.WrapV = sv;
+                        else if (subName == "m_WrapMode") { tex.WrapU = sv; tex.WrapV = sv; }
+                        if ((tree[idx].MetaFlag & AlignMetaFlag) != 0) p = (p + 3) & ~3;
+                        idx++;
+                    }
+                    else if (!SkipGenericNode(d, ref p, end, tree, ref idx))
+                    {
+                        return false;
                     }
                 }
                 if ((node.MetaFlag & AlignMetaFlag) != 0) p = (p + 3) & ~3;

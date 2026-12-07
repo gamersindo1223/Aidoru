@@ -357,7 +357,9 @@ namespace CGSSViewer.App
                     for (int i = 0; i < count; i++)
                     {
                         if (cids[i] <= 0) continue;
-                        string dress = dids[i] > 0 && dids[i] < 10000 ? dids[i].ToString("D4") : null;
+                        string dress = dids[i] > 0
+                            ? (dids[i] < 10000 ? dids[i].ToString("D4") : dids[i].ToString())
+                            : null;
                         list.Add(new LiveSlotSpec { CharaId = cids[i].ToString("D4"), DressId = dress });
                     }
                     if (list.Count > 0) _livePositions[r.live_data_id] = list.ToArray();
