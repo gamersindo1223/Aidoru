@@ -32,6 +32,7 @@ namespace CGSSViewer.App
             public string AlphaTexName;
             public string ControlMapName;
             public string SpecTexName;
+            public string OutlineTexName;
             public string FilterTexName;
             public Vector2 FilterTexScale;
             public Vector2 FilterTexOffset;
@@ -42,7 +43,10 @@ namespace CGSSViewer.App
             public bool HasMulColor1;
             public Color SpecColor;
             public Color RimColor;
+            public Color RimColorMulti;
             public Vector4 UvAdjust;
+            public Vector4 DiffuseScroll;
+            public Vector4 AlphaScroll;
             public float ColorPower;
             public bool HasColorPower;
             public float MonitorColorPower;
@@ -53,7 +57,33 @@ namespace CGSSViewer.App
             public float SpecRate;
             public float RimPower;
             public float RimRate;
+            public float RimNormalAdjust;
+            public float RimShadow;
+            public float RimSpecRate;
+            public float EnvRate;
+            public float EnvBias;
+            public float OutlineZOffset;
+            public Vector4 OutlineParam;
+            public float BlendSrc;
+            public float BlendDst;
+            public bool HasBlendMode;
             public int RenderQueue;
+        }
+
+        public struct AccPlacement
+        {
+            public bool Found;
+            public string DefaultNode;
+            public bool HasCharaOverride;
+            public string AttachMain;
+            public Vector3 OffsetMain;
+            public Vector3 RotateMain;
+            public Vector3 ScaleMain;
+            public int IdxSub;
+            public string AttachSub;
+            public Vector3 OffsetSub;
+            public Vector3 RotateSub;
+            public Vector3 ScaleSub;
         }
 
         public struct Color1Key
@@ -743,15 +773,25 @@ namespace CGSSViewer.App
                         MulColor0 = Color.white,
                         MulColor1 = Color.white,
                         SpecColor = Color.white,
-                        RimColor = new Color(1f, 0.98f, 1f, 1f),
+                        RimColor = Color.white,
+                        RimColorMulti = Color.white,
                         UvAdjust = new Vector4(1f, 1f, 0f, 0f),
                         ColorPower = 1f,
                         MonitorColorPower = 1f,
                         Cutoff = -1f,
-                        SpecPower = 15f,
+                        SpecPower = 32f,
                         SpecRate = 1f,
-                        RimPower = 3.5f,
-                        RimRate = 0.6f,
+                        RimPower = 3f,
+                        RimRate = 1f,
+                        RimNormalAdjust = 0f,
+                        RimShadow = 0f,
+                        RimSpecRate = 0f,
+                        EnvRate = 0.5f,
+                        EnvBias = 1.5f,
+                        OutlineZOffset = 0.0015f,
+                        OutlineParam = new Vector4(0.7f, 0.65f, 0f, 0f),
+                        BlendSrc = 1f,
+                        BlendDst = 0f,
                     };
 
                     if (d.TryGetValue("m_Shader", out object shObj) && shObj is Dictionary<string, object> shDict)
@@ -774,7 +814,7 @@ namespace CGSSViewer.App
 
                                 Vector2 scale = GetVec2(env, "m_Scale", Vector2.one);
                                 Vector2 offset = GetVec2(env, "m_Offset", Vector2.zero);
-                                if (prop == "_MainTex" || prop == "_BaseMap")
+                                if (prop == "_MainTex" || prop == "_BaseMap" || prop == "_diffuseTex")
                                 {
                                     info.MainTexScale = scale;
                                     info.MainTexOffset = offset;
@@ -794,10 +834,13 @@ namespace CGSSViewer.App
                                         {
                                             case "_MainTex":
                                             case "_BaseMap":
-                                                info.MainTexName = tName;
+                                            case "_diffuseTex":
+                                                if (string.IsNullOrEmpty(info.MainTexName) || prop == "_MainTex")
+                                                    info.MainTexName = tName;
                                                 break;
                                             case "_MainTexAlpha":
                                             case "_AlphaTex":
+                                            case "_alphaTex":
                                                 info.AlphaTexName = tName;
                                                 break;
                                             case "_ControlMap":
@@ -805,6 +848,9 @@ namespace CGSSViewer.App
                                                 break;
                                             case "_SpecTex":
                                                 info.SpecTexName = tName;
+                                                break;
+                                            case "_OutlineTex":
+                                                info.OutlineTexName = tName;
                                                 break;
                                             case "_FilterTex":
                                                 info.FilterTexName = tName;
@@ -851,6 +897,32 @@ namespace CGSSViewer.App
                                     case "_RimRate":
                                         info.RimRate = val;
                                         break;
+                                    case "_RimNormalAdjust":
+                                        info.RimNormalAdjust = val;
+                                        break;
+                                    case "_RimShadow":
+                                        info.RimShadow = val;
+                                        break;
+                                    case "_RimSpecRate":
+                                        info.RimSpecRate = val;
+                                        break;
+                                    case "_EnvRate":
+                                        info.EnvRate = val;
+                                        break;
+                                    case "_EnvBias":
+                                        info.EnvBias = val;
+                                        break;
+                                    case "_outlineZOffset":
+                                        info.OutlineZOffset = val;
+                                        break;
+                                    case "_blendModeSrc":
+                                        info.BlendSrc = val;
+                                        info.HasBlendMode = true;
+                                        break;
+                                    case "_blendModeDst":
+                                        info.BlendDst = val;
+                                        info.HasBlendMode = true;
+                                        break;
                                 }
                             }
                         }
@@ -887,8 +959,20 @@ namespace CGSSViewer.App
                                     case "_RimColor":
                                         info.RimColor = c;
                                         break;
+                                    case "_RimColorMulti":
+                                        info.RimColorMulti = c;
+                                        break;
                                     case "_UVAdjust":
                                         info.UvAdjust = new Vector4(c.r, c.g, c.b, c.a);
+                                        break;
+                                    case "_diffuseScroll":
+                                        info.DiffuseScroll = new Vector4(c.r, c.g, c.b, c.a);
+                                        break;
+                                    case "_alphaScroll":
+                                        info.AlphaScroll = new Vector4(c.r, c.g, c.b, c.a);
+                                        break;
+                                    case "_outlineParam":
+                                        info.OutlineParam = new Vector4(c.r, c.g, c.b, c.a);
                                         break;
                                 }
                             }
@@ -899,6 +983,62 @@ namespace CGSSViewer.App
                 }
             }
             return map;
+        }
+
+        public static AccPlacement ReadAccParam(byte[] plainUnityFs, int charaId)
+        {
+            var res = new AccPlacement { ScaleMain = Vector3.one, ScaleSub = Vector3.one };
+            if (plainUnityFs == null) return res;
+            var archive = BundleArchive.TryRead(plainUnityFs);
+            if (archive == null) return res;
+
+            foreach (var node in archive.Nodes)
+            {
+                if (node.Path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase) ||
+                    node.Path.EndsWith(".resource", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var bytes = new byte[node.Size];
+                Buffer.BlockCopy(archive.Data, node.Offset, bytes, 0, node.Size);
+                var sf = SerializedFile.TryRead(bytes);
+                if (sf == null) continue;
+
+                foreach (var obj in sf.Objects)
+                {
+                    if (sf.ClassIdOf(obj.TypeId) != 114) continue;
+                    var tree = sf.TypeTreeOf(obj.TypeId);
+                    if (tree == null || !HasField(tree, "_attachmentNode")) continue;
+
+                    var d = ReadDynamicObject(bytes, obj.Offset, obj.Offset + obj.Size, tree);
+                    if (d == null) continue;
+
+                    res.Found = true;
+                    res.DefaultNode = GetString(d, "_attachmentNode");
+                    if (charaId > 0)
+                    {
+                        foreach (var elem in GetObjectArray(d, "_arrInfo"))
+                        {
+                            if (GetInt(elem, "charaId", -1) != charaId) continue;
+                            res.HasCharaOverride = true;
+                            res.AttachMain = GetString(elem, "attachMain");
+                            res.OffsetMain = GetVec3(elem, "offsetMain");
+                            res.RotateMain = GetVec3(elem, "rotateMain");
+                            Vector3 sm = GetVec3(elem, "scaleMain");
+                            res.ScaleMain = sm.sqrMagnitude > 1e-5f ? sm : Vector3.one;
+
+                            res.IdxSub = GetInt(elem, "idxSub", 0);
+                            res.AttachSub = GetString(elem, "attachSub");
+                            res.OffsetSub = GetVec3(elem, "offsetSub");
+                            res.RotateSub = GetVec3(elem, "rotateSub");
+                            Vector3 ss = GetVec3(elem, "scaleSub");
+                            res.ScaleSub = ss.sqrMagnitude > 1e-5f ? ss : Vector3.one;
+                            break;
+                        }
+                    }
+                    return res;
+                }
+            }
+            return res;
         }
 
         static bool HasField(SerializedFile.TypeNode[] tree, string name)

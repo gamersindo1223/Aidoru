@@ -20,12 +20,24 @@ namespace CGSSViewer.App
         static Shader _transparent;
         static Shader _additive;
 
+        struct LocatorPose
+        {
+            public Vector3 Pos;
+            public Quaternion Rot;
+            public Vector3 Scale;
+        }
+
+        static readonly Dictionary<string, Dictionary<string, LocatorPose>> _baseHeadLocators
+            = new Dictionary<string, Dictionary<string, LocatorPose>>(StringComparer.Ordinal);
+
         readonly BundleIndex _index;
         readonly BundleHost _host;
         readonly Dictionary<string, string> _bodies;
         readonly BodyCatalog _catalog;
         readonly List<UnityEngine.Object> _created = new List<UnityEngine.Object>();
         readonly List<UnityEngine.Object> _accessory = new List<UnityEngine.Object>();
+        Texture2D _globalEnvTex;
+        bool _envTexResolved;
 
         public GameObject Root { get; private set; }
         public GameObject Body { get; private set; }
@@ -35,6 +47,7 @@ namespace CGSSViewer.App
         public string DressId { get; private set; }
         public string BodyName { get; private set; }
         public string LastAttachBone { get; private set; }
+        public bool LastUsedAccParam { get; private set; }
         public FaceSet Face { get; private set; }
 
         public CharacterBuilder(BundleIndex index, BundleHost host, Dictionary<string, string> bodies)
@@ -170,6 +183,7 @@ namespace CGSSViewer.App
                 BodyCatalog.ParseHeadName(activeHeadName, out string charaId, out string dressId);
                 CharaId = charaId;
                 DressId = dressId;
+                EnsureHeadAttachLocators(head, charaId);
 
                 string bodyName = ResolveBodyBundle(charaId, dressId);
                 if (!string.IsNullOrEmpty(bodyName))
@@ -319,6 +333,131 @@ namespace CGSSViewer.App
                 : assets.OfType<Texture2D>().ToArray();
         }
 
+        Texture2D ResolveGlobalEnvTex()
+        {
+            if (_envTexResolved) return _globalEnvTex;
+            _envTexResolved = true;
+            if (_host == null) return null;
+
+            foreach (string commonBundle in new[]
+            {
+                CgssBundles.StagePrefix + "common_hq" + CgssBundles.Unity3dExt,
+                CgssBundles.StagePrefix + "common" + CgssBundles.Unity3dExt,
+            })
+            {
+                if (_index != null && (!_index.TryGet(commonBundle, out var info) || !info.Present))
+                    continue;
+                try
+                {
+                    var texs = _host.Textures(commonBundle);
+                    _globalEnvTex = texs.FirstOrDefault(t => t != null &&
+                        t.name.IndexOf("env_common", StringComparison.OrdinalIgnoreCase) >= 0);
+                    if (_globalEnvTex != null) return _globalEnvTex;
+                }
+                catch (Exception) { }
+            }
+            return null;
+        }
+
+        void EnsureHeadAttachLocators(GameObject head, string charaId)
+        {
+            Transform headBone = FindBone(head, CgssSkeleton.HeadBone);
+            if (headBone == null) return;
+
+            string[] required = { CgssSkeleton.DefaultAttachBone, "Head_Attach_L01", "Head_Attach_R01" };
+            bool missingAny = false;
+            for (int i = 0; i < required.Length; i++)
+            {
+                if (FindBone(head, required[i]) == null) { missingAny = true; break; }
+            }
+            if (!missingAny) return;
+
+            var poses = GetBaseHeadLocators(charaId);
+            foreach (string locName in required)
+            {
+                if (FindBone(head, locName) != null) continue;
+                var locGo = new GameObject(locName);
+                locGo.transform.SetParent(headBone, false);
+                if (poses.TryGetValue(locName, out var pose))
+                {
+                    locGo.transform.localPosition = pose.Pos;
+                    locGo.transform.localRotation = pose.Rot;
+                    locGo.transform.localScale = pose.Scale;
+                }
+            }
+        }
+
+        Dictionary<string, LocatorPose> GetBaseHeadLocators(string charaId)
+        {
+            string key = charaId ?? "";
+            if (_baseHeadLocators.TryGetValue(key, out var cached)) return cached;
+
+            var result = new Dictionary<string, LocatorPose>(StringComparer.Ordinal)
+            {
+                [CgssSkeleton.DefaultAttachBone] = new LocatorPose
+                {
+                    Pos = new Vector3(0f, 0.2387f, 0.0758f),
+                    Rot = Quaternion.identity,
+                    Scale = Vector3.one,
+                },
+                ["Head_Attach_L01"] = new LocatorPose
+                {
+                    Pos = new Vector3(-0.0900f, 0.1645f, 0.0250f),
+                    Rot = new Quaternion(0.1314f, 0.1410f, -0.0957f, 0.9766f),
+                    Scale = Vector3.one,
+                },
+                ["Head_Attach_R01"] = new LocatorPose
+                {
+                    Pos = new Vector3(0.0862f, 0.1652f, 0.0149f),
+                    Rot = new Quaternion(0.1426f, -0.1604f, 0.0345f, 0.9761f),
+                    Scale = Vector3.one,
+                },
+            };
+
+            if (!string.IsNullOrEmpty(charaId) && _host != null)
+            {
+                string[] baseCandidates =
+                {
+                    $"{CgssBundles.CharaHeadPrefix}{charaId}_hq{CgssBundles.Unity3dExt}",
+                    $"{CgssBundles.CharaHeadPrefix}{charaId}_0003_hq{CgssBundles.Unity3dExt}",
+                    $"{CgssBundles.CharaHeadPrefix}{charaId}_0001_hq{CgssBundles.Unity3dExt}",
+                    $"{CgssBundles.CharaHeadPrefix}{charaId}{CgssBundles.Unity3dExt}",
+                    $"{CgssBundles.CharaHeadPrefix}{charaId}_0003{CgssBundles.Unity3dExt}",
+                };
+
+                foreach (string cand in baseCandidates)
+                {
+                    if (_index != null && (!_index.TryGet(cand, out var info) || !info.Present))
+                        continue;
+                    var b = _host.Load(cand);
+                    var prefab = PickModelPrefab(b?.LoadAllAssets());
+                    if (prefab == null) continue;
+
+                    bool foundBothSides = false;
+                    foreach (var t in prefab.GetComponentsInChildren<Transform>(true))
+                    {
+                        if (t.name == CgssSkeleton.DefaultAttachBone ||
+                            t.name == "Head_Attach_L01" ||
+                            t.name == "Head_Attach_R01")
+                        {
+                            result[t.name] = new LocatorPose
+                            {
+                                Pos = t.localPosition,
+                                Rot = t.localRotation,
+                                Scale = t.localScale,
+                            };
+                        }
+                    }
+                    foundBothSides = prefab.GetComponentsInChildren<Transform>(true)
+                        .Count(t => t.name == "Head_Attach_L01" || t.name == "Head_Attach_R01") >= 2;
+                    if (foundBothSides) break;
+                }
+            }
+
+            _baseHeadLocators[key] = result;
+            return result;
+        }
+
         Texture LoadBodyTexture(string bodyName, string charaId, string dressId, List<Texture2D> textures)
         {
             var candidates = new List<string>(3);
@@ -336,18 +475,21 @@ namespace CGSSViewer.App
             if (stem.EndsWith("_hq", StringComparison.Ordinal))
                 candidates.Add(stem.Substring(0, stem.Length - 3) + CgssBundles.Unity3dExt);
 
+            Texture chosenAlbedo = null;
+            string chosenBundle = null;
             foreach (string texBundle in candidates)
             {
                 if (_index == null || !_index.TryGet(texBundle, out var info) || !info.Present) continue;
                 try
                 {
-                    // Keep ALL textures (including _multi and _spec masks!) in `textures` for CharaDefaultRich
                     var allDecoded = _host.Textures(texBundle).Where(t => t != null).ToList();
                     var albedos = allDecoded.Where(t => !IsMaskTexture(t.name)).ToList();
                     if (albedos.Count > 0)
                     {
                         textures.AddRange(allDecoded);
-                        return albedos.OrderByDescending(t => (long)t.width * t.height).First();
+                        chosenAlbedo = albedos.OrderByDescending(t => (long)t.width * t.height).First();
+                        chosenBundle = texBundle;
+                        break;
                     }
 
                     var allLoaded = _host.Load(texBundle)?.LoadAllAssets().OfType<Texture2D>().Where(t => t != null).ToList();
@@ -355,7 +497,12 @@ namespace CGSSViewer.App
                     {
                         textures.AddRange(allLoaded);
                         var main = allLoaded.FirstOrDefault(t => !IsMaskTexture(t.name));
-                        if (main != null) return main;
+                        if (main != null)
+                        {
+                            chosenAlbedo = main;
+                            chosenBundle = texBundle;
+                            break;
+                        }
                     }
                 }
                 catch (Exception e)
@@ -364,10 +511,61 @@ namespace CGSSViewer.App
                 }
             }
 
-            return textures
+            // Load companion Rich mask bundles (_multi/_cthq for _ControlMap, _spec/_sphq for _SpecTex)
+            if (!string.IsNullOrEmpty(chosenBundle))
+                LoadBodyCompanionMasks(chosenBundle, textures);
+
+            return chosenAlbedo ?? textures
                 .Where(t => t != null && !IsMaskTexture(t.name))
                 .OrderByDescending(t => (long)t.width * t.height)
                 .FirstOrDefault();
+        }
+
+        void LoadBodyCompanionMasks(string chosenTexBundle, List<Texture2D> textures)
+        {
+            if (_index == null || _host == null) return;
+            string baseStem = chosenTexBundle.EndsWith(CgssBundles.Unity3dExt, StringComparison.Ordinal)
+                ? chosenTexBundle.Substring(0, chosenTexBundle.Length - CgssBundles.Unity3dExt.Length)
+                : chosenTexBundle;
+            if (baseStem.EndsWith("_hq", StringComparison.Ordinal))
+                baseStem = baseStem.Substring(0, baseStem.Length - 3);
+
+            // Shared parameterized dresses (3d_tx_body0013_h_b_skin) store skin-agnostic _multi under skin=0
+            string skinZeroStem = null;
+            int lastUnderscore = baseStem.LastIndexOf('_');
+            if (lastUnderscore > 0 && baseStem.Length - lastUnderscore == 2 && char.IsDigit(baseStem[lastUnderscore + 1]))
+                skinZeroStem = baseStem.Substring(0, lastUnderscore + 1) + "0";
+
+            TryLoadFirstCompanion(textures,
+                baseStem + "_cthq" + CgssBundles.Unity3dExt,
+                baseStem + "_multi" + CgssBundles.Unity3dExt,
+                skinZeroStem != null ? skinZeroStem + "_cthq" + CgssBundles.Unity3dExt : null,
+                skinZeroStem != null ? skinZeroStem + "_multi" + CgssBundles.Unity3dExt : null);
+
+            TryLoadFirstCompanion(textures,
+                baseStem + "_sphq" + CgssBundles.Unity3dExt,
+                baseStem + "_spec" + CgssBundles.Unity3dExt,
+                skinZeroStem != null ? skinZeroStem + "_sphq" + CgssBundles.Unity3dExt : null,
+                skinZeroStem != null ? skinZeroStem + "_spec" + CgssBundles.Unity3dExt : null);
+        }
+
+        void TryLoadFirstCompanion(List<Texture2D> dest, params string[] bundleCandidates)
+        {
+            foreach (string b in bundleCandidates)
+            {
+                if (string.IsNullOrEmpty(b)) continue;
+                if (_index != null && (!_index.TryGet(b, out var info) || !info.Present)) continue;
+                try
+                {
+                    var loaded = _host.Textures(b).Where(t => t != null).ToList();
+                    if (loaded.Count > 0)
+                    {
+                        dest.AddRange(loaded);
+                        return;
+                    }
+                }
+                catch (Exception) { }
+            }
         }
 
         static bool IsMaskTexture(string texName)
@@ -376,16 +574,22 @@ namespace CGSSViewer.App
             string low = texName.ToLowerInvariant();
             return low.EndsWith("_multi", StringComparison.Ordinal)
                 || low.EndsWith("_multi_hq", StringComparison.Ordinal)
+                || low.EndsWith("_cthq", StringComparison.Ordinal)
                 || low.Contains("_multi_")
                 || low.EndsWith("_spec", StringComparison.Ordinal)
                 || low.EndsWith("_spec_hq", StringComparison.Ordinal)
+                || low.EndsWith("_sphq", StringComparison.Ordinal)
                 || low.Contains("_spec_")
+                || low.EndsWith("_mask", StringComparison.Ordinal)
+                || low.EndsWith("_acif", StringComparison.Ordinal)
                 || low.Contains("_ctrl");
         }
 
         void Remap(GameObject go, IList<Texture2D> textures, Texture preferred,
-                   Dictionary<string, CuttTimeline.StageMatInfo> matInfos, bool isHead)
+                   Dictionary<string, CuttTimeline.StageMatInfo> matInfos, bool isHead,
+                   List<UnityEngine.Object> ownerList = null)
         {
+            var bucket = ownerList ?? _created;
             foreach (var renderer in go.GetComponentsInChildren<Renderer>(true))
             {
                 var mesh = MeshOf(renderer);
@@ -397,7 +601,7 @@ namespace CGSSViewer.App
                 for (int i = 0; i < slots; i++)
                 {
                     Material orig = origMats != null && i < origMats.Length ? origMats[i] : null;
-                    rebuilt[i] = BuildMaterial(renderer, orig, textures, preferred, matInfos, isHead);
+                    rebuilt[i] = BuildMaterial(renderer, orig, textures, preferred, matInfos, isHead, bucket);
                 }
                 renderer.sharedMaterials = rebuilt;
 
@@ -413,8 +617,10 @@ namespace CGSSViewer.App
         }
 
         Material BuildMaterial(Renderer renderer, Material origMat, IList<Texture2D> textures, Texture preferred,
-                               Dictionary<string, CuttTimeline.StageMatInfo> matInfos, bool isHead)
+                               Dictionary<string, CuttTimeline.StageMatInfo> matInfos, bool isHead,
+                               List<UnityEngine.Object> ownerList = null)
         {
+            var bucket = ownerList ?? _created;
             string rawMatName = origMat != null ? CleanMatName(origMat.name) : "";
             CuttTimeline.StageMatInfo info = default;
             if (matInfos != null && !string.IsNullOrEmpty(rawMatName))
@@ -423,7 +629,7 @@ namespace CGSSViewer.App
             string combinedLow = NameOf(renderer, origMat).ToLowerInvariant();
             string shaderLow = (info.ShaderName ?? "").ToLowerInvariant();
 
-            // 1. Cygames Transparent2Tex split-alpha cheek blush (cheek_C + cheek_A)
+            // 1. Cygames Transparent2Tex / Transparent2TexRich split-alpha cheek blush (cheek_C + cheek_A)
             if (combinedLow.Contains("cheek") || shaderLow.Contains("transparent2tex"))
             {
                 var cheekRgb = FindExact(textures, info.MainTexName)
@@ -449,7 +655,7 @@ namespace CGSSViewer.App
                     if (cheekRgb == null && cheekMat.HasProperty("_Color"))
                         cheekMat.SetColor("_Color", new Color(1, 1, 1, 0));
                 }
-                _created.Add(cheekMat);
+                bucket.Add(cheekMat);
                 return cheekMat;
             }
 
@@ -460,11 +666,11 @@ namespace CGSSViewer.App
                 var glassMat = new Material(_transparent) { mainTexture = glassTex };
                 if (info.Name != null && glassMat.HasProperty("_Color"))
                     glassMat.SetColor("_Color", info.Tint);
-                _created.Add(glassMat);
+                bucket.Add(glassMat);
                 return glassMat;
             }
 
-            // 3. Cygames CharaDefaultRich / CharaMayuRich with _ControlMap, _SpecTex, and cel outline
+            // 3. Cygames CharaDefaultRich / CharaDefault / CharaMayuRich + Hidden/CharaOutline
             Texture mainTex = FindExact(textures, info.MainTexName);
             if (mainTex == null && rawMatName.IndexOf("_obj", StringComparison.OrdinalIgnoreCase) >= 0)
             {
@@ -474,8 +680,13 @@ namespace CGSSViewer.App
             }
             mainTex ??= preferred ?? PickTexture(renderer, origMat, textures);
 
-            var ctrlTex = FindExact(textures, info.ControlMapName) ?? FindCompanionMask(textures, mainTex?.name, "_multi");
-            var specTex = FindExact(textures, info.SpecTexName) ?? FindCompanionMask(textures, mainTex?.name, "_spec");
+            bool allowSingleMaskFallback = !isHead;
+            var ctrlTex = FindExact(textures, info.ControlMapName)
+                       ?? FindCompanionMask(textures, mainTex?.name, "_multi", allowSingleMaskFallback);
+            var specTex = FindExact(textures, info.SpecTexName)
+                       ?? FindCompanionMask(textures, mainTex?.name, "_spec", allowSingleMaskFallback);
+            var outlineTex = FindExact(textures, info.OutlineTexName);
+            var envTex = ResolveGlobalEnvTex();
 
             var material = new Material(_opaque) { mainTexture = mainTex };
             if (ctrlTex != null && material.HasProperty("_ControlMap"))
@@ -488,39 +699,73 @@ namespace CGSSViewer.App
                 material.SetTexture("_SpecTex", specTex);
                 material.SetFloat("_HasSpecTex", 1f);
             }
+            if (outlineTex != null && material.HasProperty("_OutlineTex"))
+            {
+                material.SetTexture("_OutlineTex", outlineTex);
+                material.SetFloat("_HasOutlineTex", 1f);
+            }
+            if (envTex != null && material.HasProperty("_GlobalEnvTex"))
+            {
+                material.SetTexture("_GlobalEnvTex", envTex);
+                material.SetFloat("_HasEnvTex", 1f);
+            }
 
             if (info.Name != null)
             {
+                if (material.HasProperty("_Color")) material.SetColor("_Color", info.Tint);
                 if (material.HasProperty("_bSpecular")) material.SetFloat("_bSpecular", info.DisableSpecular);
                 if (material.HasProperty("_SpecColor")) material.SetColor("_SpecColor", info.SpecColor);
                 if (material.HasProperty("_SpecPower")) material.SetFloat("_SpecPower", Mathf.Max(1f, info.SpecPower));
                 if (material.HasProperty("_SpecRate")) material.SetFloat("_SpecRate", info.SpecRate);
+                if (material.HasProperty("_RimNormalAdjust")) material.SetFloat("_RimNormalAdjust", info.RimNormalAdjust);
                 if (material.HasProperty("_RimColor")) material.SetColor("_RimColor", info.RimColor);
+                if (material.HasProperty("_RimColorMulti")) material.SetColor("_RimColorMulti", info.RimColorMulti);
                 if (material.HasProperty("_RimPower")) material.SetFloat("_RimPower", Mathf.Max(0.5f, info.RimPower));
                 if (material.HasProperty("_RimRate")) material.SetFloat("_RimRate", info.RimRate);
+                if (material.HasProperty("_RimShadow")) material.SetFloat("_RimShadow", info.RimShadow);
+                if (material.HasProperty("_RimSpecRate")) material.SetFloat("_RimSpecRate", info.RimSpecRate);
+                if (material.HasProperty("_EnvRate")) material.SetFloat("_EnvRate", info.EnvRate);
+                if (material.HasProperty("_EnvBias")) material.SetFloat("_EnvBias", info.EnvBias);
+                if (material.HasProperty("_outlineZOffset")) material.SetFloat("_outlineZOffset", info.OutlineZOffset);
+                if (info.OutlineParam.y > 0.01f && material.HasProperty("_OutlineDarkness"))
+                    material.SetFloat("_OutlineDarkness", info.OutlineParam.y);
             }
 
             bool isMayu = combinedLow.Contains("mayu") || shaderLow.Contains("mayu");
-            if (isMayu)
+            bool isExplicitSdOrUnlit = isMayu
+                || shaderLow.Contains("unlit")
+                || (!string.IsNullOrEmpty(shaderLow) && !shaderLow.Contains("rich") && shaderLow.Contains("charadefault"));
+
+            var mesh = MeshOf(renderer);
+            bool hasBakedColors = mesh == null || !mesh.isReadable || mesh.colors32.Length > 0;
+
+            if (material.HasProperty("_IsRich"))
+                material.SetFloat("_IsRich", isExplicitSdOrUnlit ? 0f : 1f);
+
+            if (isMayu || shaderLow.Contains("nooutline") || shaderLow.Contains("unlit") || !hasBakedColors)
             {
                 if (material.HasProperty("_OutlineWidth")) material.SetFloat("_OutlineWidth", 0f);
                 if (material.HasProperty("_DefaultRimMask")) material.SetFloat("_DefaultRimMask", 0f);
             }
-            else if (isHead && ctrlTex == null && !rawMatName.Contains("_obj"))
+            else if (info.Name != null && info.OutlineParam.x > 0.01f && material.HasProperty("_OutlineWidth"))
             {
-                // Prevent rim-light washout on SD faces/eyeballs that lack a _multi mask
-                if (material.HasProperty("_DefaultRimMask")) material.SetFloat("_DefaultRimMask", 0.06f);
+                material.SetFloat("_OutlineWidth", info.OutlineParam.x / 0.7f);
             }
 
+            if (!isMayu && isHead && ctrlTex == null && !rawMatName.Contains("_obj"))
+            {
+                if (material.HasProperty("_DefaultRimMask")) material.SetFloat("_DefaultRimMask", 0.05f);
+            }
+
+            // CharaDefaultRich / CharaDefault / CharaMayuRich do NOT alpha-clip _MainTex.a
+            // (serialized _Cutoff=0.5 in Unity m_SavedProperties is leftover from Standard shader!)
             if (material.HasProperty("_Cutoff"))
             {
-                float cutoff = info.Name != null && info.Cutoff >= 0f
-                    ? info.Cutoff
-                    : ((combinedLow.Contains("face") || combinedLow.Contains("skin")) ? 0.02f : 0.25f);
-                material.SetFloat("_Cutoff", cutoff);
+                bool usesCutout = shaderLow.Contains("alphatest") || shaderLow.Contains("cutout");
+                material.SetFloat("_Cutoff", usesCutout ? Mathf.Max(0.1f, info.Cutoff) : 0f);
             }
 
-            _created.Add(material);
+            bucket.Add(material);
             return material;
         }
 
@@ -540,18 +785,48 @@ namespace CGSSViewer.App
                 string.Equals(t.name, wanted, StringComparison.OrdinalIgnoreCase));
         }
 
-        static Texture2D FindCompanionMask(IList<Texture2D> textures, string mainTexName, string roleSuffix)
+        static Texture2D FindCompanionMask(IList<Texture2D> textures, string mainTexName, string roleSuffix,
+                                           bool allowSingleFallback = false)
         {
-            if (textures == null || string.IsNullOrEmpty(mainTexName)) return null;
-            string stem = mainTexName.EndsWith("_hq", StringComparison.OrdinalIgnoreCase)
-                ? mainTexName.Substring(0, mainTexName.Length - 3)
-                : mainTexName;
+            if (textures == null || textures.Count == 0) return null;
+            if (!string.IsNullOrEmpty(mainTexName))
+            {
+                string stem = mainTexName;
+                foreach (string sfx in new[] { "_dfhq", "_dfnm", "_hq" })
+                {
+                    if (stem.EndsWith(sfx, StringComparison.OrdinalIgnoreCase))
+                    {
+                        stem = stem.Substring(0, stem.Length - sfx.Length);
+                        break;
+                    }
+                }
 
-            string wantHq = stem + roleSuffix + "_hq";
-            string wantSd = stem + roleSuffix;
-            return textures.FirstOrDefault(t => t != null &&
-                       (string.Equals(t.name, wantHq, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(t.name, wantSd, StringComparison.OrdinalIgnoreCase)));
+                string[] exactCandidates = roleSuffix == "_multi"
+                    ? new[] { stem + "_cthq", stem + "_multi_hq", stem + "_multi" }
+                    : new[] { stem + "_sphq", stem + "_spec_hq", stem + "_spec" };
+
+                foreach (string want in exactCandidates)
+                {
+                    var match = textures.FirstOrDefault(t => t != null &&
+                        string.Equals(t.name, want, StringComparison.OrdinalIgnoreCase));
+                    if (match != null) return match;
+                }
+            }
+
+            if (!allowSingleFallback) return null;
+
+            return textures.FirstOrDefault(t =>
+            {
+                if (t == null) return false;
+                string low = t.name.ToLowerInvariant();
+                return roleSuffix == "_multi"
+                    ? (low.EndsWith("_cthq", StringComparison.Ordinal) ||
+                       low.EndsWith("_multi_hq", StringComparison.Ordinal) ||
+                       low.EndsWith("_multi", StringComparison.Ordinal))
+                    : (low.EndsWith("_sphq", StringComparison.Ordinal) ||
+                       low.EndsWith("_spec_hq", StringComparison.Ordinal) ||
+                       low.EndsWith("_spec", StringComparison.Ordinal));
+            });
         }
 
         static string NameOf(Renderer renderer, Material origMat)
@@ -638,16 +913,103 @@ namespace CGSSViewer.App
                 return false;
             }
 
+            RemoveAccessory();
+
+            int parsedCharaId = 0;
+            if (!string.IsNullOrEmpty(CharaId)) int.TryParse(CharaId, out parsedCharaId);
+            var accParam = LoadAccParam(id, parsedCharaId);
+
             string meshHq = CgssBundles.AccessoryMeshPrefix + id + "_hq" + CgssBundles.Unity3dExt;
             string meshSd = CgssBundles.AccessoryMeshPrefix + id + CgssBundles.Unity3dExt;
-            string meshName = (_index != null && _index.TryGet(meshHq, out var hqAcc) && hqAcc.Present) ? meshHq : meshSd;
+            string chosenMeshBundle = (_index != null && _index.TryGet(meshHq, out var hqAcc) && hqAcc.Present)
+                ? meshHq
+                : meshSd;
 
-            var bundle = _host.Load(meshName) ?? (meshName != meshSd ? _host.Load(meshSd) : null);
-            if (bundle == null)
+            var instance = InstantiateAccessoryBundle(chosenMeshBundle, meshSd, "acc" + id, out string loadedMeshBundle);
+            if (instance == null)
             {
-                Error = meshName + ": will not load";
+                Error = chosenMeshBundle + ": will not load";
                 return false;
             }
+
+            var allTex = AccessoryTextures(id, variant);
+            ApplyAccessoryMaterials(instance, loadedMeshBundle, allTex);
+
+            bool autoMode = string.IsNullOrEmpty(attachBone);
+            string autoBoneName = accParam.HasCharaOverride && !string.IsNullOrEmpty(accParam.AttachMain)
+                ? accParam.AttachMain
+                : (!string.IsNullOrEmpty(accParam.DefaultNode) ? accParam.DefaultNode : CgssSkeleton.DefaultAttachBone);
+
+            string desiredBone = autoMode ? autoBoneName : attachBone;
+            var bone = FindAttachBone(desiredBone);
+            instance.transform.SetParent(bone, false);
+
+            bool applyCharaOffset = accParam.HasCharaOverride &&
+                                    (autoMode || string.Equals(bone.name, autoBoneName, StringComparison.Ordinal));
+            instance.transform.localPosition = applyCharaOffset ? accParam.OffsetMain : Vector3.zero;
+            instance.transform.localRotation = applyCharaOffset ? Quaternion.Euler(accParam.RotateMain) : Quaternion.identity;
+            instance.transform.localScale = applyCharaOffset ? accParam.ScaleMain : Vector3.one;
+
+            LastAttachBone = bone.name;
+            LastUsedAccParam = autoMode && accParam.Found;
+            _accessory.Add(instance);
+
+            // Spawn paired sub-accessory (e.g. 3d_md_accXXXX_sub01_hq.unity3d) when specified by AccParam
+            if (autoMode && accParam.HasCharaOverride && accParam.IdxSub > 0)
+            {
+                string subTag = $"_sub{accParam.IdxSub:D2}";
+                string subHq = CgssBundles.AccessoryMeshPrefix + id + subTag + "_hq" + CgssBundles.Unity3dExt;
+                string subSd = CgssBundles.AccessoryMeshPrefix + id + subTag + CgssBundles.Unity3dExt;
+                string chosenSub = (_index != null && _index.TryGet(subHq, out var hqSub) && hqSub.Present) ? subHq : subSd;
+                var subInst = InstantiateAccessoryBundle(chosenSub, subSd, "acc" + id + subTag, out string loadedSubBundle);
+                if (subInst != null)
+                {
+                    ApplyAccessoryMaterials(subInst, loadedSubBundle, allTex);
+                    string subBoneName = !string.IsNullOrEmpty(accParam.AttachSub) ? accParam.AttachSub : autoBoneName;
+                    var subBone = FindAttachBone(subBoneName);
+                    subInst.transform.SetParent(subBone, false);
+                    subInst.transform.localPosition = accParam.OffsetSub;
+                    subInst.transform.localRotation = Quaternion.Euler(accParam.RotateSub);
+                    subInst.transform.localScale = accParam.ScaleSub;
+                    _accessory.Add(subInst);
+                }
+            }
+
+            return true;
+        }
+
+        CuttTimeline.AccPlacement LoadAccParam(string id, int charaId)
+        {
+            if (_host == null || string.IsNullOrEmpty(id))
+                return new CuttTimeline.AccPlacement { ScaleMain = Vector3.one, ScaleSub = Vector3.one };
+
+            string prmName = "3d_prm_acc" + id + CgssBundles.Unity3dExt;
+            if (_index != null && (!_index.TryGet(prmName, out var info) || !info.Present))
+                return new CuttTimeline.AccPlacement { ScaleMain = Vector3.one, ScaleSub = Vector3.one };
+
+            try
+            {
+                return CuttTimeline.ReadAccParam(_host.ReadPlainUnityFs(prmName), charaId);
+            }
+            catch (Exception)
+            {
+                return new CuttTimeline.AccPlacement { ScaleMain = Vector3.one, ScaleSub = Vector3.one };
+            }
+        }
+
+        GameObject InstantiateAccessoryBundle(string primaryBundle, string fallbackBundle, string objName, out string loadedBundleName)
+        {
+            loadedBundleName = primaryBundle;
+            AssetBundle bundle = null;
+            if (_index == null || (_index.TryGet(primaryBundle, out var pInfo) && pInfo.Present))
+                bundle = _host.Load(primaryBundle);
+            if (bundle == null && fallbackBundle != primaryBundle &&
+                (_index == null || (_index.TryGet(fallbackBundle, out var fInfo) && fInfo.Present)))
+            {
+                loadedBundleName = fallbackBundle;
+                bundle = _host.Load(fallbackBundle);
+            }
+            if (bundle == null) return null;
 
             var assets = bundle.LoadAllAssets();
             var prefab = PickModelPrefab(assets) ?? assets.OfType<GameObject>().FirstOrDefault();
@@ -659,63 +1021,47 @@ namespace CGSSViewer.App
             else
             {
                 var mesh = assets.OfType<Mesh>().FirstOrDefault();
-                if (mesh == null)
-                {
-                    Error = meshName + ": no GameObject or mesh inside";
-                    return false;
-                }
-
-                instance = new GameObject("acc" + id);
+                if (mesh == null) return null;
+                instance = new GameObject(objName);
                 instance.AddComponent<MeshFilter>().sharedMesh = mesh;
                 instance.AddComponent<MeshRenderer>();
             }
+            instance.name = objName;
+            return instance;
+        }
 
-            instance.name = "acc" + id;
+        void ApplyAccessoryMaterials(GameObject instance, string meshBundleName, List<Texture2D> allTex)
+        {
+            var albedos = allTex.Where(t => t != null && !IsMaskTexture(t.name)).ToList();
+            Texture preferred = albedos
+                .OrderByDescending(t => (long)t.width * t.height)
+                .FirstOrDefault();
 
-            var allTex = AccessoryTextures(id, variant);
-            var albedos = allTex.Where(t => !IsMaskTexture(t.name)).ToList();
+            var matInfos = ReadBundleMaterials(meshBundleName);
             Texture2D flat = null;
+
             foreach (var renderer in instance.GetComponentsInChildren<Renderer>(true))
             {
                 var mesh = MeshOf(renderer);
                 bool mapped = mesh == null || !mesh.isReadable || mesh.uv.Length > 0;
-                Texture texture = mapped ? (Texture)albedos.FirstOrDefault() : null;
-                if (texture == null && albedos.Count > 0)
+                Texture usePreferred = mapped ? preferred : null;
+                if (usePreferred == null && albedos.Count > 0)
                 {
                     flat ??= FlatColour(albedos);
-                    texture = flat;
+                    usePreferred = flat;
                 }
 
-                var material = new Material(_opaque) { mainTexture = texture };
-                var ctrlTex = FindCompanionMask(allTex, texture?.name, "_multi");
-                var specTex = FindCompanionMask(allTex, texture?.name, "_spec");
-                if (ctrlTex != null && material.HasProperty("_ControlMap"))
+                var origMats = renderer.sharedMaterials;
+                int slots = origMats != null && origMats.Length > 0 ? origMats.Length : 1;
+                var rebuilt = new Material[slots];
+                for (int i = 0; i < slots; i++)
                 {
-                    material.SetTexture("_ControlMap", ctrlTex);
-                    material.SetFloat("_HasControlMap", 1f);
+                    Material orig = origMats != null && i < origMats.Length ? origMats[i] : null;
+                    rebuilt[i] = BuildMaterial(renderer, orig, allTex, usePreferred, matInfos, isHead: false, _accessory);
                 }
-                if (specTex != null && material.HasProperty("_SpecTex"))
-                {
-                    material.SetTexture("_SpecTex", specTex);
-                    material.SetFloat("_HasSpecTex", 1f);
-                }
-                // Accessories without vertex color channels shouldn't extrude full-weight outlines
-                if (mesh != null && mesh.isReadable && mesh.colors32.Length == 0 && material.HasProperty("_OutlineWidth"))
-                    material.SetFloat("_OutlineWidth", 0.35f);
-
-                _accessory.Add(material);
-                renderer.sharedMaterials = Enumerable.Repeat(material, Mathf.Max(1, renderer.sharedMaterials.Length)).ToArray();
+                renderer.sharedMaterials = rebuilt;
+                if (renderer is SkinnedMeshRenderer skinned) skinned.updateWhenOffscreen = true;
             }
-
-            var bone = FindAttachBone(attachBone);
-            instance.transform.SetParent(bone, false);
-            instance.transform.localPosition = Vector3.zero;
-            instance.transform.localRotation = Quaternion.identity;
-            instance.transform.localScale = Vector3.one;
-
-            LastAttachBone = bone.name;
-            _accessory.Add(instance);
-            return true;
         }
 
         public void RemoveAccessory()
@@ -724,6 +1070,7 @@ namespace CGSSViewer.App
                 if (created != null) UnityEngine.Object.Destroy(created);
             _accessory.Clear();
             LastAttachBone = null;
+            LastUsedAccParam = false;
         }
 
         public IReadOnlyList<string> AttachBones()
@@ -758,18 +1105,45 @@ namespace CGSSViewer.App
         List<Texture2D> AccessoryTextures(string id, int variant)
         {
             var found = new List<Texture2D>();
-            foreach (string name in new[]
+            int chosenV = variant;
+
+            // 1. Diffuse / Albedo bundle
+            (string bundle, int v)[] albedoCandidates =
             {
-                $"{CgssBundles.AccessoryTexPrefix}{id}_{variant}_hq{CgssBundles.Unity3dExt}",
-                $"{CgssBundles.AccessoryTexPrefix}{id}_{variant}{CgssBundles.Unity3dExt}",
-                $"{CgssBundles.AccessoryTexPrefix}{id}_0_hq{CgssBundles.Unity3dExt}",
-                $"{CgssBundles.AccessoryTexPrefix}{id}_0{CgssBundles.Unity3dExt}",
-            })
+                ($"{CgssBundles.AccessoryTexPrefix}{id}_{variant}_hq{CgssBundles.Unity3dExt}", variant),
+                ($"{CgssBundles.AccessoryTexPrefix}{id}_{variant}_dfhq{CgssBundles.Unity3dExt}", variant),
+                ($"{CgssBundles.AccessoryTexPrefix}{id}_{variant}{CgssBundles.Unity3dExt}", variant),
+                ($"{CgssBundles.AccessoryTexPrefix}{id}_0_hq{CgssBundles.Unity3dExt}", 0),
+                ($"{CgssBundles.AccessoryTexPrefix}{id}_0_dfhq{CgssBundles.Unity3dExt}", 0),
+                ($"{CgssBundles.AccessoryTexPrefix}{id}_0{CgssBundles.Unity3dExt}", 0),
+            };
+
+            foreach (var (name, v) in albedoCandidates)
             {
-                if (_index == null || !_index.TryGet(name, out var info) || !info.Present) continue;
-                if (found.Count > 0) break;
-                found.AddRange(_host.Textures(name).Where(t => t != null));
+                if (_index != null && (!_index.TryGet(name, out var info) || !info.Present)) continue;
+                var loaded = _host.Textures(name).Where(t => t != null).ToList();
+                if (loaded.Count > 0)
+                {
+                    found.AddRange(loaded);
+                    chosenV = v;
+                    break;
+                }
             }
+
+            // 2. Companion _ControlMap bundle (_cthq / _multi)
+            TryLoadFirstCompanion(found,
+                $"{CgssBundles.AccessoryTexPrefix}{id}_{chosenV}_cthq{CgssBundles.Unity3dExt}",
+                $"{CgssBundles.AccessoryTexPrefix}{id}_{chosenV}_multi{CgssBundles.Unity3dExt}",
+                $"{CgssBundles.AccessoryTexPrefix}{id}_0_cthq{CgssBundles.Unity3dExt}",
+                $"{CgssBundles.AccessoryTexPrefix}{id}_0_multi{CgssBundles.Unity3dExt}");
+
+            // 3. Companion _SpecTex bundle (_sphq / _spec)
+            TryLoadFirstCompanion(found,
+                $"{CgssBundles.AccessoryTexPrefix}{id}_{chosenV}_sphq{CgssBundles.Unity3dExt}",
+                $"{CgssBundles.AccessoryTexPrefix}{id}_{chosenV}_spec{CgssBundles.Unity3dExt}",
+                $"{CgssBundles.AccessoryTexPrefix}{id}_0_sphq{CgssBundles.Unity3dExt}",
+                $"{CgssBundles.AccessoryTexPrefix}{id}_0_spec{CgssBundles.Unity3dExt}");
+
             return found;
         }
 

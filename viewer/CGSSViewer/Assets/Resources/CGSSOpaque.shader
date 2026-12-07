@@ -2,35 +2,59 @@ Shader "CGSS/Opaque"
 {
     Properties
     {
-        _MainTex ("Albedo", 2D) = "white" {}
-        _ControlMap ("Control Map (R:Spec G:Env B:Rim)", 2D) = "black" {}
+        _MainTex ("Diffuse Texture", 2D) = "white" {}
+        _ControlMap ("_ControlMap (R:Spec G:Env B:Rim)", 2D) = "black" {}
         _HasControlMap ("Has Control Map", Float) = 0
-        _SpecTex ("Specular Map", 2D) = "white" {}
+        _SpecTex ("_SpecTex", 2D) = "white" {}
         _HasSpecTex ("Has Specular Map", Float) = 0
+        _GlobalEnvTex ("_GlobalEnvTex", 2D) = "black" {}
+        _HasEnvTex ("Has Env Map", Float) = 0
+        _OutlineTex ("_OutlineTex", 2D) = "white" {}
+        _HasOutlineTex ("Has Outline Tex", Float) = 0
+
+        _IsRich ("Is Rich Shader", Float) = 1
+        _UseTangentNormal ("Use Tangent Shading Normal", Float) = 1
         _Color ("Tint", Color) = (1, 1, 1, 1)
-        _CharaColor ("Character Light Tint", Color) = (1, 1, 1, 1)
-        _Cutoff ("Alpha Cutoff", Range(0, 1)) = 0.25
+        _CharaColor ("_CharaColor", Color) = (1, 1, 1, 1)
+        _Cutoff ("Alpha Cutoff", Range(0, 1)) = 0.0
+
+        _RimNormalAdjust ("_RimNormalAdjust", Range(-2, 2)) = 0.0
+        _RimPower ("_RimPower", Range(1, 16)) = 3.0
+        _RimRate ("_RimRate", Range(0, 2)) = 1.0
+        _RimColor ("_RimColor", Color) = (1, 1, 1, 1)
+        _RimColorMulti ("_RimColorMulti", Color) = (1, 1, 1, 1)
+        _RimShadow ("_RimShadow", Range(0, 2)) = 0.0
+        _RimSpecRate ("_RimSpecRate", Range(0, 1)) = 0.0
+        _DefaultRimMask ("Fallback Rim Mask", Range(0, 1)) = 0.0
+
         _bSpecular ("Disable Specular", Float) = 0
-        _SpecColor ("Specular Color", Color) = (1, 1, 1, 1)
-        _SpecPower ("Specular Power", Float) = 15.0
-        _SpecRate ("Specular Rate", Float) = 1.0
-        _RimColor ("Rim Color", Color) = (1, 0.98, 1, 1)
-        _RimPower ("Rim Power", Float) = 3.5
-        _RimRate ("Rim Rate", Float) = 0.60
-        _DefaultRimMask ("Fallback Rim Mask", Range(0, 1)) = 0.22
+        _SpecPower ("_SpecPower", Range(1, 200)) = 32.0
+        _SpecRate ("_SpecRate", Range(0, 2)) = 1.0
+        _SpecColor ("_SpecColor", Color) = (1, 1, 1, 1)
+
+        _EnvRate ("_EnvRate", Range(0, 1)) = 0.5
+        _EnvBias ("_EnvBias", Range(0, 8)) = 1.5
+        _GlobalEnvColor ("_GlobalEnvColor", Color) = (1, 1, 1, 1)
+        _GlobalEnvRate ("_GlobalEnvRate", Float) = 1.0
+        _GlobalSpecRate ("_GlobalSpecRate", Float) = 1.0
+        _GlobalRimRate ("_GlobalRimRate", Float) = 1.0
+        _GlobalRimShadowRate ("_GlobalRimShadowRate", Float) = 1.0
+
         _OutlineWidth ("Outline Width", Float) = 1.0
-        _OutlineBrightness ("Outline Brightness", Range(0.1, 0.9)) = 0.50
+        _OutlineDarkness ("Outline Darkness", Float) = 0.65
+        _outlineZOffset ("Outline Z Offset", Float) = 0.0015
+        _CameraFov ("Camera FOV", Float) = 26.0
     }
     SubShader
     {
-        Tags { "Queue" = "AlphaTest" "RenderType" = "TransparentCutout" }
+        Tags { "Queue" = "Geometry" "RenderType" = "Opaque" }
 
-        // Pass 1: Authentic Cygames CharaDefaultRich anime forward pass
+        // Pass 1: Direct GLSL port of Cygames/3DLive/Chara/CharaDefaultRich & CharaDefault
         Pass
         {
             Name "CHARA_MAIN"
             Tags { "LightMode" = "ForwardBase" }
-            Cull Off
+            Cull Back
             ZWrite On
 
             CGPROGRAM
@@ -43,6 +67,7 @@ Shader "CGSS/Opaque"
             {
                 float4 vertex : POSITION;
                 float3 normal : NORMAL;
+                float4 tangent : TANGENT;
                 float2 uv : TEXCOORD0;
             };
 
@@ -51,96 +76,143 @@ Shader "CGSS/Opaque"
                 float4 pos : SV_POSITION;
                 float2 uv : TEXCOORD0;
                 float3 worldNormal : TEXCOORD1;
-                float3 worldView : TEXCOORD2;
+                float2 viewNormalXY : TEXCOORD2;
             };
 
             sampler2D _MainTex;
             float4 _MainTex_ST;
             sampler2D _ControlMap;
             sampler2D _SpecTex;
+            sampler2D _GlobalEnvTex;
             half _HasControlMap;
             half _HasSpecTex;
-            fixed4 _Color;
-            fixed4 _CharaColor;
-            fixed _Cutoff;
-            half _bSpecular;
-            // _SpecColor is already declared by Lighting.cginc
-            half _SpecPower;
-            half _SpecRate;
-            fixed4 _RimColor;
-            half _RimPower;
-            half _RimRate;
+            half _HasEnvTex;
+            half _IsRich;
+            half _UseTangentNormal;
+            half4 _Color;
+            half4 _CharaColor;
+            half _Cutoff;
+
+            float _RimNormalAdjust;
+            float _RimPower;
+            float _RimRate;
+            half4 _RimColor;
+            half4 _RimColorMulti;
+            float _RimShadow;
+            float _RimSpecRate;
             half _DefaultRimMask;
+
+            half _bSpecular;
+            // _SpecColor declared by Lighting.cginc
+            float _SpecPower;
+            float _SpecRate;
+
+            half _EnvRate;
+            half _EnvBias;
+            half4 _GlobalEnvColor;
+            half _GlobalEnvRate;
+            half _GlobalSpecRate;
+            half _GlobalRimRate;
+            half _GlobalRimShadowRate;
 
             v2f vert(appdata v)
             {
                 v2f o;
                 o.pos = UnityObjectToClipPos(v.vertex);
                 o.uv = TRANSFORM_TEX(v.uv, _MainTex);
-                float3 wn = UnityObjectToWorldNormal(v.normal);
-                o.worldNormal = length(wn) > 0.001 ? normalize(wn) : float3(0, 0, 1);
-                float3 wp = mul(unity_ObjectToWorld, v.vertex).xyz;
-                o.worldView = normalize(_WorldSpaceCameraPos.xyz - wp);
+
+                // In Cygames Rich (_hq) meshes, in_TANGENT0.xyz stores the true surface lighting normal,
+                // while in_NORMAL0.xyz stores the welded/averaged outline extrusion normal!
+                float tanLenSq = dot(v.tangent.xyz, v.tangent.xyz);
+                float3 objN = (_UseTangentNormal > 0.5 && tanLenSq > 0.01) ? v.tangent.xyz : v.normal;
+
+                float3 worldN = mul((float3x3)unity_ObjectToWorld, objN);
+                float wLen = length(worldN);
+                worldN = wLen > 1e-4 ? (worldN / wLen) : float3(0, 0, 1);
+
+                o.worldNormal = worldN;
+                o.viewNormalXY = mul((float3x3)UNITY_MATRIX_V, worldN).xy;
                 return o;
             }
 
             fixed4 frag(v2f i) : SV_Target
             {
-                fixed4 baseTex = tex2D(_MainTex, i.uv) * _Color;
-                clip(baseTex.a - _Cutoff);
+                half4 mainSample = tex2D(_MainTex, i.uv) * _Color;
+                if (_Cutoff > 0.001)
+                    clip(mainSample.a - _Cutoff);
 
-                float3 n = normalize(i.worldNormal);
-                float3 v = normalize(i.worldView);
-                if (dot(n, v) < 0.0) n = -n;
+                // Adjust slightly only if user manually moved key light intensity slider in Light & Cam
+                half keyLum = any(_WorldSpaceLightPos0.xyz)
+                    ? max(_LightColor0.r, max(_LightColor0.g, _LightColor0.b))
+                    : 1.0;
+                half userExposure = any(_WorldSpaceLightPos0.xyz)
+                    ? clamp(1.0 + (keyLum - 1.0) * 0.35, 0.55, 1.35)
+                    : 1.0;
 
-                float3 lightDir = any(_WorldSpaceLightPos0.xyz)
-                    ? normalize(_WorldSpaceLightPos0.xyz)
-                    : normalize(float3(0.22, 0.62, 0.75));
-
-                // CGSS textures carry hand-painted soft anime shading; keep gain <= 1.0
-                // so white skirts and lace never clip or wash out!
-                half keyLum = max(_LightColor0.r, max(_LightColor0.g, _LightColor0.b));
-                half lightScale = any(_WorldSpaceLightPos0.xyz)
-                    ? clamp(0.84 + (keyLum - 1.0) * 0.20, 0.55, 1.00)
-                    : 0.96;
-
-                half ndlRaw = dot(n, lightDir);
-                half wrap = smoothstep(-0.30, 0.45, ndlRaw);
-                half3 shade = lerp(half3(0.91, 0.89, 0.93), half3(1.0, 1.0, 1.0), wrap) * lightScale;
-
-                fixed4 ctrl = _HasControlMap > 0.5
-                    ? tex2D(_ControlMap, i.uv)
-                    : fixed4(0.0, 0.0, _DefaultRimMask, 1.0);
-
-                half3 col = baseTex.rgb * shade;
-
-                // CharaDefaultRich specular: lerp toward _SpecTex * _SpecColor masked by _ControlMap.r
-                if (_bSpecular < 0.5 && _HasControlMap > 0.5 && _HasSpecTex > 0.5)
+                // CharaDefault (SD) / CharaMayuRich / CharaUnlit: pure unlit diffuse * _CharaColor
+                if (_IsRich < 0.5)
                 {
-                    float3 h = normalize(lightDir + v);
-                    half ndh = max(0.0, dot(n, h));
-                    half spec = saturate(pow(ndh, max(1.0, _SpecPower)) * _SpecRate * ctrl.r);
-                    fixed3 specCol = tex2D(_SpecTex, i.uv).rgb * _SpecColor.rgb;
-                    col = lerp(col, specCol, spec * 0.72);
+                    half3 sdRgb = mainSample.rgb * _CharaColor.rgb * userExposure;
+                    return fixed4(saturate(sdRgb), 1.0);
                 }
 
-                // CharaDefaultRich rim light: masked by _ControlMap.b (0 on face/eyes to prevent washout)
-                half rim = pow(1.0 - saturate(dot(n, v)), max(1.0, _RimPower + 1.0)) * _RimRate * ctrl.b;
-                col += rim * (ndlRaw * 0.30 + 0.70) * _RimColor.rgb * 0.25;
+                float3 worldN = normalize(i.worldNormal);
+                // Row 2 of UNITY_MATRIX_V equals GLSL hlslcc_mtx4x4unity_MatrixV[0..2].z (camera-facing axis)
+                float3 viewAxis = normalize(UNITY_MATRIX_V[2].xyz);
+                float ndv = saturate(dot(viewAxis, worldN));
 
-                col *= _CharaColor.rgb;
-                return fixed4(saturate(col), 1.0);
+                half3 ctrl = _HasControlMap > 0.5
+                    ? tex2D(_ControlMap, i.uv).rgb
+                    : half3(0.0, 0.0, _DefaultRimMask);
+                half3 specTex = _HasSpecTex > 0.5
+                    ? tex2D(_SpecTex, i.uv).rgb
+                    : half3(1.0, 1.0, 1.0);
+
+                // 1. Rim term (masked by _ControlMap.b)
+                float rimFactor = pow(max(1.0 - ndv, 0.0), max(1.0, _RimPower + 1.0)) * _RimRate * ctrl.b;
+                float3 rimTint = lerp(specTex, _RimColor.rgb, _RimSpecRate);
+                float3 rimTerm = rimFactor * rimTint;
+
+                // 2. Rim-normal-adjusted light dot product (Cutt GlobalLight default elevation -75 deg)
+                float3 adjN = normalize(worldN + viewAxis * _RimNormalAdjust);
+                float3 lightDir = any(_WorldSpaceLightPos0.xyz)
+                    ? normalize(_WorldSpaceLightPos0.xyz)
+                    : normalize(float3(0.0, 0.9659, 0.2588));
+                float ndl = max(dot(lightDir, adjN), 0.0);
+
+                // 3. Metallic / SphereMap Environment reflection (_GlobalEnvTex, masked by _ControlMap.g)
+                float envWeight = (_HasControlMap > 0.5 && _HasEnvTex > 0.5)
+                    ? saturate(ctrl.g * _EnvRate * _GlobalEnvRate)
+                    : 0.0;
+                float2 envUv = saturate(i.viewNormalXY * 0.5 + 0.5);
+                half3 envTex = _HasEnvTex > 0.5
+                    ? (tex2D(_GlobalEnvTex, envUv).rgb * _GlobalEnvColor.rgb)
+                    : half3(1.0, 1.0, 1.0);
+                half3 afterEnv = lerp(mainSample.rgb, envTex * mainSample.rgb * _EnvBias, envWeight);
+
+                // 4. Specular highlight (_SpecTex * _SpecColor, masked by _ControlMap.r)
+                float specWeight = (_bSpecular < 0.5 && _HasControlMap > 0.5)
+                    ? saturate(pow(max(ndl, 1e-5), max(1.0, _SpecPower)) * _SpecRate * ctrl.r * _GlobalSpecRate)
+                    : 0.0;
+                half3 afterSpec = lerp(afterEnv, specTex * _SpecColor.rgb, specWeight);
+
+                // 5. Final combine with RimShadow & _CharaColor
+                float rimShadow = saturate(ndl + _RimShadow + _GlobalRimShadowRate);
+                half3 finalRgb = afterSpec + rimTerm * rimShadow * _RimColorMulti.rgb * _GlobalRimRate;
+                finalRgb = finalRgb * _CharaColor.rgb * userExposure;
+
+                return fixed4(saturate(finalRgb), 1.0);
             }
             ENDCG
         }
 
-        // Pass 2: Authentic Cygames vertex-color-weighted anime cel outline
+        // Pass 2: Direct GLSL port of Hidden/CharaOutline
         Pass
         {
             Name "CHARA_OUTLINE"
             Cull Front
             ZWrite On
-            Offset 2, 2
+            ZTest Less
 
             CGPROGRAM
             #pragma vertex vertOutline
@@ -163,18 +235,22 @@ Shader "CGSS/Opaque"
 
             sampler2D _MainTex;
             float4 _MainTex_ST;
-            fixed4 _Color;
-            fixed4 _CharaColor;
-            fixed _Cutoff;
-            half _OutlineWidth;
-            half _OutlineBrightness;
+            sampler2D _OutlineTex;
+            half _HasOutlineTex;
+            half4 _Color;
+            half4 _CharaColor;
+            half _Cutoff;
+            float _OutlineWidth;
+            half _OutlineDarkness;
+            float _outlineZOffset;
+            float _CameraFov;
+            float _CGSSCameraFov;
 
             v2f vertOutline(appdata v)
             {
                 v2f o;
                 o.uv = TRANSFORM_TEX(v.uv, _MainTex);
 
-                // Skip outline when disabled (e.g. eyebrows) or zero vertex weight
                 float weight = v.color.r * _OutlineWidth;
                 if (weight <= 0.001)
                 {
@@ -182,28 +258,41 @@ Shader "CGSS/Opaque"
                     return o;
                 }
 
-                float3 viewPos = UnityObjectToViewPos(v.vertex);
+                // Preserve baked length of v.normal (DO NOT normalize: Cygames scales edge normals by crease weight!)
                 float3 viewNormal = mul((float3x3)UNITY_MATRIX_IT_MV, v.normal);
-                viewNormal.z = -0.06;
-                float nLen = length(viewNormal);
-                viewNormal = nLen > 1e-4 ? (viewNormal / nLen) : float3(0.0, 0.0, -1.0);
+                float2 projNormal = mul(UNITY_MATRIX_P, float4(viewNormal.xy, 0.0, 0.0)).xy;
 
-                float dist = max(0.25, -viewPos.z);
-                float thickness = weight * lerp(0.0013, 0.0026, saturate((dist - 1.0) / 5.0));
-                viewPos += viewNormal * thickness;
-                o.pos = mul(UNITY_MATRIX_P, float4(viewPos, 1.0));
+                float activeFov = _CGSSCameraFov > 1.0 ? _CGSSCameraFov : _CameraFov;
+                float fovScale = min(activeFov * 0.0333333351, 1.0);
+                float widthScale = fovScale * 0.5 + 0.5;
+                float zScale = 1.0 - v.color.g * fovScale;
+
+                float4 clipPos = UnityObjectToClipPos(v.vertex);
+                float outlineDelta = weight * 0.0028;
+                clipPos.xy += projNormal * (widthScale * outlineDelta);
+
+                // Push outline behind interior creases in clip space (GLES3 +Z == D3D11 Reversed-Z -Z)
+                #if defined(UNITY_REVERSED_Z)
+                clipPos.z -= _outlineZOffset * zScale;
+                #else
+                clipPos.z += _outlineZOffset * zScale;
+                #endif
+
+                o.pos = clipPos;
                 return o;
             }
 
             fixed4 fragOutline(v2f i) : SV_Target
             {
-                fixed4 baseTex = tex2D(_MainTex, i.uv) * _Color;
-                clip(baseTex.a - _Cutoff);
+                half4 sampleTex = _HasOutlineTex > 0.5
+                    ? tex2D(_OutlineTex, i.uv)
+                    : (tex2D(_MainTex, i.uv) * _Color);
+                if (_Cutoff > 0.001)
+                    clip(sampleTex.a - _Cutoff);
 
-                // Self-colored anime cel ink line; keeps crisp contrast even on pure white outfits
-                half3 warmSlate = half3(0.48, 0.45, 0.52);
-                half3 ink = baseTex.rgb * warmSlate * (_OutlineBrightness * 2.0);
-                return fixed4(saturate(ink * _CharaColor.rgb), 1.0);
+                // Exact Hidden/CharaOutline ink formula: _OutlineTex * (_CharaColor * _outlineParam.y)
+                half3 ink = sampleTex.rgb * (_CharaColor.rgb * _OutlineDarkness);
+                return fixed4(saturate(ink), 1.0);
             }
             ENDCG
         }

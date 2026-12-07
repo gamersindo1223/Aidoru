@@ -259,7 +259,9 @@ namespace CGSSViewer.App
                 }
                 else if (name.StartsWith(CgssBundles.BodyTexPrefix, StringComparison.Ordinal))
                 {
-                    if (name.Contains("_multi") || name.Contains("_spec") || name.Contains("_flare") || name.Contains("_sub")) continue;
+                    if (name.Contains("_multi") || name.Contains("_spec") || name.Contains("_sphq") ||
+                        name.Contains("_cthq") || name.Contains("_mask") || name.Contains("_flare") || name.Contains("_sub"))
+                        continue;
                     string id = ExtractBodyId(name, CgssBundles.BodyTexPrefix, out int a, out int b, out int c, out bool hq, out bool hasParams);
                     if (string.IsNullOrEmpty(id)) continue;
 

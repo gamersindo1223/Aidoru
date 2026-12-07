@@ -7,6 +7,7 @@ Shader "CGSS/StageOpaque"
         _AmbientColor ("Stage Ambient", Color) = (1, 1, 1, 1)
         _UseAmbient ("Use Stage Ambient", Float) = 1
         _UVAdjust ("UV Adjust", Vector) = (1, 1, 0, 0)
+        _ScrollSpeed ("UV Scroll Speed", Vector) = (0, 0, 0, 0)
     }
     SubShader
     {
@@ -41,13 +42,14 @@ Shader "CGSS/StageOpaque"
             half4 _AmbientColor;
             half _UseAmbient;
             float4 _UVAdjust;
+            float4 _ScrollSpeed;
 
             v2f vert(appdata v)
             {
                 v2f o;
                 o.pos = UnityObjectToClipPos(v.vertex);
                 float2 uv = TRANSFORM_TEX(v.uv, _MainTex);
-                o.uv = uv * _UVAdjust.xy + _UVAdjust.zw;
+                o.uv = (uv * _UVAdjust.xy + _UVAdjust.zw) + _ScrollSpeed.xy * _Time.y;
                 o.vcolor = v.color;
                 return o;
             }

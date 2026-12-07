@@ -125,8 +125,12 @@ namespace CGSSViewer.App
 
         readonly List<string> _accessories = new List<string>();
         int _accAt = -1;
-        int _attachAt;
+        int _attachAt = -1;
         string _attachBone;
+        bool _wantHeadShot;
+        float _wantPitch = float.NaN;
+        float _wantYaw = float.NaN;
+        float _wantDist = float.NaN;
 
         Camera _cam;
         Vector3 _pivot;
@@ -238,6 +242,21 @@ namespace CGSSViewer.App
                 int accessoryAt = _accessories.IndexOf(_wantAcc);
                 if (accessoryAt >= 0) ApplyAccessory(accessoryAt);
                 else Debug.Log($"[acc] no accessory {_wantAcc}");
+            }
+            if (_wantHeadShot)
+            {
+                HeadShot();
+                if (!float.IsNaN(_wantPitch)) _pitch = _wantPitch;
+                if (!float.IsNaN(_wantYaw)) _yaw = _wantYaw;
+                if (!float.IsNaN(_wantDist)) _distance = _wantDist;
+                PlaceCamera();
+            }
+            else if (!float.IsNaN(_wantPitch) || !float.IsNaN(_wantYaw) || !float.IsNaN(_wantDist))
+            {
+                if (!float.IsNaN(_wantPitch)) _pitch = _wantPitch;
+                if (!float.IsNaN(_wantYaw)) _yaw = _wantYaw;
+                if (!float.IsNaN(_wantDist)) _distance = _wantDist;
+                PlaceCamera();
             }
             if (!string.IsNullOrEmpty(_shot)) StartCoroutine(Capture());
             if (!string.IsNullOrEmpty(_shotGui)) StartCoroutine(CaptureWithGui());
@@ -650,6 +669,19 @@ namespace CGSSViewer.App
                     case "--faces": _facesDir = Next(args, ref i); break;
                     case "--acc": _wantAcc = Next(args, ref i); break;
                     case "--accs": _accsDir = Next(args, ref i); break;
+                    case "--headshot": _wantHeadShot = true; break;
+                    case "--pitch":
+                        if (float.TryParse(Next(args, ref i), System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out float pt)) _wantPitch = pt;
+                        break;
+                    case "--yaw":
+                        if (float.TryParse(Next(args, ref i), System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out float yw)) _wantYaw = yw;
+                        break;
+                    case "--dist":
+                        if (float.TryParse(Next(args, ref i), System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out float ds) && ds > 0.05f) _wantDist = ds;
+                        break;
                     case "--song": _wantSong = Next(args, ref i); break;
                     case "--switch-song": _switchSong = Next(args, ref i); break;
                     case "--wait":
@@ -975,8 +1007,19 @@ namespace CGSSViewer.App
         {
             var bones = _builder?.AttachBones();
             if (bones == null || bones.Count == 0) return;
-            _attachAt = ((_attachAt + step) % bones.Count + bones.Count) % bones.Count;
-            _attachBone = bones[_attachAt];
+            int totalModes = bones.Count + 1; // index 0 = Auto (AccParam), 1..N = manual bones
+            int curMode = _attachBone == null ? 0 : (_attachAt + 1);
+            int nextMode = ((curMode + step) % totalModes + totalModes) % totalModes;
+            if (nextMode == 0)
+            {
+                _attachAt = -1;
+                _attachBone = null;
+            }
+            else
+            {
+                _attachAt = nextMode - 1;
+                _attachBone = bones[_attachAt];
+            }
             if (_accAt >= 0) ApplyAccessory(_accAt, _attachBone);
         }
 
@@ -1385,6 +1428,8 @@ namespace CGSSViewer.App
                 _cam.fieldOfView = camFov;
                 _cam.transform.SetPositionAndRotation(camPos, camRot);
             }
+            if (_cam != null)
+                Shader.SetGlobalFloat("_CGSSCameraFov", _cam.fieldOfView);
         }
 
         void SyncLiveCharaLighting()
@@ -1911,9 +1956,10 @@ namespace CGSSViewer.App
             }
             y += 25f;
 
-            if (GUI.Button(new Rect(inner.x, y, inner.width, 21f),
-                           $"Attach Bone: {_builder?.LastAttachBone ?? _attachBone ?? CgssSkeleton.DefaultAttachBone}",
-                           UiTheme.Button))
+            string attachLabel = _attachBone == null
+                ? $"Attach: Auto ({_builder?.LastAttachBone ?? "AccParam"})"
+                : $"Attach Bone: {_builder?.LastAttachBone ?? _attachBone}";
+            if (GUI.Button(new Rect(inner.x, y, inner.width, 21f), attachLabel, UiTheme.Button))
                 CycleAttachBone(1);
         }
 

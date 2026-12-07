@@ -771,9 +771,10 @@ namespace CGSSViewer.App
                         continue;
                     }
 
-                    // 5. Additive Volumetric Spotlights / WashLights / Lasers (StageAddLight1 & StageAddLightV)
+                    // 5. Additive Volumetric Spotlights / WashLights / Lasers (StageAddLight1, StageAddLightV, StageLaser, additive StageUVScroll)
+                    bool isUvScrollAdd = shaderLow.Contains("uvscroll") && info.HasBlendMode && info.BlendDst >= 0.5f && info.BlendDst <= 1.5f;
                     bool isAdditive = shaderLow.Contains("addlight") || shaderLow.Contains("additive")
-                        || shaderLow.Contains("laser")
+                        || shaderLow.Contains("laser") || isUvScrollAdd
                         || matLow.Contains("washlight") || matLow.Contains("footlight")
                         || matLow.Contains("mirrorscan") || matLow.Contains("cilinglight")
                         || matLow.Contains("ceilinglight") || matLow.Contains("laser")
@@ -795,9 +796,17 @@ namespace CGSSViewer.App
                         {
                             addMat.mainTextureScale = info.MainTexScale;
                             addMat.mainTextureOffset = info.MainTexOffset;
-                            addMat.SetColor("_MulColor0", info.HasMulColor0 ? info.MulColor0 : info.Tint);
+                            addMat.SetColor("_MulColor0", info.HasMulColor0 ? info.MulColor0 : Color.white);
                             addMat.SetColor("_MulColor1", info.HasMulColor1 ? info.MulColor1 : Color.white);
                             addMat.SetFloat("_ColorPower", info.HasColorPower ? info.ColorPower : 1f);
+                            addMat.SetVector("_ScrollSpeed", info.DiffuseScroll);
+                        }
+
+                        // Cygames StageLaser uses Soft Additive (OneMinusDstColor=4, One=1)
+                        if (shaderLow.Contains("laser"))
+                        {
+                            addMat.SetFloat("_SrcBlend", 4f);
+                            addMat.SetFloat("_DstBlend", 1f);
                         }
 
                         bool isDual = shaderLow.Contains("addlightv") || matLow.Contains("washlight") || matLow.Contains("footlight");
@@ -812,10 +821,12 @@ namespace CGSSViewer.App
                         continue;
                     }
 
-                    // 6. Split-Alpha / AlphaTest / Transparent stage elements
+                    // 6. Split-Alpha / AlphaTest / Transparent / Transparent UVScroll stage elements
+                    bool isUvScrollTrans = shaderLow.Contains("uvscroll") && info.HasBlendMode && info.BlendDst > 4.5f;
                     bool isSplitAlpha = !string.IsNullOrEmpty(info.AlphaTexName)
                         || shaderLow.Contains("trasparentalpha") || shaderLow.Contains("transparentalpha")
-                        || shaderLow.Contains("alphatest") || shaderLow.Contains("transparent");
+                        || shaderLow.Contains("alphatest") || shaderLow.Contains("transparent")
+                        || shaderLow.Contains("mirrorglass") || isUvScrollTrans;
                     if (isSplitAlpha && _shStageSplitAlpha != null)
                     {
                         Texture2D mainTex = MatchStageTexture(textures, orig, info, matName);
@@ -831,6 +842,9 @@ namespace CGSSViewer.App
                             spMat.mainTextureScale = info.MainTexScale;
                             spMat.mainTextureOffset = info.MainTexOffset;
                             spMat.SetColor("_Color", info.HasMulColor0 ? info.MulColor0 : Color.white);
+                            spMat.SetVector("_ScrollSpeed", new Vector4(
+                                info.DiffuseScroll.x, info.DiffuseScroll.y,
+                                info.AlphaScroll.x, info.AlphaScroll.y));
                         }
                         if (shaderLow.Contains("alphatest"))
                         {
@@ -859,6 +873,7 @@ namespace CGSSViewer.App
                             opMat.mainTextureScale = info.MainTexScale;
                             opMat.mainTextureOffset = info.MainTexOffset;
                             opMat.SetVector("_UVAdjust", info.UvAdjust);
+                            opMat.SetVector("_ScrollSpeed", info.DiffuseScroll);
                         }
                         // StageDefault / StageDefaultNoAmbient have NO _Color uniform in Cygames GLSL
                         // (Unity leaves unused _Color=(0.5,0.5,0.5) in m_SavedProperties).

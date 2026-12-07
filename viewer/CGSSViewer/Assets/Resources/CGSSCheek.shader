@@ -5,13 +5,14 @@ Shader "CGSS/Cheek"
         _MainTex ("Cheek RGB", 2D) = "white" {}
         _MainTexAlpha ("Cheek Alpha", 2D) = "black" {}
         _Color ("Tint", Color) = (1, 1, 1, 1)
+        _CharaColor ("_CharaColor", Color) = (1, 1, 1, 1)
     }
     SubShader
     {
+        // Direct port of Cygames/3DLive/Chara/Transparent2Tex(Rich)
         Tags { "Queue" = "Transparent" "RenderType" = "Transparent" "IgnoreProjector" = "True" }
         Cull Back
         ZWrite Off
-        Offset -1, -1
         Blend SrcAlpha OneMinusSrcAlpha
 
         Pass
@@ -36,7 +37,8 @@ Shader "CGSS/Cheek"
             sampler2D _MainTex;
             float4 _MainTex_ST;
             sampler2D _MainTexAlpha;
-            fixed4 _Color;
+            half4 _Color;
+            half4 _CharaColor;
 
             v2f vert(appdata v)
             {
@@ -48,9 +50,9 @@ Shader "CGSS/Cheek"
 
             fixed4 frag(v2f i) : SV_Target
             {
-                fixed3 rgb = tex2D(_MainTex, i.uv).rgb * _Color.rgb;
-                fixed a = tex2D(_MainTexAlpha, i.uv).r * _Color.a;
-                return fixed4(rgb, a);
+                half3 rgb = tex2D(_MainTex, i.uv).rgb * _Color.rgb * _CharaColor.rgb;
+                half a = tex2D(_MainTexAlpha, i.uv).r * _Color.a * _CharaColor.a;
+                return fixed4(saturate(rgb), saturate(a));
             }
             ENDCG
         }

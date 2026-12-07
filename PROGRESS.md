@@ -231,3 +231,22 @@
    - Imported CGSS's actual 3D stadium audience cyalume prefabs (`pf_stg_cyalume_r_001_hq` / `pf_stg_cyalume_r_002_hq` for round stages, `2,432` vertices) from `3d_stage_common_hq.unity3d` / `3d_stage_common.unity3d` at each stage's `StageController._cyalumeOffsetPosition`, paired with each song's Rich pre-colored `3d_cyalume_m<id>_hq.unity3d` 16-frame wave texture sheets (`tx_stg_cyalume_m*`).
    - Ported `Cygames/3DLive/Cyalume/CyalumeDefault_hq` to `CGSS/Cyalume` (`Blend OneMinusDstColor One` soft additive, 16-frame `_MainTex_ST` wave animation, and camera-to-stage hemisphere + `_AudienceZposMargin` culling so audience rows never occlude wide front shots while illuminating the entire stadium seating bowl on reverse/arena shots).
 
+
+## 2026-12-07 — GLSL-Faithful Cygames Character/Stage Shaders, Companion Body/Accessory Masks & `AccParam` Attachment System
+
+### What was done
+1. **GLSL-Faithful Character & Stage Shader Port (`CGSSOpaque.shader`, `CGSSCheek.shader`, `CGSSAdditive.shader`, `CGSSStageOpaque.shader`, `CGSSStageSplitAlpha.shader`, `LiveStage.cs`):**
+   - Extracted and audited all 213 compiled shaders across `3d_shader.unity3d`..`3d_shader06.unity3d` (`CharaDefaultRich`, `CharaDefault`, `CharaMayuRich`, `Hidden/CharaOutline`, `Transparent2TexRich`, `StageAddLight1`/`V`, `StageLaser`, `StageUVScroll`).
+   - Rewrote `CGSS/Opaque` as a line-by-line port of `Cygames/3DLive/Chara/CharaDefaultRich` + `Hidden/CharaOutline`:
+     - Uses `v.tangent.xyz` (`in_TANGENT0`) as the sharp Rich surface lighting normal while preserving unnormalized `v.normal` (`in_NORMAL0`) for welded outline extrusion (`0.0028` clip-space scale modulated by dynamic `_CGSSCameraFov`).
+     - Fixed the D3D11 Reversed-Z outline depth-bias bug: replaced `Offset 2, 2` (which pushed backface outline pleats *toward* the camera through hat brims) with Reversed-Z clip-space `-_outlineZOffset * zScale` (`Cull Back` on `CHARA_MAIN`, `Cull Front` on `CHARA_OUTLINE`).
+     - Removed `Offset -1, -1` on `CGSS/Cheek` and `CGSS/Additive` (which pushed blush/beams behind surfaces in Reversed-Z), added `StageLaser` soft-additive (`Blend OneMinusDstColor One`) without `v.color.a` attenuation, and wired `_ScrollSpeed` (`_diffuseScroll` / `_alphaScroll`) for `StageUVScroll`.
+     - Stopped passing leftover Unity Standard `_Cutoff = 0.5` values into `CharaDefaultRich` opaque passes so `a=0` face skin textures (e.g. `0123_1633`) never clip.
+2. **Global Sphere-Map Matcap (`tx_stg_env_common_hq`) & Companion Mask Bundles (`CharacterBuilder.cs`, `BodyCatalog.cs`, `CuttTimeline.cs`):**
+   - Loaded `tx_stg_env_common_hq` from `3d_stage_common_hq.unity3d` onto `_GlobalEnvTex` (masked by `_ControlMap.g * _EnvRate` with `_EnvBias = 1.5`) and `_RimSpecRate = 0` (`specTex`-tinted rim light).
+   - Updated `LoadBodyTexture` and `AccessoryTextures` to load companion Rich mask bundles (`3d_tx_body*_{multi,cthq,spec,sphq}.unity3d`, including `skin=0` shared `_multi` bundles on parameterized dresses, and `3d_tx_acc*_{multi,cthq,spec,sphq}.unity3d`) so every dress body and accessory receives its full `_ControlMap` and `_SpecTex`.
+3. **Authentic `3d_prm_acc*` (`AccParam`) Placement, Base-Head Locators & Paired `sub01` Sub-Accessories (`CuttTimeline.cs`, `CharacterBuilder.cs`, `ViewerApp.cs`):**
+   - Added `CuttTimeline.ReadAccParam` reading `_attachmentNode` and per-character `_arrInfo` (`attachMain`, `offsetMain`, `rotateMain`, `scaleMain`, and `idxSub` / `attachSub` / `offsetSub` / `rotateSub` / `scaleSub`) from `3d_prm_acc*.unity3d`.
+   - Synthesized missing `Head_Attach_L01` / `Head_Attach_R01` locators on SSR solo heads from each idol's base head bundle (`EnsureHeadAttachLocators`), spawned paired `3d_md_accXXXX_sub01_hq.unity3d` sub-accessories automatically, and defaulted the UI to `Attach: Auto (AccParam)` while allowing manual bone cycling.
+
+
