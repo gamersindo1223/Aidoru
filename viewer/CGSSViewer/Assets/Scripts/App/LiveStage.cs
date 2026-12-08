@@ -54,8 +54,36 @@ namespace CGSSViewer.App
             public Color BaseColor;
         }
 
+        struct StageObjectBinding
+        {
+            public string TrackName;
+            public Transform Target;
+            public Renderer[] Renderers;
+        }
+
+        struct StageAnimBinding
+        {
+            public string TrackName;
+            public Animation Anim;
+            public List<AnimationClip> Clips;
+        }
+
+        struct BillboardBinding
+        {
+            public Transform Target;
+            public Quaternion BaseLocalRotation;
+            public int Type;
+        }
+
+        struct MirrorBinding
+        {
+            public Renderer Renderer;
+            public Material Material;
+        }
+
         static Shader _shStageOpaque;
         static Shader _shStageMonitor;
+        static Shader _shStageMirror;
         static Shader _shStageMultiply;
         static Shader _shStageSplitAlpha;
         static Shader _shStageAdditive;
@@ -82,7 +110,15 @@ namespace CGSSViewer.App
         readonly List<Material> _ambientMaterials = new List<Material>();
         readonly List<WashLightBinding> _washLights = new List<WashLightBinding>();
         readonly List<Color1Binding> _color1Bindings = new List<Color1Binding>();
+        readonly List<StageObjectBinding> _objectBindings = new List<StageObjectBinding>();
+        readonly List<StageAnimBinding> _animBindings = new List<StageAnimBinding>();
+        readonly List<BillboardBinding> _billboards = new List<BillboardBinding>();
+        readonly List<MirrorBinding> _mirrors = new List<MirrorBinding>();
         CuttTimeline.StageSceneInfo _stageSceneInfo;
+
+        GameObject _mirrorCamGo;
+        Camera _mirrorCam;
+        RenderTexture _mirrorRt;
 
         AnimationClip _primaryClip;
         bool _playing;
@@ -104,6 +140,7 @@ namespace CGSSViewer.App
         public GameObject StageRoot => _stage;
         public CuttTimeline.StageSceneInfo StageInfo => _stageSceneInfo;
         public int ActiveDancerCount => _dancers.Count;
+        public IReadOnlyList<Transform> DancerRoots => _dancerRoots;
 
         public IReadOnlyList<Song> Songs { get; private set; } = Array.Empty<Song>();
         public Song Current { get; private set; }
@@ -549,6 +586,9 @@ namespace CGSSViewer.App
         public void Stop()
         {
             StopDancers();
+            RenderSettings.fog = false;
+            Shader.SetGlobalVector("_CGSSGlobalLightRates", Vector4.zero);
+            Shader.SetGlobalFloat("_CGSSHasStageAmbient", 0f);
             Current = null;
             Time = 0f;
         }
@@ -626,6 +666,7 @@ namespace CGSSViewer.App
                     }
 
                     RemapStageMaterials(stageContainer, stageName, matInfos);
+                    BindStageControllers(stageContainer);
 
                     if (_stage == null) _stage = stageContainer;
                     else stageContainer.transform.SetParent(_stage.transform, false);
@@ -685,6 +726,7 @@ namespace CGSSViewer.App
         {
             _shStageOpaque ??= Resources.Load<Shader>("CGSSStageOpaque") ?? Shader.Find("CGSS/StageOpaque");
             _shStageMonitor ??= Resources.Load<Shader>("CGSSStageMonitor") ?? Shader.Find("CGSS/StageMonitor");
+            _shStageMirror ??= Resources.Load<Shader>("CGSSStageMirror") ?? Shader.Find("CGSS/StageMirror");
             _shStageMultiply ??= Resources.Load<Shader>("CGSSStageMultiply") ?? Shader.Find("CGSS/StageMultiply");
             _shStageSplitAlpha ??= Resources.Load<Shader>("CGSSStageSplitAlpha") ?? Shader.Find("CGSS/StageSplitAlpha");
             _shStageAdditive ??= Resources.Load<Shader>("CGSSAdditive") ?? Shader.Find("CGSS/Additive");
@@ -755,7 +797,97 @@ namespace CGSSViewer.App
                             BaseColor = baseCol,
                         });
                     }
+                },
+                (mirRenderer, mirMat) =>
+                {
+                    mirRenderer.enabled = false; // enabled dynamically by Cutt Environment mirror keys
+                    _mirrors.Add(new MirrorBinding { Renderer = mirRenderer, Material = mirMat });
                 });
+        }
+
+        void BindStageControllers(GameObject stageContainer)
+        {
+            if (stageContainer == null) return;
+            var allTransforms = stageContainer.GetComponentsInChildren<Transform>(true);
+
+            // 1. Cutt objectList tracks (e.g. TopLight_A_01, TopLight_B_02 renderEnable=0)
+            if (_cuttTimeline != null && _cuttTimeline.ObjectTracks.Count > 0)
+            {
+                foreach (var kv in _cuttTimeline.ObjectTracks)
+                {
+                    string targetName = kv.Key;
+                    for (int i = 0; i < allTransforms.Length; i++)
+                    {
+                        var t = allTransforms[i];
+                        if (t != null && t.name.Equals(targetName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _objectBindings.Add(new StageObjectBinding
+                            {
+                                TrackName = kv.Key,
+                                Target = t,
+                                Renderers = t.GetComponentsInChildren<Renderer>(true),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 2. StageController._animationObjects -> AnimeObjA, AnimeObjB, ...
+            if (_stageSceneInfo.AnimationObjectNames != null && _stageSceneInfo.AnimationObjectNames.Count > 0)
+            {
+                for (int idx = 0; idx < _stageSceneInfo.AnimationObjectNames.Count && idx < 26; idx++)
+                {
+                    string objName = _stageSceneInfo.AnimationObjectNames[idx];
+                    string trackName = "AnimeObj" + (char)('A' + idx);
+                    var rootT = allTransforms.FirstOrDefault(t =>
+                        t != null && t.name.Equals(objName, StringComparison.OrdinalIgnoreCase));
+                    if (rootT == null) continue;
+
+                    var anim = rootT.GetComponentInChildren<Animation>(true);
+                    if (anim == null) continue;
+                    anim.playAutomatically = false;
+                    var clips = new List<AnimationClip>();
+                    foreach (AnimationState st in anim)
+                    {
+                        if (st != null && st.clip != null && !clips.Contains(st.clip))
+                            clips.Add(st.clip);
+                    }
+                    if (anim.clip != null && !clips.Contains(anim.clip))
+                        clips.Insert(0, anim.clip);
+                    if (clips.Count > 0)
+                    {
+                        _animBindings.Add(new StageAnimBinding
+                        {
+                            TrackName = trackName,
+                            Anim = anim,
+                            Clips = clips,
+                        });
+                    }
+                }
+            }
+
+            // 3. BillboardController instances (spotlight beams & flares)
+            if (_stageSceneInfo.Billboards != null && _stageSceneInfo.Billboards.Count > 0)
+            {
+                var mapByName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                foreach (var b in _stageSceneInfo.Billboards)
+                    if (!string.IsNullOrEmpty(b.ObjectName))
+                        mapByName[b.ObjectName] = b.BillboardType;
+
+                for (int i = 0; i < allTransforms.Length; i++)
+                {
+                    var t = allTransforms[i];
+                    if (t != null && mapByName.TryGetValue(t.name, out int bType))
+                    {
+                        _billboards.Add(new BillboardBinding
+                        {
+                            Target = t,
+                            BaseLocalRotation = t.localRotation,
+                            Type = bType,
+                        });
+                    }
+                }
+            }
         }
 
         public static int RemapSceneGeometry(
@@ -766,7 +898,8 @@ namespace CGSSViewer.App
             List<Material> outAllMaterials,
             List<Material> outAmbientMaterials = null,
             Action<Material, string, string> onAdditiveBound = null,
-            Action<Material, string, string, Color> onOpaqueBound = null)
+            Action<Material, string, string, Color> onOpaqueBound = null,
+            Action<Renderer, Material> onMirrorBound = null)
         {
             EnsureStageShaders();
             int remappedRenderers = 0;
@@ -859,10 +992,21 @@ namespace CGSSViewer.App
                             monMat.SetTextureOffset("_FilterTex", info.FilterTexOffset);
                             monMat.SetFloat("_UseFilter", 1f);
                             float pwr = info.HasMonitorColorPower
-                                ? Mathf.Clamp(info.MonitorColorPower, 0.5f, 2.2f)
+                                ? Mathf.Clamp(info.MonitorColorPower, 0.5f, 2.5f)
                                 : 1.6f;
                             monMat.SetFloat("_MonitorColorPower", pwr);
                         }
+
+                        bool isDefaultUv = shaderLow.Contains("stagedefaultuv") || shaderLow.Contains("stagealphatestuv");
+                        bool monUseAmb = isDefaultUv && !shaderLow.Contains("noambient");
+                        monMat.SetFloat("_UseVertexColor", isDefaultUv ? 1f : 0f);
+                        monMat.SetFloat("_UseAmbient", monUseAmb ? 1f : 0f);
+                        if (info.RenderQueue > 2000)
+                        {
+                            monMat.SetFloat("_OffsetFactor", -1f);
+                            monMat.SetFloat("_OffsetUnits", -1f);
+                        }
+                        if (monUseAmb) outAmbientMaterials?.Add(monMat);
 
                         Color monColor = info.HasMulColor0 ? info.MulColor0 : Color.white;
                         monMat.SetColor("_Color", monColor);
@@ -1055,12 +1199,13 @@ namespace CGSSViewer.App
                         }
 
                         var addMat = new Material(_shStageAdditive) { mainTexture = beamTex };
+                        addMat.SetColor("_Color", Color.white);
                         if (info.Name != null)
                         {
                             addMat.mainTextureScale = info.MainTexScale;
                             addMat.mainTextureOffset = info.MainTexOffset;
                             Color c0 = isNeonBack && info.HasBaseColor ? info.BaseColor
-                                     : (info.HasMulColor0 ? info.MulColor0 : info.Tint);
+                                     : (info.HasMulColor0 ? info.MulColor0 : Color.white);
                             addMat.SetColor("_MulColor0", c0);
                             addMat.SetColor("_MulColor1", info.HasMulColor1 ? info.MulColor1 : Color.white);
                             addMat.SetFloat("_ColorPower", info.HasColorPower ? info.ColorPower : 1f);
@@ -1092,7 +1237,7 @@ namespace CGSSViewer.App
                             addMat.SetFloat("_DstBlend", 1f);
                         }
 
-                        bool isDual = shaderLow.Contains("addlightv") || matLow.Contains("washlight") || matLow.Contains("footlight");
+                        bool isDual = shaderLow.Contains("addlightv");
                         addMat.SetFloat("_UseDualColor", isDual ? 1f : 0f);
                         if (info.RenderQueue > 0) addMat.renderQueue = info.RenderQueue;
                         addMat.name = matName;
@@ -1176,10 +1321,37 @@ namespace CGSSViewer.App
                         continue;
                     }
 
-                    // 9. Stage Mirror, StageNeonLight, StageMirrorBall, StageCubemap, StageSubTexAdditive, and Standard StageOpaque
-                    bool isMirror = shaderLow.Contains("mirrorreflection") || matLow.EndsWith("_mirror", StringComparison.Ordinal);
+                    // 9. Planar Floor Mirror (FX/MirrorReflection / PuppetMirrorReflection -> CGSS/StageMirror, ZWrite Off, Offset -1,-1)
+                    bool isMirror = !shaderLow.Contains("mirrorball") && !shaderLow.Contains("mirrorglass") && !matLow.Contains("mirrorscan") &&
+                        (shaderLow.Contains("mirrorreflection")
+                         || matLow.EndsWith("_mirror", StringComparison.Ordinal)
+                         || matLow.Contains("_mirror_")
+                         || rendererLow.EndsWith("_mirror", StringComparison.Ordinal)
+                         || rendererLow.Contains("_mirror_"));
+                    if (isMirror && _shStageMirror != null)
+                    {
+                        Texture2D maskTex = !string.IsNullOrEmpty(info.MainTexName)
+                            ? ExactStageTexture(textures, info.MainTexName)
+                            : null;
+                        var mirMat = new Material(_shStageMirror)
+                        {
+                            mainTexture = maskTex != null ? maskTex : Texture2D.whiteTexture,
+                        };
+                        Color mirCol = (info.Name != null && info.Tint.maxColorComponent > 0.01f)
+                            ? info.Tint
+                            : new Color(0.5f, 0.5f, 0.5f, 1f);
+                        mirMat.SetColor("_Color", mirCol);
+                        mirMat.SetFloat("_ReflectionRate", 0f);
+                        mirMat.name = matName;
+                        outAllMaterials.Add(mirMat);
+                        rebuilt[i] = mirMat;
+                        onMirrorBound?.Invoke(renderer, mirMat);
+                        continue;
+                    }
+
+                    // 10. StageNeonLight, StageMirrorBall, StageCubemap, StageSubTexAdditive, and Standard StageOpaque
                     bool isNeonLight = shaderLow.Contains("neonlight");
-                    Texture2D opTex = (isMirror || isNeonLight)
+                    Texture2D opTex = isNeonLight
                         ? null
                         : MatchStageTexture(textures, orig, info, matName);
                     Material opMat;
@@ -1245,16 +1417,14 @@ namespace CGSSViewer.App
 
                         // StageDefault / StageDefaultNoAmbient have NO _Color uniform in Cygames GLSL
                         // (Unity leaves unused _Color=(0.5,0.5,0.5) in m_SavedProperties).
-                        Color c = isMirror
-                            ? new Color(0.18f, 0.20f, 0.26f, 1f)
-                            : (isNeonLight
-                                ? (info.HasBaseColor ? info.BaseColor : Color.white)
-                                : (info.HasPropsColor
-                                    ? info.PropsColor
-                                    : (!isSubTexAdditive && info.HasMulColor0 ? info.MulColor0 : Color.white)));
+                        Color c = isNeonLight
+                            ? (info.HasBaseColor ? info.BaseColor : Color.white)
+                            : (info.HasPropsColor
+                                ? info.PropsColor
+                                : (!isSubTexAdditive && info.HasMulColor0 ? info.MulColor0 : Color.white));
                         if (!isNeonLight) opMat.SetColor("_Color", c);
                         if (info.RenderQueue > 0) opMat.renderQueue = info.RenderQueue;
-                        bool useAmb = !isMirror && !isNeonLight && !shaderLow.Contains("noambient");
+                        bool useAmb = !isNeonLight && !shaderLow.Contains("noambient");
                         opMat.SetFloat("_UseAmbient", useAmb ? 1f : 0f);
                         if (useAmb) outAmbientMaterials?.Add(opMat);
 
@@ -1307,19 +1477,28 @@ namespace CGSSViewer.App
 
         void TickStageLighting(float timeSeconds)
         {
-            if (_cuttTimeline == null) return;
-
-            if (_ambientMaterials.Count > 0 &&
-                _cuttTimeline.EvaluateColor1("BgBL", timeSeconds, out Color ambCol, out float ambPow))
+            if (_cuttTimeline == null)
             {
-                float gain = Mathf.Clamp(ambPow + 0.35f, 0.58f, 1.08f);
-                Color balanced = Color.Lerp(Color.white, ambCol * gain, 0.72f);
-                balanced.a = 1f;
+                Shader.SetGlobalFloat("_CGSSHasStageAmbient", 0f);
+                return;
+            }
+
+            if (_cuttTimeline.EvaluateColor1("BgBL", timeSeconds, out Color ambCol, out float ambPow))
+            {
+                float gain = Mathf.Max(0f, ambPow);
+                Color exactAmb = new Color(ambCol.r * gain, ambCol.g * gain, ambCol.b * gain, 1f);
+                Shader.SetGlobalColor("_CGSSStageAmbient", exactAmb);
+                Shader.SetGlobalFloat("_CGSSHasStageAmbient", 1f);
                 for (int i = 0; i < _ambientMaterials.Count; i++)
                 {
                     var m = _ambientMaterials[i];
-                    if (m != null) m.SetColor("_AmbientColor", balanced);
+                    if (m != null) m.SetColor("_AmbientColor", exactAmb);
                 }
+            }
+            else
+            {
+                Shader.SetGlobalColor("_CGSSStageAmbient", Color.white);
+                Shader.SetGlobalFloat("_CGSSHasStageAmbient", 0f);
             }
 
             for (int i = 0; i < _color1Bindings.Count; i++)
@@ -1328,7 +1507,7 @@ namespace CGSSViewer.App
                 if (b.Material == null) continue;
                 if (_cuttTimeline.EvaluateColor1(b.TrackName, timeSeconds, out Color mc, out float mp))
                 {
-                    float pwr = Mathf.Max(0.45f, mp);
+                    float pwr = Mathf.Max(0f, mp);
                     b.Material.SetColor("_Color", new Color(mc.r * pwr, mc.g * pwr, mc.b * pwr, 1f));
                 }
             }
@@ -1341,23 +1520,253 @@ namespace CGSSViewer.App
                 {
                     w.Material.SetColor("_MulColor0", c1);
                     w.Material.SetColor("_MulColor1", c2);
-                    w.Material.SetFloat("_ColorPower", Mathf.Clamp(p, 0f, 1.4f));
+                    w.Material.SetFloat("_ColorPower", Mathf.Max(0f, p));
                 }
+            }
+
+            for (int i = 0; i < _objectBindings.Count; i++)
+            {
+                var ob = _objectBindings[i];
+                if (ob.Target == null) continue;
+                if (_cuttTimeline.EvaluateObject(ob.TrackName, timeSeconds, out var ok))
+                {
+                    if (ob.Renderers != null)
+                    {
+                        for (int r = 0; r < ob.Renderers.Length; r++)
+                            if (ob.Renderers[r] != null) ob.Renderers[r].enabled = ok.RenderEnable;
+                    }
+                }
+            }
+
+            for (int i = 0; i < _animBindings.Count; i++)
+            {
+                var ab = _animBindings[i];
+                if (ab.Anim == null || ab.Clips == null || ab.Clips.Count == 0) continue;
+                if (_cuttTimeline.EvaluateAnim(ab.TrackName, timeSeconds, out var ak, out float animT))
+                {
+                    int clipIdx = Mathf.Clamp(ak.AnimationId, 0, ab.Clips.Count - 1);
+                    var clip = ab.Clips[clipIdx];
+                    if (clip == null) continue;
+                    var st = ab.Anim[clip.name];
+                    if (st == null)
+                    {
+                        ab.Anim.AddClip(clip, clip.name);
+                        st = ab.Anim[clip.name];
+                    }
+                    if (st != null)
+                    {
+                        float len = Mathf.Max(0.01f, clip.length);
+                        bool loop = ak.WrapMode == 2 || ak.WrapMode == 4 || ak.WrapMode == 0;
+                        st.enabled = true;
+                        st.weight = 1f;
+                        st.speed = 0f;
+                        st.time = loop ? Mathf.Repeat(animT, len) : Mathf.Clamp(animT, 0f, len);
+                        ab.Anim.Sample();
+                        st.enabled = false;
+                    }
+                }
+            }
+
+            if (_cuttTimeline.EvaluateGlobalFog(timeSeconds, out var fogKey) && fogKey.IsDistance)
+            {
+                RenderSettings.fog = true;
+                RenderSettings.fogColor = new Color(fogKey.Color.r, fogKey.Color.g, fogKey.Color.b, 1f);
+                if (fogKey.FogMode == 1)
+                {
+                    RenderSettings.fogMode = FogMode.Linear;
+                    RenderSettings.fogStartDistance = fogKey.Start;
+                    RenderSettings.fogEndDistance = Mathf.Max(fogKey.Start + 1f, fogKey.End);
+                }
+                else
+                {
+                    RenderSettings.fogMode = FogMode.Exponential;
+                    RenderSettings.fogDensity = Mathf.Max(0f, fogKey.ExpDensity);
+                }
+            }
+            else
+            {
+                RenderSettings.fog = false;
+            }
+        }
+
+        /// <summary>
+        /// Orients stage spotlight beams and lens flare quads toward the active camera
+        /// matching Cygames's <c>BillboardController</c> (<c>_type</c> 0=LockYAxis, 1=LockZAxis, 2=Free).
+        /// </summary>
+        public void UpdateBillboards(Transform camTransform)
+        {
+            if (camTransform == null || _billboards.Count == 0) return;
+            Vector3 camPos = camTransform.position;
+
+            for (int i = 0; i < _billboards.Count; i++)
+            {
+                var bb = _billboards[i];
+                if (bb.Target == null) continue;
+                bb.Target.localRotation = bb.BaseLocalRotation;
+
+                if (bb.Type == 0)
+                {
+                    // UpdateLockYAxis: rotate around current local Y axis (spotlight beam direction)
+                    Vector3 axis = bb.Target.rotation * Vector3.up;
+                    Vector3 toCam = camPos - bb.Target.position;
+                    Vector3 proj = toCam - axis * Vector3.Dot(axis, toCam);
+                    if (proj.sqrMagnitude > 1e-8f)
+                        bb.Target.rotation = Quaternion.LookRotation(proj, axis);
+                }
+                else if (bb.Type == 1)
+                {
+                    // UpdateLockZAxis: roll local Y toward camera in local XY plane
+                    Vector3 localCam = Quaternion.Inverse(bb.Target.rotation) * (camPos - bb.Target.position);
+                    Vector2 xy = new Vector2(localCam.x, localCam.y);
+                    if (xy.sqrMagnitude > 1e-8f)
+                    {
+                        xy.Normalize();
+                        bb.Target.rotation = bb.Target.rotation *
+                            Quaternion.FromToRotation(Vector3.up, new Vector3(xy.x, xy.y, 0f));
+                    }
+                }
+                else
+                {
+                    Vector3 toCam = camPos - bb.Target.position;
+                    if (toCam.sqrMagnitude > 1e-8f)
+                        bb.Target.rotation = Quaternion.LookRotation(toCam, camTransform.up);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Renders the planar stage floor reflection (<c>FX/MirrorReflection</c>) when
+        /// enabled by <c>Cutt</c> <c>environmentDataLists</c>.
+        /// </summary>
+        public void UpdatePlanarMirror(Camera mainCam)
+        {
+            if (_mirrors.Count == 0 || mainCam == null) return;
+
+            bool mirrorOn = false;
+            float mirrorRate = 0f;
+            if (_cuttTimeline != null)
+                _cuttTimeline.EvaluateEnvironment(Time, out mirrorOn, out mirrorRate);
+
+            if (!mirrorOn || mirrorRate <= 0.005f)
+            {
+                for (int i = 0; i < _mirrors.Count; i++)
+                    if (_mirrors[i].Renderer != null) _mirrors[i].Renderer.enabled = false;
+                return;
+            }
+
+            EnsureMirrorCameraResources();
+
+            var primary = _mirrors[0];
+            float planeY = primary.Renderer != null ? primary.Renderer.transform.position.y : 0f;
+            Vector3 planePos = new Vector3(0f, planeY, 0f);
+            Vector3 planeNormal = Vector3.up;
+
+            for (int i = 0; i < _mirrors.Count; i++)
+                if (_mirrors[i].Renderer != null) _mirrors[i].Renderer.enabled = false;
+
+            Matrix4x4 refl = Matrix4x4.identity;
+            refl.m11 = -1f;
+            refl.m13 = 2f * planeY;
+
+            _mirrorCam.CopyFrom(mainCam);
+            _mirrorCam.enabled = false;
+            _mirrorCam.clearFlags = CameraClearFlags.SolidColor;
+            _mirrorCam.backgroundColor = mainCam.backgroundColor;
+            _mirrorCam.targetTexture = _mirrorRt;
+            _mirrorCam.worldToCameraMatrix = mainCam.worldToCameraMatrix * refl;
+
+            Vector3 cPos = _mirrorCam.worldToCameraMatrix.MultiplyPoint(planePos + planeNormal * 0.02f);
+            Vector3 cNormal = _mirrorCam.worldToCameraMatrix.MultiplyVector(planeNormal).normalized;
+            Vector4 clipPlane = new Vector4(cNormal.x, cNormal.y, cNormal.z, -Vector3.Dot(cPos, cNormal));
+            _mirrorCam.projectionMatrix = mainCam.CalculateObliqueMatrix(clipPlane);
+
+            bool prevInvert = GL.invertCulling;
+            try
+            {
+                GL.invertCulling = !prevInvert;
+                _mirrorCam.Render();
+            }
+            finally
+            {
+                GL.invertCulling = prevInvert;
+            }
+
+            for (int i = 0; i < _mirrors.Count; i++)
+            {
+                var m = _mirrors[i];
+                if (m.Material != null)
+                {
+                    m.Material.SetTexture("_ReflectionTex", _mirrorRt);
+                    m.Material.SetFloat("_ReflectionRate", mirrorRate);
+                }
+                if (m.Renderer != null) m.Renderer.enabled = true;
+            }
+        }
+
+        void EnsureMirrorCameraResources()
+        {
+            if (_mirrorRt == null)
+            {
+                _mirrorRt = new RenderTexture(512, 512, 16, RenderTextureFormat.ARGB32)
+                {
+                    name = "CGSS_StageMirrorRT",
+                    useMipMap = false,
+                    autoGenerateMips = false,
+                    wrapMode = TextureWrapMode.Clamp,
+                    filterMode = FilterMode.Bilinear,
+                };
+                _mirrorRt.Create();
+            }
+            if (_mirrorCamGo == null || _mirrorCam == null)
+            {
+                if (_mirrorCamGo != null) UnityEngine.Object.Destroy(_mirrorCamGo);
+                _mirrorCamGo = new GameObject("live mirror camera");
+                if (_stage != null) _mirrorCamGo.transform.SetParent(_stage.transform, false);
+                _mirrorCam = _mirrorCamGo.AddComponent<Camera>();
+                _mirrorCam.enabled = false;
+            }
+        }
+
+        void ClearMirrorResources()
+        {
+            if (_mirrorCam != null) _mirrorCam.targetTexture = null;
+            if (_mirrorCamGo != null) UnityEngine.Object.Destroy(_mirrorCamGo);
+            _mirrorCamGo = null;
+            _mirrorCam = null;
+            if (_mirrorRt != null)
+            {
+                _mirrorRt.Release();
+                UnityEngine.Object.Destroy(_mirrorRt);
+                _mirrorRt = null;
+            }
+        }
+
+        public Color EvaluateDancerTint(int slotIndex)
+        {
+            if (_cuttTimeline != null && _cuttTimeline.EvaluateCharaLighting(slotIndex, Time, out Color tint))
+                return tint;
+            return Color.white;
+        }
+
+        public void ApplyGlobalCharaLight(Quaternion cameraRotation)
+        {
+            if (_cuttTimeline != null &&
+                _cuttTimeline.EvaluateGlobalLight(Time, cameraRotation, out Vector3 lDir, out Vector4 rimRates))
+            {
+                Shader.SetGlobalVector("_CGSSGlobalLightDir", new Vector4(lDir.x, lDir.y, lDir.z, 0f));
+                Shader.SetGlobalVector("_CGSSGlobalLightRates", rimRates);
+            }
+            else
+            {
+                Shader.SetGlobalVector("_CGSSGlobalLightDir", new Vector4(0f, 0.9659f, 0.2588f, 0f));
+                Shader.SetGlobalVector("_CGSSGlobalLightRates", new Vector4(1f, 0f, 1f, 1f));
             }
         }
 
         public void EvaluateCharacterLighting(out Color centerTint, out Color otherTint)
         {
-            centerTint = Color.white;
-            otherTint = Color.white;
-            if (_cuttTimeline == null) return;
-
-            if (_cuttTimeline.EvaluateColor1("CharaCenter", Time, out Color cc, out _))
-                centerTint = Color.Lerp(Color.white, new Color(cc.r, cc.g, cc.b, 1f), 0.35f);
-            if (_cuttTimeline.EvaluateColor1("CharaOther", Time, out Color co, out _))
-                otherTint = Color.Lerp(Color.white, new Color(co.r, co.g, co.b, 1f), 0.35f);
-            else
-                otherTint = centerTint;
+            centerTint = EvaluateDancerTint(0);
+            otherTint = EvaluateDancerTint(1);
         }
 
         static string CleanMatName(string raw)
@@ -1507,12 +1916,21 @@ namespace CGSSViewer.App
             foreach (var a in _anchors)
                 if (a != null) a.transform.SetParent(null, false);
 
+            ClearMirrorResources();
+            RenderSettings.fog = false;
+            Shader.SetGlobalFloat("_CGSSHasStageAmbient", 0f);
+            Shader.SetGlobalVector("_CGSSGlobalLightRates", Vector4.zero);
+
             foreach (var m in _stageMaterials)
                 if (m != null) UnityEngine.Object.Destroy(m);
             _stageMaterials.Clear();
             _ambientMaterials.Clear();
             _washLights.Clear();
             _color1Bindings.Clear();
+            _objectBindings.Clear();
+            _animBindings.Clear();
+            _billboards.Clear();
+            _mirrors.Clear();
             _stageSceneInfo = default;
 
             if (_stage != null) UnityEngine.Object.Destroy(_stage);

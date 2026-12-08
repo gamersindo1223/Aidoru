@@ -35,6 +35,7 @@ Shader "CGSS/StageOpaque"
             CGPROGRAM
             #pragma vertex vert
             #pragma fragment frag
+            #pragma multi_compile_fog
             #include "UnityCG.cginc"
 
             struct appdata
@@ -53,6 +54,7 @@ Shader "CGSS/StageOpaque"
                 float2 uvSub : TEXCOORD1;
                 float2 viewNormalXY : TEXCOORD2;
                 fixed4 vcolor : COLOR;
+                UNITY_FOG_COORDS(3)
             };
 
             sampler2D _MainTex;
@@ -94,6 +96,7 @@ Shader "CGSS/StageOpaque"
                 o.viewNormalXY = vnLen > 1e-4 ? (viewN.xy / vnLen) : float2(0.0, 0.0);
 
                 o.vcolor = v.color;
+                UNITY_TRANSFER_FOG(o, o.pos);
                 return o;
             }
 
@@ -104,8 +107,9 @@ Shader "CGSS/StageOpaque"
                 if (_NeonMode > 0.5)
                 {
                     // Exact Cygames StageNeonLight: lerp(_BaseColor, _BrightColor, v.color.r) * _ColorPower
-                    half3 neon = lerp(_Color.rgb, _BrightColor.rgb, i.vcolor.r) * _ColorPower;
-                    return fixed4(saturate(neon), 1.0);
+                    half4 neonCol = half4(max(lerp(_Color.rgb, _BrightColor.rgb, i.vcolor.r) * _ColorPower, 0.0), 1.0);
+                    UNITY_APPLY_FOG(i.fogCoord, neonCol);
+                    return neonCol;
                 }
 
                 half4 tex = tex2D(_MainTex, i.uv);
@@ -129,7 +133,9 @@ Shader "CGSS/StageOpaque"
                     rgb += sub;
                 }
 
-                return fixed4(saturate(rgb), 1.0);
+                half4 outCol = half4(max(rgb, 0.0), 1.0);
+                UNITY_APPLY_FOG(i.fogCoord, outCol);
+                return outCol;
             }
             ENDCG
         }

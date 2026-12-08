@@ -48,6 +48,9 @@ namespace CGSSViewer.App
             public Material OriginalMaterial;
             public Material InstanceMaterial;
             public bool WasEnabled;
+            public bool HasLedFilter;
+            public float DefaultColorPower = 1f;
+            public bool ShowingMonitorCam;
             public string Channel;
             public UvClip StaticClip;
             public Texture2D StaticImage;
@@ -66,9 +69,17 @@ namespace CGSSViewer.App
 
         GameObject _stageRoot;
         CuttTimeline _timeline;
+        CuttTimeline.StageSceneInfo _stageInfo;
         bool _attached;
         bool _disposed;
         string _status = "live effects: ready";
+
+        // Jumbotron live MonitorCamera (dispID == 0 in Cutt monitorControlList)
+        GameObject _monitorCamGo;
+        Camera _monitorCam;
+        RenderTexture _monitorCamRt;
+        Texture2D _darkScreenTex;
+        bool _monitorCamActive;
 
         // Manual / single-screen UV state (for --uv CLI or bare stages without monitors)
         UvClip _manualClip;
@@ -200,6 +211,7 @@ namespace CGSSViewer.App
 
             _stageRoot = stageRoot;
             _timeline = timeline;
+            _stageInfo = stageInfo;
             _attached = true;
             _manualClip = savedManual;
 
@@ -250,9 +262,144 @@ namespace CGSSViewer.App
             AnimateCyalume(time);
         }
 
+        /// <summary>
+        /// Renders the live Jumbotron <c>MonitorCamera</c> when <c>Cutt</c> enables
+        /// <c>monitorCameraPosKeys</c> and a stage screen selects <c>dispID == 0</c>.
+        /// Call after character bones are sampled for the frame.
+        /// </summary>
+        public void UpdateMonitorCamera(float time, IReadOnlyList<Transform> dancers, Transform rigRoot, Color bgColor)
+        {
+            if (_disposed || !_attached || _timeline == null || !_timeline.HasMonitorCamera)
+            {
+                _monitorCamActive = false;
+                return;
+            }
+
+            if (!_timeline.EvaluateMonitorCamera(time, dancers, rigRoot,
+                    out bool camOn, out Vector3 pos, out Quaternion rot, out float fov) || !camOn)
+            {
+                if (_monitorCamActive)
+                {
+                    _monitorCamActive = false;
+                    TickMonitors(time);
+                }
+                return;
+            }
+
+            bool anyShowingCam = false;
+            for (int i = 0; i < _monitors.Count; i++)
+            {
+                if (_monitors[i].ShowingMonitorCam) { anyShowingCam = true; break; }
+            }
+            if (!anyShowingCam)
+            {
+                // Pre-check if any monitor switched to dispID == 0 at this timestamp
+                TickMonitors(time);
+                for (int i = 0; i < _monitors.Count; i++)
+                {
+                    if (_monitors[i].ShowingMonitorCam) { anyShowingCam = true; break; }
+                }
+                if (!anyShowingCam)
+                {
+                    _monitorCamActive = false;
+                    return;
+                }
+            }
+
+            EnsureMonitorCameraResources();
+            _monitorCamActive = true;
+            _monitorCam.transform.SetPositionAndRotation(pos, rot);
+            _monitorCam.fieldOfView = fov;
+            _monitorCam.backgroundColor = bgColor;
+
+            // Avoid RenderTexture self-feedback while rendering the stage into _monitorCamRt
+            var dark = EnsureDarkScreenTex();
+            for (int i = 0; i < _monitors.Count; i++)
+            {
+                var m = _monitors[i];
+                if (m.ShowingMonitorCam && m.InstanceMaterial != null)
+                    m.InstanceMaterial.mainTexture = dark;
+            }
+
+            _monitorCam.targetTexture = _monitorCamRt;
+            _monitorCam.Render();
+
+            for (int i = 0; i < _monitors.Count; i++)
+            {
+                var m = _monitors[i];
+                if (m.ShowingMonitorCam && m.InstanceMaterial != null)
+                {
+                    m.InstanceMaterial.mainTexture = _monitorCamRt;
+                    m.InstanceMaterial.mainTextureScale = Vector2.one;
+                    m.InstanceMaterial.mainTextureOffset = Vector2.zero;
+                }
+            }
+        }
+
+        void EnsureMonitorCameraResources()
+        {
+            if (_monitorCamRt == null)
+            {
+                _monitorCamRt = new RenderTexture(512, 288, 24, RenderTextureFormat.ARGB32)
+                {
+                    name = "CGSS_MonitorCameraRT",
+                    useMipMap = false,
+                    autoGenerateMips = false,
+                    wrapMode = TextureWrapMode.Clamp,
+                    filterMode = FilterMode.Bilinear,
+                };
+                _monitorCamRt.Create();
+            }
+
+            if (_monitorCamGo == null || _monitorCam == null)
+            {
+                if (_monitorCamGo != null) UnityEngine.Object.Destroy(_monitorCamGo);
+                _monitorCamGo = new GameObject(OwnPrefix + " monitor camera");
+                if (_stageRoot != null)
+                    _monitorCamGo.transform.SetParent(_stageRoot.transform, false);
+                _monitorCam = _monitorCamGo.AddComponent<Camera>();
+                _monitorCam.enabled = false; // driven explicitly via Render()
+                _monitorCam.clearFlags = CameraClearFlags.SolidColor;
+                _monitorCam.nearClipPlane = 0.15f;
+                _monitorCam.farClipPlane = 180f;
+                _monitorCam.allowHDR = true;
+                _monitorCam.allowMSAA = false;
+            }
+        }
+
+        Texture2D EnsureDarkScreenTex()
+        {
+            if (_darkScreenTex != null) return _darkScreenTex;
+            _darkScreenTex = new Texture2D(2, 2, TextureFormat.RGBA32, false)
+            {
+                name = "CGSS_DarkMonitor",
+                wrapMode = TextureWrapMode.Clamp,
+            };
+            var px = new Color32(8, 8, 10, 255);
+            _darkScreenTex.SetPixels32(new[] { px, px, px, px });
+            _darkScreenTex.Apply(false, true);
+            return _darkScreenTex;
+        }
+
+        void ClearMonitorCamera()
+        {
+            _monitorCamActive = false;
+            if (_monitorCam != null) _monitorCam.targetTexture = null;
+            if (_monitorCamGo != null) UnityEngine.Object.Destroy(_monitorCamGo);
+            _monitorCamGo = null;
+            _monitorCam = null;
+            if (_monitorCamRt != null)
+            {
+                _monitorCamRt.Release();
+                UnityEngine.Object.Destroy(_monitorCamRt);
+                _monitorCamRt = null;
+            }
+        }
+
         public void Detach()
         {
             ClearMonitorsAndQuads();
+            ClearMonitorCamera();
             ClearFallbackJacketQuad();
             ClearCyalume();
             _availableClips.Clear();
@@ -261,6 +408,7 @@ namespace CGSSViewer.App
             _manualClip = null;
             _jacketTexture = null;
             _timeline = null;
+            _stageInfo = default;
             _stageRoot = null;
             _attached = false;
             _status = "live effects: detached";
@@ -271,6 +419,11 @@ namespace CGSSViewer.App
             if (_disposed) return;
             _disposed = true;
             Detach();
+            if (_darkScreenTex != null)
+            {
+                UnityEngine.Object.Destroy(_darkScreenTex);
+                _darkScreenTex = null;
+            }
             _uvCache.Clear();
             _jackets.Clear();
             _songs = null;
@@ -435,12 +588,17 @@ namespace CGSSViewer.App
                         instMat = NewScreenMaterial(fallbackClip != null ? fallbackClip.Texture : staticImg);
                     }
 
+                    bool hasFilter = instMat.HasProperty("_UseFilter") && instMat.GetFloat("_UseFilter") > 0.5f;
+                    float defPower = instMat.HasProperty("_MonitorColorPower") ? instMat.GetFloat("_MonitorColorPower") : 1f;
+
                     var slot = new MonitorSlot
                     {
                         Renderer = screen,
                         OriginalMaterial = origMat,
                         InstanceMaterial = instMat,
                         WasEnabled = screen.enabled,
+                        HasLedFilter = hasFilter,
+                        DefaultColorPower = defPower,
                         Channel = channel,
                         StaticClip = fallbackClip,
                         StaticImage = staticImg,
@@ -495,12 +653,13 @@ namespace CGSSViewer.App
 
         UvClip ResolveDispClip(int dispId)
         {
-            // In CGSS Cutt monitorControlList, dispID is 1-based into uvmovie00..uvmovie15
+            // In CGSS Cutt monitorControlList:
+            //   dispID <= 0 : live MonitorCamera / dark screen (never uvmovie00!)
+            //   dispID 1..16: 1-based index into uvmovie00..uvmovie15
+            if (dispId <= 0) return null;
             int idx = dispId - 1;
             if (idx >= 0 && idx < _songUvSlots.Length && _songUvSlots[idx] != null)
                 return _songUvSlots[idx];
-            if (dispId >= 0 && dispId < _songUvSlots.Length && _songUvSlots[dispId] != null)
-                return _songUvSlots[dispId];
             return null;
         }
 
@@ -522,14 +681,40 @@ namespace CGSSViewer.App
             float sampleTime = time;
 
             if (_manualClip == null && _timeline != null &&
-                _timeline.EvaluateMonitor(slot.Channel, time, out var key, out float localTime))
+                _timeline.EvaluateMonitor(slot.Channel, time, out var key, out _))
             {
+                if (slot.HasLedFilter && slot.InstanceMaterial.HasProperty("_MonitorColorPower"))
+                {
+                    float cp = key.ColorPower > 0.001f ? key.ColorPower : slot.DefaultColorPower;
+                    slot.InstanceMaterial.SetFloat("_MonitorColorPower", cp);
+                }
+
+                if (key.DispId <= 0)
+                {
+                    slot.ShowingMonitorCam = true;
+                    slot.ActiveClip = null;
+                    slot.LastFrame = -1;
+                    Texture camTex = (_monitorCamActive && _monitorCamRt != null)
+                        ? (Texture)_monitorCamRt
+                        : EnsureDarkScreenTex();
+                    if (slot.InstanceMaterial.mainTexture != camTex)
+                        slot.InstanceMaterial.mainTexture = camTex;
+                    slot.InstanceMaterial.mainTextureScale = Vector2.one;
+                    slot.InstanceMaterial.mainTextureOffset = Vector2.zero;
+                    return;
+                }
+
+                slot.ShowingMonitorCam = false;
                 var fromDisp = ResolveDispClip(key.DispId);
                 if (fromDisp != null)
                 {
                     clip = fromDisp;
-                    sampleTime = localTime;
+                    _timeline.EvaluateMonitor(slot.Channel, time, fromDisp.Fps, out _, out sampleTime);
                 }
+            }
+            else
+            {
+                slot.ShowingMonitorCam = false;
             }
 
             if (clip != null)
@@ -580,9 +765,12 @@ namespace CGSSViewer.App
             int row = localFrame / columns;
             float cellW = 1f / columns;
             float cellH = 1f / rows;
+            float halfU = wantedSheet != null && wantedSheet.width > 0 ? 0.5f / wantedSheet.width : 0f;
+            float halfV = wantedSheet != null && wantedSheet.height > 0 ? 0.5f / wantedSheet.height : 0f;
 
-            mat.mainTextureScale = new Vector2(cellW, cellH);
-            mat.mainTextureOffset = new Vector2(column * cellW, 1f - (row + 1) * cellH);
+            // UVMovieResourceFrameAnim packs atlas cells bottom-to-top (row 0 at V=0) with 0.5-texel border inset.
+            mat.mainTextureScale = new Vector2(Mathf.Max(0f, cellW - 2f * halfU), Mathf.Max(0f, cellH - 2f * halfV));
+            mat.mainTextureOffset = new Vector2(column * cellW + halfU, row * cellH + halfV);
         }
 
         void ClearMonitorsAndQuads()
@@ -635,9 +823,29 @@ namespace CGSSViewer.App
             return result;
         }
 
-        static string ClassifyMonitorChannel(Renderer renderer)
+        string ClassifyMonitorChannel(Renderer renderer)
         {
             string matName = renderer.sharedMaterial != null ? renderer.sharedMaterial.name : "";
+            if (_stageInfo.MovieMaterialTypes != null && !string.IsNullOrEmpty(matName))
+            {
+                string cleanMat = matName;
+                if (cleanMat.EndsWith(" (Instance)", StringComparison.Ordinal))
+                    cleanMat = cleanMat.Substring(0, cleanMat.Length - 11);
+                if (_stageInfo.MovieMaterialTypes.TryGetValue(cleanMat, out int mType))
+                {
+                    switch (mType)
+                    {
+                        case 0: return "MonitorA";
+                        case 1: return "MonitorB";
+                        case 2: return "MonitorC";
+                        case 3:
+                            return (_timeline != null && _timeline.MonitorTracks.ContainsKey("MonitorD"))
+                                ? "MonitorD"
+                                : "MonitorA";
+                    }
+                }
+            }
+
             string combined = (renderer.gameObject.name + " " + matName).ToLowerInvariant();
             if (combined.Contains("movie_c") || combined.Contains("monitor_c") || combined.Contains("monitorc"))
                 return "MonitorC";

@@ -60,6 +60,7 @@ Shader "CGSS/Opaque"
             CGPROGRAM
             #pragma vertex vert
             #pragma fragment frag
+            #pragma multi_compile_fog
             #include "UnityCG.cginc"
             #include "Lighting.cginc"
 
@@ -77,6 +78,7 @@ Shader "CGSS/Opaque"
                 float2 uv : TEXCOORD0;
                 float3 worldNormal : TEXCOORD1;
                 float2 viewNormalXY : TEXCOORD2;
+                UNITY_FOG_COORDS(3)
             };
 
             sampler2D _MainTex;
@@ -114,6 +116,8 @@ Shader "CGSS/Opaque"
             half _GlobalSpecRate;
             half _GlobalRimRate;
             half _GlobalRimShadowRate;
+            float4 _CGSSGlobalLightDir;
+            float4 _CGSSGlobalLightRates; // x=rimRate, y=rimShadowRate, z=rimSpecRate, w=activeFlag
 
             v2f vert(appdata v)
             {
@@ -132,6 +136,7 @@ Shader "CGSS/Opaque"
 
                 o.worldNormal = worldN;
                 o.viewNormalXY = mul((float3x3)UNITY_MATRIX_V, worldN).xy;
+                UNITY_TRANSFER_FOG(o, o.pos);
                 return o;
             }
 
@@ -145,15 +150,17 @@ Shader "CGSS/Opaque"
                 half keyLum = any(_WorldSpaceLightPos0.xyz)
                     ? max(_LightColor0.r, max(_LightColor0.g, _LightColor0.b))
                     : 1.0;
-                half userExposure = any(_WorldSpaceLightPos0.xyz)
+                // In Live MV (when Cutt GlobalLight is active), exposure comes strictly from _CharaColor
+                half userExposure = (_CGSSGlobalLightRates.w < 0.5 && any(_WorldSpaceLightPos0.xyz))
                     ? clamp(1.0 + (keyLum - 1.0) * 0.35, 0.55, 1.35)
                     : 1.0;
 
                 // CharaDefault (SD) / CharaMayuRich / CharaUnlit: pure unlit diffuse * _CharaColor
                 if (_IsRich < 0.5)
                 {
-                    half3 sdRgb = mainSample.rgb * _CharaColor.rgb * userExposure;
-                    return fixed4(saturate(sdRgb), 1.0);
+                    half4 sdCol = half4(saturate(mainSample.rgb * _CharaColor.rgb * userExposure), 1.0);
+                    UNITY_APPLY_FOG(i.fogCoord, sdCol);
+                    return sdCol;
                 }
 
                 float3 worldN = normalize(i.worldNormal);
@@ -173,11 +180,13 @@ Shader "CGSS/Opaque"
                 float3 rimTint = lerp(specTex, _RimColor.rgb, _RimSpecRate);
                 float3 rimTerm = rimFactor * rimTint;
 
-                // 2. Rim-normal-adjusted light dot product (Cutt GlobalLight default elevation -75 deg)
+                // 2. Rim-normal-adjusted light dot product (Cutt GlobalLight overrides default when active)
                 float3 adjN = normalize(worldN + viewAxis * _RimNormalAdjust);
-                float3 lightDir = any(_WorldSpaceLightPos0.xyz)
-                    ? normalize(_WorldSpaceLightPos0.xyz)
-                    : normalize(float3(0.0, 0.9659, 0.2588));
+                float3 lightDir = _CGSSGlobalLightRates.w > 0.5
+                    ? normalize(_CGSSGlobalLightDir.xyz)
+                    : (any(_WorldSpaceLightPos0.xyz)
+                        ? normalize(_WorldSpaceLightPos0.xyz)
+                        : normalize(float3(0.0, 0.9659, 0.2588)));
                 float ndl = max(dot(lightDir, adjN), 0.0);
 
                 // 3. Metallic / SphereMap Environment reflection (_GlobalEnvTex, masked by _ControlMap.g)
@@ -191,17 +200,22 @@ Shader "CGSS/Opaque"
                 half3 afterEnv = lerp(mainSample.rgb, envTex * mainSample.rgb * _EnvBias, envWeight);
 
                 // 4. Specular highlight (_SpecTex * _SpecColor, masked by _ControlMap.r)
+                half effSpecRate = _CGSSGlobalLightRates.w > 0.5 ? _CGSSGlobalLightRates.z : _GlobalSpecRate;
                 float specWeight = (_bSpecular < 0.5 && _HasControlMap > 0.5)
-                    ? saturate(pow(max(ndl, 1e-5), max(1.0, _SpecPower)) * _SpecRate * ctrl.r * _GlobalSpecRate)
+                    ? saturate(pow(max(ndl, 1e-5), max(1.0, _SpecPower)) * _SpecRate * ctrl.r * effSpecRate)
                     : 0.0;
                 half3 afterSpec = lerp(afterEnv, specTex * _SpecColor.rgb, specWeight);
 
                 // 5. Final combine with RimShadow & _CharaColor
-                float rimShadow = saturate(ndl + _RimShadow + _GlobalRimShadowRate);
-                half3 finalRgb = afterSpec + rimTerm * rimShadow * _RimColorMulti.rgb * _GlobalRimRate;
+                half effRimRate = _CGSSGlobalLightRates.w > 0.5 ? _CGSSGlobalLightRates.x : _GlobalRimRate;
+                half effRimShadow = _CGSSGlobalLightRates.w > 0.5 ? _CGSSGlobalLightRates.y : _GlobalRimShadowRate;
+                float rimShadow = saturate(ndl + _RimShadow + effRimShadow);
+                half3 finalRgb = afterSpec + rimTerm * rimShadow * _RimColorMulti.rgb * effRimRate;
                 finalRgb = finalRgb * _CharaColor.rgb * userExposure;
 
-                return fixed4(saturate(finalRgb), 1.0);
+                half4 outCol = half4(saturate(finalRgb), 1.0);
+                UNITY_APPLY_FOG(i.fogCoord, outCol);
+                return outCol;
             }
             ENDCG
         }
@@ -217,6 +231,7 @@ Shader "CGSS/Opaque"
             CGPROGRAM
             #pragma vertex vertOutline
             #pragma fragment fragOutline
+            #pragma multi_compile_fog
             #include "UnityCG.cginc"
 
             struct appdata
@@ -231,6 +246,7 @@ Shader "CGSS/Opaque"
             {
                 float4 pos : SV_POSITION;
                 float2 uv : TEXCOORD0;
+                UNITY_FOG_COORDS(1)
             };
 
             sampler2D _MainTex;
@@ -279,6 +295,7 @@ Shader "CGSS/Opaque"
                 #endif
 
                 o.pos = clipPos;
+                UNITY_TRANSFER_FOG(o, o.pos);
                 return o;
             }
 
@@ -292,7 +309,9 @@ Shader "CGSS/Opaque"
 
                 // Exact Hidden/CharaOutline ink formula: _OutlineTex * (_CharaColor * _outlineParam.y)
                 half3 ink = sampleTex.rgb * (_CharaColor.rgb * _OutlineDarkness);
-                return fixed4(saturate(ink), 1.0);
+                half4 outCol = half4(saturate(ink), 1.0);
+                UNITY_APPLY_FOG(i.fogCoord, outCol);
+                return outCol;
             }
             ENDCG
         }

@@ -31,6 +31,7 @@ Shader "CGSS/StageSplitAlpha"
             CGPROGRAM
             #pragma vertex vert
             #pragma fragment frag
+            #pragma multi_compile_fog
             #include "UnityCG.cginc"
 
             struct appdata
@@ -48,6 +49,7 @@ Shader "CGSS/StageSplitAlpha"
                 float2 uvAlpha : TEXCOORD1;
                 float2 viewNormalXY : TEXCOORD2;
                 fixed4 vcolor : COLOR;
+                UNITY_FOG_COORDS(3)
             };
 
             sampler2D _MainTex;
@@ -77,6 +79,7 @@ Shader "CGSS/StageSplitAlpha"
                 o.viewNormalXY = vnLen > 1e-4 ? (viewN.xy / vnLen) : float2(0.0, 0.0);
 
                 o.vcolor = v.color;
+                UNITY_TRANSFER_FOG(o, o.pos);
                 return o;
             }
 
@@ -96,7 +99,9 @@ Shader "CGSS/StageSplitAlpha"
 
                 half3 amb = lerp(half3(1.0, 1.0, 1.0), _AmbientColor.rgb, _UseAmbient);
                 rgb = rgb * i.vcolor.rgb * _Color.rgb * amb;
-                return fixed4(saturate(rgb), saturate(a));
+                half4 outCol = half4(max(rgb, 0.0), saturate(a));
+                UNITY_APPLY_FOG(i.fogCoord, outCol);
+                return outCol;
             }
             ENDCG
         }

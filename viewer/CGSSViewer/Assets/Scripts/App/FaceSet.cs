@@ -76,6 +76,8 @@ namespace CGSSViewer.App
 
         public int Count => _clips.Count;
 
+        public bool HasClip(string key) => !string.IsNullOrEmpty(key) && _clips.ContainsKey(key);
+
         /// <summary>
         /// The expressions the viewer offers, each a clip triple. face00 is the
         /// head's own set of eye and mouth shapes; the numbered sets (01, 02,

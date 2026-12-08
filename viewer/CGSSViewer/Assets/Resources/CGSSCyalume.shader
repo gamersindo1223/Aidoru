@@ -18,6 +18,7 @@ Shader "CGSS/Cyalume"
             CGPROGRAM
             #pragma vertex vert
             #pragma fragment frag
+            #pragma multi_compile_fog
             #include "UnityCG.cginc"
 
             struct appdata
@@ -33,6 +34,7 @@ Shader "CGSS/Cyalume"
                 float2 uv : TEXCOORD0;
                 fixed4 vcolor : COLOR;
                 float3 worldPos : TEXCOORD1;
+                UNITY_FOG_COORDS(2)
             };
 
             sampler2D _MainTex;
@@ -46,6 +48,7 @@ Shader "CGSS/Cyalume"
                 o.uv = TRANSFORM_TEX(v.uv, _MainTex);
                 o.vcolor = v.color;
                 o.worldPos = mul(unity_ObjectToWorld, v.vertex).xyz;
+                UNITY_TRANSFER_FOG(o, o.pos);
                 return o;
             }
 
@@ -69,7 +72,9 @@ Shader "CGSS/Cyalume"
                     discard;
 
                 half3 rgb = tex * i.vcolor.rgb * _Color.rgb;
-                return fixed4(rgb, 0.1);
+                half4 outCol = half4(rgb, 0.1);
+                UNITY_APPLY_FOG_COLOR(i.fogCoord, outCol, fixed4(0, 0, 0, 0));
+                return outCol;
             }
             ENDCG
         }

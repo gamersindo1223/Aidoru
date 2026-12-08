@@ -142,6 +142,142 @@ namespace CGSSViewer.App
             public CurvePoint[] Curve;
             public Color Color;
             public float Power;
+            public int Flags;
+        }
+
+        public struct Color1TrackEntry
+        {
+            public string Name;
+            public int PrimaryFlags;
+            public List<Color1Key> Keys;
+        }
+
+        public struct BillboardEntry
+        {
+            public string ObjectName;
+            public int BillboardType; // 0 = LockYAxis, 1 = LockZAxis, 2 = Free
+        }
+
+        public struct ObjectKey
+        {
+            public int Frame;
+            public int InterpolateType;
+            public int EasingType;
+            public CurvePoint[] Curve;
+            public Vector3 Position;
+            public Vector3 Rotate;
+            public Vector3 Scale;
+            public bool RenderEnable;
+            public bool ColorEnable;
+            public Color Color;
+        }
+
+        public struct AnimKey
+        {
+            public int Frame;
+            public int AnimationId;
+            public int WrapMode;
+            public float Speed;
+            public float OffsetTime;
+        }
+
+        public struct EnvKey
+        {
+            public int Frame;
+            public bool Mirror;
+            public float MirrorReflectionRate;
+        }
+
+        public struct GlobalLightKey
+        {
+            public int Frame;
+            public int InterpolateType;
+            public int EasingType;
+            public CurvePoint[] Curve;
+            public Vector3 LightDir;
+            public float GlobalRimRate;
+            public float GlobalRimShadowRate;
+            public float GlobalRimSpecularRate;
+            public bool CameraFollow;
+        }
+
+        public struct GlobalFogKey
+        {
+            public int Frame;
+            public int InterpolateType;
+            public int EasingType;
+            public CurvePoint[] Curve;
+            public bool IsDistance;
+            public int FogMode; // 0 = Exp/Exp2, 1 = Linear
+            public Color Color;
+            public float ExpDensity;
+            public float Start;
+            public float End;
+        }
+
+        public struct PostEffectKey
+        {
+            public int Frame;
+            public int InterpolateType;
+            public int EasingType;
+            public CurvePoint[] Curve;
+            public float Threshold;
+            public float Intensity;
+            public float BloomWeight;
+        }
+
+        public struct PostFilmKey
+        {
+            public int Frame;
+            public int InterpolateType;
+            public int EasingType;
+            public CurvePoint[] Curve;
+            public int FilmMode;
+            public int ColorType;
+            public float FilmPower;
+            public Vector2 FilmOffset;
+            public Color Color0;
+            public Color Color1;
+            public Color Color2;
+            public Color Color3;
+            public bool InverseVignette;
+        }
+
+        public struct MonitorCamPosKey
+        {
+            public PosKey Pos;
+            public bool Enable;
+            public float Fov;
+            public float Roll;
+        }
+
+        public struct FacialEyeKey
+        {
+            public int Frame;
+            public int EyeL;
+            public int EyeR;
+            public bool IsNop;
+            public bool IsBlink;
+        }
+
+        public struct FacialMouthKey
+        {
+            public int Frame;
+            public int Mouth;
+            public bool IsNop;
+        }
+
+        public struct FacialFaceKey
+        {
+            public int Frame;
+            public int FaceFlag;
+        }
+
+        public struct LipSyncKey
+        {
+            public int Frame;
+            public int CharacterMask;
+            public int Vowel; // 0..4=a,i,u,e,o; >=5=closed
         }
 
         public struct Color2Key
@@ -161,6 +297,9 @@ namespace CGSSViewer.App
             public bool IsRoundCyalume;
             public bool HasCyalumeController;
             public List<string> StageObjectNames;
+            public List<string> AnimationObjectNames;
+            public List<BillboardEntry> Billboards;
+            public Dictionary<string, int> MovieMaterialTypes;
         }
 
         public struct MonitorKey
@@ -237,14 +376,37 @@ namespace CGSSViewer.App
         public readonly List<RollKey> RollKeys = new List<RollKey>();
         public readonly Dictionary<string, List<Color1Key>> Color1Tracks =
             new Dictionary<string, List<Color1Key>>(StringComparer.OrdinalIgnoreCase);
+        public readonly List<Color1TrackEntry> AllColor1Tracks = new List<Color1TrackEntry>();
         public readonly Dictionary<string, List<Color2Key>> Color2Tracks =
             new Dictionary<string, List<Color2Key>>(StringComparer.OrdinalIgnoreCase);
         public readonly Dictionary<string, List<MonitorKey>> MonitorTracks =
             new Dictionary<string, List<MonitorKey>>(StringComparer.OrdinalIgnoreCase);
+        public readonly List<MonitorCamPosKey> MonitorCamPosKeys = new List<MonitorCamPosKey>();
+        public readonly List<LookAtKey> MonitorCamLookAtKeys = new List<LookAtKey>();
+        public readonly Dictionary<string, List<ObjectKey>> ObjectTracks =
+            new Dictionary<string, List<ObjectKey>>(StringComparer.OrdinalIgnoreCase);
+        public readonly Dictionary<string, List<AnimKey>> AnimTracks =
+            new Dictionary<string, List<AnimKey>>(StringComparer.OrdinalIgnoreCase);
+        public readonly List<EnvKey> EnvironmentKeys = new List<EnvKey>();
+        public readonly List<GlobalLightKey> GlobalLightKeys = new List<GlobalLightKey>();
+        public readonly List<GlobalFogKey> GlobalFogKeys = new List<GlobalFogKey>();
+        public readonly List<PostEffectKey> PostEffectKeys = new List<PostEffectKey>();
+        public readonly List<PostFilmKey> PostFilm1Keys = new List<PostFilmKey>();
+        public readonly List<PostFilmKey> PostFilm2Keys = new List<PostFilmKey>();
+        public readonly List<FacialEyeKey> CenterEyeKeys = new List<FacialEyeKey>();
+        public readonly List<FacialMouthKey> CenterMouthKeys = new List<FacialMouthKey>();
+        public readonly List<FacialFaceKey> CenterFaceKeys = new List<FacialFaceKey>();
+        public readonly List<LipSyncKey> LipSyncKeys = new List<LipSyncKey>();
 
         public bool HasCamera => PosKeys.Count > 0 && LookAtKeys.Count > 0;
-        public bool HasLighting => Color1Tracks.Count > 0 || Color2Tracks.Count > 0;
-        public bool HasMonitors => MonitorTracks.Count > 0;
+        public bool HasMonitorCamera => MonitorCamPosKeys.Count > 0 && MonitorCamLookAtKeys.Count > 0;
+        public bool HasLighting =>
+            Color1Tracks.Count > 0 || Color2Tracks.Count > 0 || AllColor1Tracks.Count > 0 ||
+            ObjectTracks.Count > 0 || AnimTracks.Count > 0 || EnvironmentKeys.Count > 0 ||
+            GlobalLightKeys.Count > 0 || GlobalFogKeys.Count > 0 ||
+            PostEffectKeys.Count > 0 || PostFilm1Keys.Count > 0 || PostFilm2Keys.Count > 0;
+        public bool HasMonitors => MonitorTracks.Count > 0 || HasMonitorCamera;
+        public bool HasFacial => CenterEyeKeys.Count > 0 || CenterMouthKeys.Count > 0 || LipSyncKeys.Count > 0;
 
         // Cached bone lookup per dancer root so 60fps evaluation allocates nothing.
         readonly Dictionary<Transform, DancerBones> _boneCache = new Dictionary<Transform, DancerBones>();
@@ -259,6 +421,9 @@ namespace CGSSViewer.App
             public Transform WristR;
             public Transform HandAttachL;
             public Transform HandAttachR;
+            public float ConstFaceHeight;
+            public float ConstChestHeight;
+            public float ConstWaistHeight;
         }
 
         public void ClearBoneCache() => _boneCache.Clear();
@@ -295,18 +460,24 @@ namespace CGSSViewer.App
                 return false;
 
             float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            EvalColor1Keys(keys, frame, out color, out power);
+            return true;
+        }
+
+        static void EvalColor1Keys(List<Color1Key> keys, float frame, out Color color, out float power)
+        {
             if (keys.Count == 1 || frame <= keys[0].Frame)
             {
                 color = keys[0].Color;
                 power = keys[0].Power;
-                return true;
+                return;
             }
             int last = keys.Count - 1;
             if (frame >= keys[last].Frame)
             {
                 color = keys[last].Color;
                 power = keys[last].Power;
-                return true;
+                return;
             }
 
             int idx = FindSegment(keys, frame, k => k.Frame);
@@ -316,12 +487,69 @@ namespace CGSSViewer.App
             {
                 color = a.Color;
                 power = a.Power;
-                return true;
+                return;
             }
             float t = EvalRatio(frame, a.Frame, b.Frame, b.InterpolateType, b.EasingType, b.Curve);
             color = Color.LerpUnclamped(a.Color, b.Color, t);
             power = Mathf.LerpUnclamped(a.Power, b.Power, t);
+        }
+
+        public bool EvaluateCharaLighting(int slotIndex, float timeSeconds, out Color charaTint)
+        {
+            charaTint = Color.white;
+            if (AllColor1Tracks.Count == 0 && Color1Tracks.Count == 0) return false;
+
+            int clampedSlot = Mathf.Clamp(slotIndex, 0, 4);
+            int slotBit = 1 << clampedSlot;
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+
+            // Note: FollowSpotColor drives FollowSpotLightController (floor spotlight circle decal),
+            // whereas _CharaColor on character materials comes strictly from CharaColor / CharaCenter / CharaOther!
+            List<Color1Key> baseKeys = FindCharaTrackKeys(clampedSlot, slotBit, isSpot: false);
+            if (baseKeys == null) return false;
+
+            EvalColor1Keys(baseKeys, frame, out Color bc, out float bp);
+            float p = Mathf.Max(0f, bp);
+            charaTint = new Color(
+                Mathf.Clamp(bc.r * p, 0f, 1.15f),
+                Mathf.Clamp(bc.g * p, 0f, 1.15f),
+                Mathf.Clamp(bc.b * p, 0f, 1.15f),
+                1f);
             return true;
+        }
+
+        List<Color1Key> FindCharaTrackKeys(int slotIndex, int slotBit, bool isSpot)
+        {
+            List<Color1Key> outerFallback = null;
+            for (int i = 0; i < AllColor1Tracks.Count; i++)
+            {
+                var tr = AllColor1Tracks[i];
+                if (tr.Keys == null || tr.Keys.Count == 0 || string.IsNullOrEmpty(tr.Name)) continue;
+
+                bool nameMatch;
+                if (!isSpot)
+                {
+                    nameMatch =
+                        tr.Name.Equals("CharaColor", StringComparison.OrdinalIgnoreCase) ||
+                        tr.Name.Equals("CharaColorRich", StringComparison.OrdinalIgnoreCase) ||
+                        (slotIndex == 0 && tr.Name.Equals("CharaCenter", StringComparison.OrdinalIgnoreCase)) ||
+                        (slotIndex > 0 && tr.Name.Equals("CharaOther", StringComparison.OrdinalIgnoreCase));
+                }
+                else
+                {
+                    nameMatch =
+                        tr.Name.Equals("FollowSpotColor", StringComparison.OrdinalIgnoreCase) ||
+                        (slotIndex == 0 && tr.Name.Equals("FollowSpotCenter", StringComparison.OrdinalIgnoreCase)) ||
+                        (slotIndex > 0 && tr.Name.Equals("FollowSpotOther", StringComparison.OrdinalIgnoreCase));
+                }
+
+                if (!nameMatch) continue;
+                if (tr.PrimaryFlags == 0 || (tr.PrimaryFlags & slotBit) != 0)
+                    return tr.Keys;
+                if (slotIndex > 0 && (tr.PrimaryFlags & 0x1E) != 0 && outerFallback == null)
+                    outerFallback = tr.Keys;
+            }
+            return outerFallback;
         }
 
         public bool EvaluateColor2(string trackName, float timeSeconds, out Color color1, out Color color2, out float power)
@@ -367,6 +595,9 @@ namespace CGSSViewer.App
         }
 
         public bool EvaluateMonitor(string trackName, float timeSeconds, out MonitorKey activeKey, out float clipTimeSeconds)
+            => EvaluateMonitor(trackName, timeSeconds, 30f, out activeKey, out clipTimeSeconds);
+
+        public bool EvaluateMonitor(string trackName, float timeSeconds, float clipFps, out MonitorKey activeKey, out float clipTimeSeconds)
         {
             activeKey = default;
             clipTimeSeconds = timeSeconds;
@@ -382,8 +613,400 @@ namespace CGSSViewer.App
             }
             activeKey = chosen;
             float speed = Mathf.Max(0f, chosen.Speed);
-            float localFrames = Mathf.Max(0f, (frame - chosen.Frame) * speed + chosen.PlayStartOffsetFrame);
-            clipTimeSeconds = localFrames / TargetFps;
+            float elapsedSec = Mathf.Max(0f, (frame - chosen.Frame) / TargetFps) * speed;
+            float offsetSec = clipFps > 0.01f ? Mathf.Max(0f, chosen.PlayStartOffsetFrame / clipFps) : 0f;
+            clipTimeSeconds = elapsedSec + offsetSec;
+            return true;
+        }
+
+        public bool EvaluateMonitorCamera(float timeSeconds, IReadOnlyList<Transform> dancers, Transform rigRoot,
+                                          out bool enabled, out Vector3 position, out Quaternion rotation, out float fov)
+        {
+            enabled = false;
+            position = Vector3.zero;
+            rotation = Quaternion.identity;
+            fov = 20f;
+            if (!HasMonitorCamera) return false;
+
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            float roll;
+            if (MonitorCamPosKeys.Count == 1 || frame <= MonitorCamPosKeys[0].Pos.Frame)
+            {
+                var k0 = MonitorCamPosKeys[0];
+                enabled = k0.Enable;
+                if (!enabled) return true;
+                position = ResolvePosKey(k0.Pos, dancers, rigRoot);
+                fov = Mathf.Clamp(k0.Fov, 4f, 90f);
+                roll = k0.Roll;
+            }
+            else
+            {
+                int last = MonitorCamPosKeys.Count - 1;
+                if (frame >= MonitorCamPosKeys[last].Pos.Frame)
+                {
+                    var kl = MonitorCamPosKeys[last];
+                    enabled = kl.Enable;
+                    if (!enabled) return true;
+                    position = ResolvePosKey(kl.Pos, dancers, rigRoot);
+                    fov = Mathf.Clamp(kl.Fov, 4f, 90f);
+                    roll = kl.Roll;
+                }
+                else
+                {
+                    int idx = FindSegment(MonitorCamPosKeys, frame, k => k.Pos.Frame);
+                    var a = MonitorCamPosKeys[idx];
+                    var b = MonitorCamPosKeys[idx + 1];
+                    enabled = a.Enable;
+                    if (!enabled) return true;
+                    if (b.Pos.InterpolateType == 0 || b.Pos.Frame <= a.Pos.Frame)
+                    {
+                        position = ResolvePosKey(a.Pos, dancers, rigRoot);
+                        fov = Mathf.Clamp(a.Fov, 4f, 90f);
+                        roll = a.Roll;
+                    }
+                    else
+                    {
+                        float t = EvalRatio(frame, a.Pos.Frame, b.Pos.Frame, b.Pos.InterpolateType, b.Pos.EasingType, b.Pos.Curve);
+                        Vector3 pa = ResolvePosKey(a.Pos, dancers, rigRoot);
+                        Vector3 pb = ResolvePosKey(b.Pos, dancers, rigRoot);
+                        position = (b.Pos.InterpolateType == 3 && b.Pos.BezierPoints != null && b.Pos.BezierPoints.Length >= 2)
+                            ? EvalBezierSegment(pa, pb, b.Pos.BezierPoints, t)
+                            : Vector3.LerpUnclamped(pa, pb, t);
+                        fov = Mathf.Clamp(Mathf.LerpUnclamped(a.Fov, b.Fov, t), 4f, 90f);
+                        roll = Mathf.LerpUnclamped(a.Roll, b.Roll, t);
+                    }
+                }
+            }
+
+            Vector3 look;
+            if (MonitorCamLookAtKeys.Count == 1 || frame <= MonitorCamLookAtKeys[0].Frame)
+            {
+                look = ResolveLookAtKey(MonitorCamLookAtKeys[0], position, dancers, rigRoot);
+            }
+            else
+            {
+                int lastL = MonitorCamLookAtKeys.Count - 1;
+                if (frame >= MonitorCamLookAtKeys[lastL].Frame)
+                {
+                    look = ResolveLookAtKey(MonitorCamLookAtKeys[lastL], position, dancers, rigRoot);
+                }
+                else
+                {
+                    int idxL = FindSegment(MonitorCamLookAtKeys, frame, k => k.Frame);
+                    var la = MonitorCamLookAtKeys[idxL];
+                    var lb = MonitorCamLookAtKeys[idxL + 1];
+                    if (lb.InterpolateType == 0 || lb.Frame <= la.Frame)
+                    {
+                        look = ResolveLookAtKey(la, position, dancers, rigRoot);
+                    }
+                    else
+                    {
+                        float tL = EvalRatio(frame, la.Frame, lb.Frame, lb.InterpolateType, lb.EasingType, lb.Curve);
+                        Vector3 pLa = ResolveLookAtKey(la, position, dancers, rigRoot);
+                        Vector3 pLb = ResolveLookAtKey(lb, position, dancers, rigRoot);
+                        look = (lb.InterpolateType == 3 && lb.BezierPoints != null && lb.BezierPoints.Length >= 2)
+                            ? EvalBezierSegment(pLa, pLb, lb.BezierPoints, tL)
+                            : Vector3.LerpUnclamped(pLa, pLb, tL);
+                    }
+                }
+            }
+
+            Vector3 forward = look - position;
+            if (forward.sqrMagnitude < 1e-6f) forward = Vector3.back;
+            rotation = Quaternion.LookRotation(forward.normalized, Vector3.up);
+            if (Mathf.Abs(roll) > 0.001f)
+                rotation = rotation * Quaternion.Euler(0f, 0f, roll);
+            return true;
+        }
+
+        public bool EvaluateObject(string trackName, float timeSeconds, out ObjectKey result)
+        {
+            result = default;
+            if (!ObjectTracks.TryGetValue(trackName, out var keys) || keys == null || keys.Count == 0)
+                return false;
+
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            if (keys.Count == 1 || frame <= keys[0].Frame) { result = keys[0]; return true; }
+            int last = keys.Count - 1;
+            if (frame >= keys[last].Frame) { result = keys[last]; return true; }
+
+            int idx = FindSegment(keys, frame, k => k.Frame);
+            var a = keys[idx];
+            var b = keys[idx + 1];
+            if (b.InterpolateType == 0 || b.Frame <= a.Frame) { result = a; return true; }
+
+            float t = EvalRatio(frame, a.Frame, b.Frame, b.InterpolateType, b.EasingType, b.Curve);
+            result = a;
+            result.Position = Vector3.LerpUnclamped(a.Position, b.Position, t);
+            result.Rotate = Vector3.LerpUnclamped(a.Rotate, b.Rotate, t);
+            result.Scale = Vector3.LerpUnclamped(a.Scale, b.Scale, t);
+            result.Color = Color.LerpUnclamped(a.Color, b.Color, t);
+            return true;
+        }
+
+        public bool EvaluateAnim(string trackName, float timeSeconds, out AnimKey activeKey, out float localTimeSeconds)
+        {
+            activeKey = default;
+            localTimeSeconds = timeSeconds;
+            if (!AnimTracks.TryGetValue(trackName, out var keys) || keys == null || keys.Count == 0)
+                return false;
+
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            AnimKey chosen = keys[0];
+            for (int i = 0; i < keys.Count; i++)
+            {
+                if (keys[i].Frame <= frame) chosen = keys[i];
+                else break;
+            }
+            activeKey = chosen;
+            localTimeSeconds = Mathf.Max(0f, (frame - chosen.Frame) / TargetFps) * Mathf.Max(0f, chosen.Speed) + chosen.OffsetTime;
+            return true;
+        }
+
+        public bool EvaluateEnvironment(float timeSeconds, out bool mirrorOn, out float mirrorRate)
+        {
+            mirrorOn = false;
+            mirrorRate = 0f;
+            if (EnvironmentKeys.Count == 0) return false;
+
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            EnvKey chosen = EnvironmentKeys[0];
+            for (int i = 0; i < EnvironmentKeys.Count; i++)
+            {
+                if (EnvironmentKeys[i].Frame <= frame) chosen = EnvironmentKeys[i];
+                else break;
+            }
+            mirrorOn = chosen.Mirror;
+            mirrorRate = Mathf.Clamp01(chosen.MirrorReflectionRate);
+            return true;
+        }
+
+        public bool EvaluateGlobalLight(float timeSeconds, Quaternion cameraRot, out Vector3 worldLightDir, out Vector4 rimRates)
+        {
+            worldLightDir = new Vector3(0f, 0.9659f, 0.2588f);
+            rimRates = new Vector4(1f, 0f, 1f, 0f);
+            if (GlobalLightKeys.Count == 0) return false;
+
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            GlobalLightKey cur;
+            if (GlobalLightKeys.Count == 1 || frame <= GlobalLightKeys[0].Frame)
+            {
+                cur = GlobalLightKeys[0];
+            }
+            else
+            {
+                int last = GlobalLightKeys.Count - 1;
+                if (frame >= GlobalLightKeys[last].Frame)
+                {
+                    cur = GlobalLightKeys[last];
+                }
+                else
+                {
+                    int idx = FindSegment(GlobalLightKeys, frame, k => k.Frame);
+                    var a = GlobalLightKeys[idx];
+                    var b = GlobalLightKeys[idx + 1];
+                    if (b.InterpolateType == 0 || b.Frame <= a.Frame)
+                    {
+                        cur = a;
+                    }
+                    else
+                    {
+                        float t = EvalRatio(frame, a.Frame, b.Frame, b.InterpolateType, b.EasingType, b.Curve);
+                        cur = a;
+                        cur.LightDir = Vector3.LerpUnclamped(a.LightDir, b.LightDir, t);
+                        cur.GlobalRimRate = Mathf.LerpUnclamped(a.GlobalRimRate, b.GlobalRimRate, t);
+                        cur.GlobalRimShadowRate = Mathf.LerpUnclamped(a.GlobalRimShadowRate, b.GlobalRimShadowRate, t);
+                        cur.GlobalRimSpecularRate = Mathf.LerpUnclamped(a.GlobalRimSpecularRate, b.GlobalRimSpecularRate, t);
+                    }
+                }
+            }
+
+            // Cutt lightDir (-75, 0, 0) means downward light pitch -75 deg -> vector TO light is +(0, sin 75, cos 75).
+            Vector3 toLight = -(Quaternion.Euler(cur.LightDir) * Vector3.back);
+            if (cur.LightDir.x < 0f)
+                toLight = Quaternion.Euler(-cur.LightDir.x, cur.LightDir.y, cur.LightDir.z) * Vector3.forward;
+            if (cur.CameraFollow)
+            {
+                float camYaw = cameraRot.eulerAngles.y;
+                toLight = Quaternion.Euler(0f, camYaw + 180f, 0f) * toLight;
+            }
+            worldLightDir = toLight.sqrMagnitude > 1e-6f ? toLight.normalized : new Vector3(0f, 0.9659f, 0.2588f);
+            rimRates = new Vector4(
+                Mathf.Max(0f, cur.GlobalRimRate),
+                Mathf.Clamp01(cur.GlobalRimShadowRate),
+                Mathf.Max(0f, cur.GlobalRimSpecularRate),
+                1f);
+            return true;
+        }
+
+        public bool EvaluateGlobalFog(float timeSeconds, out GlobalFogKey result)
+        {
+            result = default;
+            if (GlobalFogKeys.Count == 0) return false;
+
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            if (GlobalFogKeys.Count == 1 || frame <= GlobalFogKeys[0].Frame) { result = GlobalFogKeys[0]; return true; }
+            int last = GlobalFogKeys.Count - 1;
+            if (frame >= GlobalFogKeys[last].Frame) { result = GlobalFogKeys[last]; return true; }
+
+            int idx = FindSegment(GlobalFogKeys, frame, k => k.Frame);
+            var a = GlobalFogKeys[idx];
+            var b = GlobalFogKeys[idx + 1];
+            if (b.InterpolateType == 0 || b.Frame <= a.Frame) { result = a; return true; }
+
+            float t = EvalRatio(frame, a.Frame, b.Frame, b.InterpolateType, b.EasingType, b.Curve);
+            result = a;
+            result.Color = Color.LerpUnclamped(a.Color, b.Color, t);
+            result.ExpDensity = Mathf.LerpUnclamped(a.ExpDensity, b.ExpDensity, t);
+            result.Start = Mathf.LerpUnclamped(a.Start, b.Start, t);
+            result.End = Mathf.LerpUnclamped(a.End, b.End, t);
+            return true;
+        }
+
+        public bool EvaluatePostEffect(float timeSeconds, out float threshold, out float intensity)
+            => EvaluatePostEffect(timeSeconds, out threshold, out intensity, out _);
+
+        public bool EvaluatePostEffect(float timeSeconds, out float threshold, out float intensity, out float bloomWeight)
+        {
+            threshold = 0.75f;
+            intensity = 0f;
+            bloomWeight = 0.2f;
+            if (PostEffectKeys.Count == 0) return false;
+
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            if (PostEffectKeys.Count == 1 || frame <= PostEffectKeys[0].Frame)
+            {
+                threshold = PostEffectKeys[0].Threshold;
+                intensity = PostEffectKeys[0].Intensity;
+                bloomWeight = PostEffectKeys[0].BloomWeight;
+                return true;
+            }
+            int last = PostEffectKeys.Count - 1;
+            if (frame >= PostEffectKeys[last].Frame)
+            {
+                threshold = PostEffectKeys[last].Threshold;
+                intensity = PostEffectKeys[last].Intensity;
+                bloomWeight = PostEffectKeys[last].BloomWeight;
+                return true;
+            }
+
+            int idx = FindSegment(PostEffectKeys, frame, k => k.Frame);
+            var a = PostEffectKeys[idx];
+            var b = PostEffectKeys[idx + 1];
+            if (b.InterpolateType == 0 || b.Frame <= a.Frame)
+            {
+                threshold = a.Threshold;
+                intensity = a.Intensity;
+                bloomWeight = a.BloomWeight;
+                return true;
+            }
+            float t = EvalRatio(frame, a.Frame, b.Frame, b.InterpolateType, b.EasingType, b.Curve);
+            threshold = Mathf.LerpUnclamped(a.Threshold, b.Threshold, t);
+            intensity = Mathf.LerpUnclamped(a.Intensity, b.Intensity, t);
+            bloomWeight = Mathf.LerpUnclamped(a.BloomWeight, b.BloomWeight, t);
+            return true;
+        }
+
+        public bool EvaluatePostFilm(bool secondLayer, float timeSeconds, out PostFilmKey result)
+        {
+            result = default;
+            var keys = secondLayer ? PostFilm2Keys : PostFilm1Keys;
+            if (keys == null || keys.Count == 0) return false;
+
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            if (keys.Count == 1 || frame <= keys[0].Frame) { result = keys[0]; return true; }
+            int last = keys.Count - 1;
+            if (frame >= keys[last].Frame) { result = keys[last].Frame >= 0 ? keys[last] : default; return true; }
+
+            int idx = FindSegment(keys, frame, k => k.Frame);
+            var a = keys[idx];
+            var b = keys[idx + 1];
+            if (b.InterpolateType == 0 || b.Frame <= a.Frame) { result = a; return true; }
+
+            float t = EvalRatio(frame, a.Frame, b.Frame, b.InterpolateType, b.EasingType, b.Curve);
+            result = a;
+            result.FilmPower = Mathf.LerpUnclamped(a.FilmPower, b.FilmPower, t);
+            result.FilmOffset = Vector2.LerpUnclamped(a.FilmOffset, b.FilmOffset, t);
+            result.Color0 = Color.LerpUnclamped(a.Color0, b.Color0, t);
+            result.Color1 = Color.LerpUnclamped(a.Color1, b.Color1, t);
+            result.Color2 = Color.LerpUnclamped(a.Color2, b.Color2, t);
+            result.Color3 = Color.LerpUnclamped(a.Color3, b.Color3, t);
+            return true;
+        }
+
+        public bool EvaluateCenterFacial(float timeSeconds, out int eyeL, out int eyeR, out bool allowBlink,
+                                         out int mouthFlag, out bool hasLipVowel, out int lipVowel, out int faceFlag)
+        {
+            eyeL = -1;
+            eyeR = -1;
+            allowBlink = true;
+            mouthFlag = -1;
+            hasLipVowel = false;
+            lipVowel = 7;
+            faceFlag = 0;
+            if (!HasFacial) return false;
+
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            if (CenterFaceKeys.Count > 0)
+            {
+                FacialFaceKey fk = CenterFaceKeys[0];
+                for (int i = 0; i < CenterFaceKeys.Count; i++)
+                {
+                    if (CenterFaceKeys[i].Frame <= frame) fk = CenterFaceKeys[i];
+                    else break;
+                }
+                faceFlag = fk.FaceFlag;
+            }
+
+            if (CenterEyeKeys.Count > 0)
+            {
+                FacialEyeKey ek = default;
+                bool foundEye = false;
+                for (int i = 0; i < CenterEyeKeys.Count; i++)
+                {
+                    if (CenterEyeKeys[i].Frame > frame) break;
+                    if (!CenterEyeKeys[i].IsNop)
+                    {
+                        ek = CenterEyeKeys[i];
+                        foundEye = true;
+                    }
+                }
+                if (foundEye)
+                {
+                    eyeL = ek.EyeL;
+                    eyeR = ek.EyeR;
+                    allowBlink = ek.IsBlink;
+                }
+            }
+
+            int lastMouthFrame = -1;
+            if (CenterMouthKeys.Count > 0)
+            {
+                for (int i = 0; i < CenterMouthKeys.Count; i++)
+                {
+                    if (CenterMouthKeys[i].Frame > frame) break;
+                    if (!CenterMouthKeys[i].IsNop)
+                    {
+                        mouthFlag = CenterMouthKeys[i].Mouth;
+                        lastMouthFrame = CenterMouthKeys[i].Frame;
+                    }
+                }
+            }
+
+            if (LipSyncKeys.Count > 0)
+            {
+                for (int i = 0; i < LipSyncKeys.Count; i++)
+                {
+                    if (LipSyncKeys[i].Frame > frame) break;
+                    if ((LipSyncKeys[i].CharacterMask & 1) == 0) continue;
+                    if (LipSyncKeys[i].Frame >= lastMouthFrame)
+                    {
+                        lipVowel = LipSyncKeys[i].Vowel;
+                        hasLipVowel = true;
+                    }
+                }
+            }
+
             return true;
         }
 
@@ -606,6 +1229,15 @@ namespace CGSSViewer.App
                         case "Hand_Attach_R": b.HandAttachR ??= t; break;
                     }
                 }
+                b.ConstFaceHeight = b.Head != null
+                    ? Mathf.Clamp(b.Head.position.y - dancerRoot.position.y + 0.08f, 1.28f, 1.66f)
+                    : 1.46f;
+                b.ConstChestHeight = b.Chest != null
+                    ? Mathf.Clamp(b.Chest.position.y - dancerRoot.position.y, 1.05f, 1.45f)
+                    : 1.24f;
+                b.ConstWaistHeight = b.Waist != null
+                    ? Mathf.Clamp(b.Waist.position.y - dancerRoot.position.y, 0.80f, 1.18f)
+                    : 0.98f;
                 _boneCache[dancerRoot] = b;
             }
 
@@ -616,25 +1248,25 @@ namespace CGSSViewer.App
             {
                 case 0: // Face
                 case 11: // AxisLockedFace
-                    return b.Head != null ? b.Head.position + new Vector3(0f, 0.08f, 0f) : new Vector3(baseXz.x, floorY + 1.38f, baseXz.z);
+                    return b.Head != null ? b.Head.position + new Vector3(0f, 0.08f, 0f) : new Vector3(baseXz.x, floorY + b.ConstFaceHeight, baseXz.z);
                 case 1: // Waist
                 case 13: // AxisLockedWaist
-                    return b.Waist != null ? b.Waist.position : new Vector3(baseXz.x, floorY + 0.96f, baseXz.z);
+                    return b.Waist != null ? b.Waist.position : new Vector3(baseXz.x, floorY + b.ConstWaistHeight, baseXz.z);
                 case 2: // LeftHandWrist
                     return b.WristL != null ? b.WristL.position : new Vector3(baseXz.x, floorY + 1.10f, baseXz.z);
                 case 3: // RightHandAttach
                     return b.HandAttachR != null ? b.HandAttachR.position : new Vector3(baseXz.x, floorY + 1.10f, baseXz.z);
                 case 4: // Chest
                 case 12: // AxisLockedChest
-                    return b.Chest != null ? b.Chest.position : new Vector3(baseXz.x, floorY + 1.20f, baseXz.z);
+                    return b.Chest != null ? b.Chest.position : new Vector3(baseXz.x, floorY + b.ConstChestHeight, baseXz.z);
                 case 5: // Foot
                     return new Vector3(baseXz.x, floorY + 0.08f, baseXz.z);
                 case 6: // ConstHeightFace
-                    return new Vector3(baseXz.x, floorY + 1.38f, baseXz.z);
+                    return new Vector3(baseXz.x, floorY + b.ConstFaceHeight, baseXz.z);
                 case 7: // ConstHeightWaist
-                    return new Vector3(baseXz.x, floorY + 0.96f, baseXz.z);
+                    return new Vector3(baseXz.x, floorY + b.ConstWaistHeight, baseXz.z);
                 case 8: // ConstHeightChest
-                    return new Vector3(baseXz.x, floorY + 1.20f, baseXz.z);
+                    return new Vector3(baseXz.x, floorY + b.ConstChestHeight, baseXz.z);
                 case 9: // RightHandWrist
                     return b.WristR != null ? b.WristR.position : new Vector3(baseXz.x, floorY + 1.10f, baseXz.z);
                 case 10: // LeftHandAttach
@@ -691,7 +1323,7 @@ namespace CGSSViewer.App
 
                     var sheet = BuildTimelineFromDict(root);
                     if (sheet == null) continue;
-                    if (!sheet.HasCamera && !sheet.HasLighting && !sheet.HasMonitors) continue;
+                    if (!sheet.HasCamera && !sheet.HasLighting && !sheet.HasMonitors && !sheet.HasFacial) continue;
 
                     merged ??= new CuttTimeline();
                     int camIdx = GetInt(root, "targetCameraIndex", 0);
@@ -711,12 +1343,44 @@ namespace CGSSViewer.App
                     foreach (var kv in sheet.Color1Tracks)
                         if (!merged.Color1Tracks.ContainsKey(kv.Key))
                             merged.Color1Tracks[kv.Key] = kv.Value;
+                    if (sheet.AllColor1Tracks.Count > 0)
+                        merged.AllColor1Tracks.AddRange(sheet.AllColor1Tracks);
                     foreach (var kv in sheet.Color2Tracks)
                         if (!merged.Color2Tracks.ContainsKey(kv.Key))
                             merged.Color2Tracks[kv.Key] = kv.Value;
                     foreach (var kv in sheet.MonitorTracks)
                         if (!merged.MonitorTracks.ContainsKey(kv.Key))
                             merged.MonitorTracks[kv.Key] = kv.Value;
+                    if (merged.MonitorCamPosKeys.Count == 0 && sheet.MonitorCamPosKeys.Count > 0)
+                        merged.MonitorCamPosKeys.AddRange(sheet.MonitorCamPosKeys);
+                    if (merged.MonitorCamLookAtKeys.Count == 0 && sheet.MonitorCamLookAtKeys.Count > 0)
+                        merged.MonitorCamLookAtKeys.AddRange(sheet.MonitorCamLookAtKeys);
+                    foreach (var kv in sheet.ObjectTracks)
+                        if (!merged.ObjectTracks.ContainsKey(kv.Key))
+                            merged.ObjectTracks[kv.Key] = kv.Value;
+                    foreach (var kv in sheet.AnimTracks)
+                        if (!merged.AnimTracks.ContainsKey(kv.Key))
+                            merged.AnimTracks[kv.Key] = kv.Value;
+                    if (merged.EnvironmentKeys.Count == 0 && sheet.EnvironmentKeys.Count > 0)
+                        merged.EnvironmentKeys.AddRange(sheet.EnvironmentKeys);
+                    if (merged.GlobalLightKeys.Count == 0 && sheet.GlobalLightKeys.Count > 0)
+                        merged.GlobalLightKeys.AddRange(sheet.GlobalLightKeys);
+                    if (merged.GlobalFogKeys.Count == 0 && sheet.GlobalFogKeys.Count > 0)
+                        merged.GlobalFogKeys.AddRange(sheet.GlobalFogKeys);
+                    if (merged.PostEffectKeys.Count == 0 && sheet.PostEffectKeys.Count > 0)
+                        merged.PostEffectKeys.AddRange(sheet.PostEffectKeys);
+                    if (merged.PostFilm1Keys.Count == 0 && sheet.PostFilm1Keys.Count > 0)
+                        merged.PostFilm1Keys.AddRange(sheet.PostFilm1Keys);
+                    if (merged.PostFilm2Keys.Count == 0 && sheet.PostFilm2Keys.Count > 0)
+                        merged.PostFilm2Keys.AddRange(sheet.PostFilm2Keys);
+                    if (merged.CenterEyeKeys.Count == 0 && sheet.CenterEyeKeys.Count > 0)
+                        merged.CenterEyeKeys.AddRange(sheet.CenterEyeKeys);
+                    if (merged.CenterMouthKeys.Count == 0 && sheet.CenterMouthKeys.Count > 0)
+                        merged.CenterMouthKeys.AddRange(sheet.CenterMouthKeys);
+                    if (merged.CenterFaceKeys.Count == 0 && sheet.CenterFaceKeys.Count > 0)
+                        merged.CenterFaceKeys.AddRange(sheet.CenterFaceKeys);
+                    if (merged.LipSyncKeys.Count == 0 && sheet.LipSyncKeys.Count > 0)
+                        merged.LipSyncKeys.AddRange(sheet.LipSyncKeys);
                 }
             }
             return merged;
@@ -747,7 +1411,11 @@ namespace CGSSViewer.App
                 var texNames = new Dictionary<long, string>();
                 var shaderNames = new Dictionary<long, string>();
                 var goNames = new Dictionary<long, string>();
+                var matNamesByPid = new Dictionary<long, string>();
                 var stageObjPids = new List<long>();
+                var animObjPids = new List<long>();
+                var billboardRaw = new List<(long goPid, int type)>();
+                var movieMatRaw = new List<(long matPid, int movieType)>();
 
                 foreach (var obj in sf.Objects)
                 {
@@ -810,6 +1478,37 @@ namespace CGSSViewer.App
                                         }
                                     }
                                 }
+
+                                foreach (var ptr in GetObjectArray(d, "_animationObjects"))
+                                {
+                                    int fid = GetInt(ptr, "m_FileID");
+                                    long pid = GetLong(ptr, "m_PathID");
+                                    if (fid == 0 && pid != 0) animObjPids.Add(pid);
+                                }
+
+                                foreach (var mi in GetObjectArray(d, "_movieMaterialInfos"))
+                                {
+                                    if (mi.TryGetValue("_movieMaterial", out object mpObj) && mpObj is Dictionary<string, object> mpDict)
+                                    {
+                                        int fid = GetInt(mpDict, "m_FileID");
+                                        long pid = GetLong(mpDict, "m_PathID");
+                                        int mType = GetInt(mi, "_movieType", -1);
+                                        if (fid == 0 && pid != 0 && mType >= 0)
+                                            movieMatRaw.Add((pid, mType));
+                                    }
+                                }
+                            }
+                        }
+                        else if (tree != null && HasField(tree, "_type") && HasField(tree, "_targetCamera"))
+                        {
+                            var d = ReadDynamicObject(bytes, obj.Offset, obj.Offset + obj.Size, tree);
+                            if (d != null && d.TryGetValue("m_GameObject", out object goObj) && goObj is Dictionary<string, object> goDict)
+                            {
+                                int fid = GetInt(goDict, "m_FileID");
+                                long pid = GetLong(goDict, "m_PathID");
+                                int bType = GetInt(d, "_type", 0);
+                                if (fid == 0 && pid != 0)
+                                    billboardRaw.Add((pid, bType));
                             }
                         }
                     }
@@ -831,6 +1530,26 @@ namespace CGSSViewer.App
                         }
                         if (!sceneInfo.StageObjectNames.Contains(gName))
                             sceneInfo.StageObjectNames.Add(gName);
+                    }
+                }
+
+                if (animObjPids.Count > 0)
+                {
+                    sceneInfo.AnimationObjectNames ??= new List<string>();
+                    foreach (long pid in animObjPids)
+                    {
+                        if (goNames.TryGetValue(pid, out string gName) && !string.IsNullOrEmpty(gName))
+                            sceneInfo.AnimationObjectNames.Add(gName);
+                    }
+                }
+
+                if (billboardRaw.Count > 0)
+                {
+                    sceneInfo.Billboards ??= new List<BillboardEntry>();
+                    foreach (var bb in billboardRaw)
+                    {
+                        if (goNames.TryGetValue(bb.goPid, out string gName) && !string.IsNullOrEmpty(gName))
+                            sceneInfo.Billboards.Add(new BillboardEntry { ObjectName = gName, BillboardType = bb.type });
                     }
                 }
 
@@ -1232,6 +1951,20 @@ namespace CGSSViewer.App
                     }
 
                     map[matName] = info;
+                    matNamesByPid[obj.PathId] = matName;
+                }
+
+                if (movieMatRaw.Count > 0)
+                {
+                    sceneInfo.MovieMaterialTypes ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var mm in movieMatRaw)
+                    {
+                        if (matNamesByPid.TryGetValue(mm.matPid, out string mName) && !string.IsNullOrEmpty(mName)
+                            && !sceneInfo.MovieMaterialTypes.ContainsKey(mName))
+                        {
+                            sceneInfo.MovieMaterialTypes[mName] = mm.movieType;
+                        }
+                    }
                 }
             }
             return map;
@@ -1384,8 +2117,11 @@ namespace CGSSViewer.App
                 string trackName = GetString(elem, "name");
                 if (string.IsNullOrEmpty(trackName)) continue;
                 var keys = new List<Color1Key>();
+                int primaryFlags = 0;
                 foreach (var kd in GetThisList(elem, "keys"))
                 {
+                    int kFlags = GetInt(kd, "flags", 0);
+                    if (primaryFlags == 0 && kFlags != 0) primaryFlags = kFlags;
                     keys.Add(new Color1Key
                     {
                         Frame = GetInt(kd, "frame"),
@@ -1394,9 +2130,20 @@ namespace CGSSViewer.App
                         Curve = GetCurve(kd),
                         Color = GetColorField(kd, "color", Color.white),
                         Power = GetFloat(kd, "f32", 1f),
+                        Flags = kFlags,
                     });
                 }
-                if (keys.Count > 0) tl.Color1Tracks[trackName] = keys;
+                if (keys.Count > 0)
+                {
+                    if (!tl.Color1Tracks.ContainsKey(trackName))
+                        tl.Color1Tracks[trackName] = keys;
+                    tl.AllColor1Tracks.Add(new Color1TrackEntry
+                    {
+                        Name = trackName,
+                        PrimaryFlags = primaryFlags,
+                        Keys = keys,
+                    });
+                }
             }
 
             foreach (var elem in GetObjectArray(root, "bgColor2List"))
@@ -1441,7 +2188,237 @@ namespace CGSSViewer.App
                 if (keys.Count > 0) tl.MonitorTracks[trackName] = keys;
             }
 
+            // Monitor camera (live Jumbotron feed when dispID == 0)
+            foreach (var elem in GetObjectArray(root, "monitorCameraPosKeys"))
+            {
+                foreach (var d in GetThisList(elem, "keys"))
+                {
+                    tl.MonitorCamPosKeys.Add(new MonitorCamPosKey
+                    {
+                        Pos = new PosKey
+                        {
+                            Frame = GetInt(d, "frame"),
+                            InterpolateType = GetInt(d, "interpolateType"),
+                            Curve = GetCurve(d),
+                            EasingType = GetInt(d, "easingType"),
+                            SetType = GetInt(d, "setType"),
+                            PosDirect = GetVec3(d, "posDirect"),
+                            TransformName = GetString(d, "posTransformName"),
+                            Offset = GetVec3(d, "offset"),
+                            BezierPoints = GetVec3Array(d, "bezierPoints"),
+                            CharaFlag = GetInt(d, "charaRelativeBase", 1),
+                            CharaParts = GetInt(d, "charaRelativeParts"),
+                        },
+                        Enable = GetInt(d, "enable", 0) != 0,
+                        Fov = GetFloat(d, "fov", 20f),
+                        Roll = GetFloat(d, "roll", 0f),
+                    });
+                }
+            }
+            foreach (var elem in GetObjectArray(root, "monitorLookAtPosKeys"))
+            {
+                foreach (var d in GetThisList(elem, "keys"))
+                {
+                    tl.MonitorCamLookAtKeys.Add(new LookAtKey
+                    {
+                        Frame = GetInt(d, "frame"),
+                        InterpolateType = GetInt(d, "interpolateType"),
+                        Curve = GetCurve(d),
+                        EasingType = GetInt(d, "easingType"),
+                        LookAtType = GetInt(d, "lookAtType"),
+                        CharaFlag = GetInt(d, "lookAtCharaPos", 1),
+                        CharaParts = GetInt(d, "lookAtCharaParts"),
+                        TransformName = GetString(d, "lookAtTransformName"),
+                        Rotation = GetVec3(d, "rotation"),
+                        EyeLength = GetFloat(d, "eyeLength", 10f),
+                        Offset = GetVec3(d, "offset"),
+                        BezierPoints = GetVec3Array(d, "bezierPoints"),
+                    });
+                }
+            }
+
+            foreach (var elem in GetObjectArray(root, "objectList"))
+            {
+                string trackName = GetString(elem, "name");
+                if (string.IsNullOrEmpty(trackName)) continue;
+                var keys = new List<ObjectKey>();
+                foreach (var kd in GetThisList(elem, "keys"))
+                {
+                    Vector3 sc = GetVec3(kd, "scale");
+                    keys.Add(new ObjectKey
+                    {
+                        Frame = GetInt(kd, "frame"),
+                        InterpolateType = GetInt(kd, "interpolateType"),
+                        EasingType = GetInt(kd, "easingType"),
+                        Curve = GetCurve(kd),
+                        Position = GetVec3(kd, "position"),
+                        Rotate = GetVec3(kd, "rotate"),
+                        Scale = sc.sqrMagnitude > 1e-6f ? sc : Vector3.one,
+                        RenderEnable = GetInt(kd, "renderEnable", 1) != 0,
+                        ColorEnable = GetInt(kd, "colorEnable", 0) != 0,
+                        Color = GetColorField(kd, "color", Color.white),
+                    });
+                }
+                if (keys.Count > 0) tl.ObjectTracks[trackName] = keys;
+            }
+
+            foreach (var elem in GetObjectArray(root, "animationList"))
+            {
+                string trackName = GetString(elem, "name");
+                if (string.IsNullOrEmpty(trackName)) continue;
+                var keys = new List<AnimKey>();
+                foreach (var kd in GetThisList(elem, "keys"))
+                {
+                    keys.Add(new AnimKey
+                    {
+                        Frame = GetInt(kd, "frame"),
+                        AnimationId = GetInt(kd, "animationID", 0),
+                        WrapMode = GetInt(kd, "wrapMode", 4),
+                        Speed = GetFloat(kd, "speed", 1f),
+                        OffsetTime = GetFloat(kd, "offsetTime", 0f),
+                    });
+                }
+                if (keys.Count > 0) tl.AnimTracks[trackName] = keys;
+            }
+
+            foreach (var elem in GetObjectArray(root, "environmentDataLists"))
+            {
+                foreach (var kd in GetThisList(elem, "keys"))
+                {
+                    tl.EnvironmentKeys.Add(new EnvKey
+                    {
+                        Frame = GetInt(kd, "frame"),
+                        Mirror = GetInt(kd, "mirror", 0) != 0,
+                        MirrorReflectionRate = GetFloat(kd, "mirrorReflectionRate", 0.2f),
+                    });
+                }
+            }
+
+            foreach (var elem in GetObjectArray(root, "globalLightDataLists"))
+            {
+                foreach (var kd in GetThisList(elem, "keys"))
+                {
+                    tl.GlobalLightKeys.Add(new GlobalLightKey
+                    {
+                        Frame = GetInt(kd, "frame"),
+                        InterpolateType = GetInt(kd, "interpolateType"),
+                        EasingType = GetInt(kd, "easingType"),
+                        Curve = GetCurve(kd),
+                        LightDir = GetVec3(kd, "lightDir"),
+                        GlobalRimRate = GetFloat(kd, "globalRimRate", 1f),
+                        GlobalRimShadowRate = GetFloat(kd, "globalRimShadowRate", 0f),
+                        GlobalRimSpecularRate = GetFloat(kd, "globalRimSpecularRate", 1f),
+                        CameraFollow = GetInt(kd, "cameraFollow", 0) != 0,
+                    });
+                }
+            }
+
+            foreach (var elem in GetObjectArray(root, "globalFogDataLists"))
+            {
+                foreach (var kd in GetThisList(elem, "keys"))
+                {
+                    tl.GlobalFogKeys.Add(new GlobalFogKey
+                    {
+                        Frame = GetInt(kd, "frame"),
+                        InterpolateType = GetInt(kd, "interpolateType"),
+                        EasingType = GetInt(kd, "easingType"),
+                        Curve = GetCurve(kd),
+                        IsDistance = GetInt(kd, "isDistance", 0) != 0,
+                        FogMode = GetInt(kd, "fogMode", 1),
+                        Color = GetColorField(kd, "color", Color.black),
+                        ExpDensity = GetFloat(kd, "expDensity", 0.01f),
+                        Start = GetFloat(kd, "start", 0f),
+                        End = GetFloat(kd, "end", 200f),
+                    });
+                }
+            }
+
+            foreach (var kd in GetThisList(root, "postEffectKeys"))
+            {
+                tl.PostEffectKeys.Add(new PostEffectKey
+                {
+                    Frame = GetInt(kd, "frame"),
+                    InterpolateType = GetInt(kd, "interpolateType"),
+                    EasingType = GetInt(kd, "easingType"),
+                    Curve = GetCurve(kd),
+                    Threshold = GetFloat(kd, "threshold", 0.75f),
+                    Intensity = GetFloat(kd, "intensity", 0f),
+                    BloomWeight = GetFloat(kd, "bloomDofWeight", 0.2f),
+                });
+            }
+
+            ReadPostFilmList(root, "postFilmKeys", tl.PostFilm1Keys);
+            ReadPostFilmList(root, "postFilm2Keys", tl.PostFilm2Keys);
+
+            if (root.TryGetValue("facial1Set", out object fObj) && fObj is Dictionary<string, object> fSet)
+            {
+                foreach (var kd in GetThisList(fSet, "eyeKeys"))
+                {
+                    int attr = GetInt(kd, "attribute", 0);
+                    tl.CenterEyeKeys.Add(new FacialEyeKey
+                    {
+                        Frame = GetInt(kd, "frame"),
+                        EyeL = GetInt(kd, "eyeLFlag", 0),
+                        EyeR = GetInt(kd, "eyeRFlag", 0),
+                        IsNop = (attr & 65536) != 0,
+                        IsBlink = (attr & 131072) != 0,
+                    });
+                }
+                foreach (var kd in GetThisList(fSet, "mouthKeys"))
+                {
+                    int attr = GetInt(kd, "attribute", 0);
+                    tl.CenterMouthKeys.Add(new FacialMouthKey
+                    {
+                        Frame = GetInt(kd, "frame"),
+                        Mouth = GetInt(kd, "mouthFlag", 0),
+                        IsNop = (attr & 65536) != 0,
+                    });
+                }
+                foreach (var kd in GetThisList(fSet, "faceKeys"))
+                {
+                    tl.CenterFaceKeys.Add(new FacialFaceKey
+                    {
+                        Frame = GetInt(kd, "frame"),
+                        FaceFlag = GetInt(kd, "faceFlag", 0),
+                    });
+                }
+            }
+
+            foreach (var kd in GetThisList(root, "ripSyncKeys"))
+            {
+                tl.LipSyncKeys.Add(new LipSyncKey
+                {
+                    Frame = GetInt(kd, "frame"),
+                    CharacterMask = GetInt(kd, "character", 31),
+                    Vowel = GetInt(kd, "vowel", 7),
+                });
+            }
+
             return tl;
+        }
+
+        static void ReadPostFilmList(Dictionary<string, object> root, string keyName, List<PostFilmKey> dest)
+        {
+            foreach (var kd in GetThisList(root, keyName))
+            {
+                int attr = GetInt(kd, "attribute", 0);
+                dest.Add(new PostFilmKey
+                {
+                    Frame = GetInt(kd, "frame"),
+                    InterpolateType = GetInt(kd, "interpolateType"),
+                    EasingType = GetInt(kd, "easingType"),
+                    Curve = GetCurve(kd),
+                    FilmMode = GetInt(kd, "filmMode", 0),
+                    ColorType = GetInt(kd, "colorType", 0),
+                    FilmPower = GetFloat(kd, "filmPower", 0f),
+                    FilmOffset = GetVec2(kd, "filmOffsetParam", Vector2.zero),
+                    Color0 = GetColorField(kd, "color0", Color.black),
+                    Color1 = GetColorField(kd, "color1", Color.black),
+                    Color2 = GetColorField(kd, "color2", Color.black),
+                    Color3 = GetColorField(kd, "color3", Color.black),
+                    InverseVignette = (attr & 1048576) != 0,
+                });
+            }
         }
 
         static List<Dictionary<string, object>> GetObjectArray(Dictionary<string, object> root, string fieldName)
@@ -1650,14 +2627,6 @@ namespace CGSSViewer.App
                 if (!ReadNodeValue(d, ref p, end, tree, ref idx, depth + 1, out object childVal))
                     return false;
                 dict[childName] = childVal;
-
-                // Early exit once camera, bgColor, and monitorControl tracks of LiveTimelineWorkSheet are parsed!
-                if (depth == 0 && childName == "monitorControlList" && dict.ContainsKey("cameraPosKeys"))
-                {
-                    while (idx < tree.Length && tree[idx].Level > myLevel) idx++;
-                    result = dict;
-                    return true;
-                }
             }
             if (align) p = (p + 3) & ~3;
             result = dict;

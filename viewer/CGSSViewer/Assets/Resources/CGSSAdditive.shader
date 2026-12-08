@@ -24,6 +24,8 @@ Shader "CGSS/Additive"
         Tags { "Queue" = "Transparent" "RenderType" = "Transparent" "IgnoreProjector" = "True" }
         Cull [_Cull]
         ZWrite Off
+        // Exact Cygames compiled pass state offset=(-1.0, -1.0) so coplanar FootLight / floor light decals never Z-fight
+        Offset -1, -1
         Blend [_SrcBlend] [_DstBlend]
 
         Pass
@@ -31,6 +33,7 @@ Shader "CGSS/Additive"
             CGPROGRAM
             #pragma vertex vert
             #pragma fragment frag
+            #pragma multi_compile_fog
             #include "UnityCG.cginc"
 
             struct appdata
@@ -47,6 +50,7 @@ Shader "CGSS/Additive"
                 float2 uv : TEXCOORD0;
                 float2 noiseUv : TEXCOORD1;
                 half4 beamColor : TEXCOORD2;
+                UNITY_FOG_COORDS(3)
             };
 
             sampler2D _MainTex;
@@ -71,10 +75,9 @@ Shader "CGSS/Additive"
                 o.uv = TRANSFORM_TEX(v.uv, _MainTex) + _ScrollSpeed.xy * _Time.y;
                 o.noiseUv = TRANSFORM_TEX(v.uv, _NoiseTex) + _NoiseSpeed.xy * _Time.x;
 
-                half pwr = _ColorPower * _ColorPowerMultiply;
+                half pwr = max(0.0, _ColorPower * _ColorPowerMultiply);
                 if (_IsBeamLight > 0.5)
                 {
-                    // StageBeamLight cone UV-Y decay + view-normal silhouette Fresnel softening
                     float3 worldPos = mul(unity_ObjectToWorld, v.vertex).xyz;
                     float3 worldN = UnityObjectToWorldNormal(v.normal);
                     float3 viewDir = normalize(_WorldSpaceCameraPos.xyz - worldPos);
@@ -91,9 +94,11 @@ Shader "CGSS/Additive"
                 }
                 else
                 {
-                    // StageAddLight1 / StageLaser / StageBeamLight / StageNeonBack
+                    // Exact Cygames StageAddLight1: _MulColor0 * _ColorPower * v.color.rgb (alpha = v.color.a)
                     o.beamColor = half4(_MulColor0.rgb * _Color.rgb * (pwr * v.color.rgb), v.color.a);
                 }
+
+                UNITY_TRANSFER_FOG(o, o.pos);
                 return o;
             }
 
@@ -105,7 +110,10 @@ Shader "CGSS/Additive"
                     half4 n = tex2D(_NoiseTex, i.noiseUv);
                     tex *= lerp(n, half4(1.0, 1.0, 1.0, 1.0), 0.35);
                 }
-                return fixed4(saturate(tex.rgb * i.beamColor.rgb), saturate(tex.a * i.beamColor.a));
+                half4 col = half4(max(tex.rgb * i.beamColor.rgb, 0.0) * saturate(tex.a * i.beamColor.a), saturate(tex.a * i.beamColor.a));
+                // Additive passes fog toward black so distant spotlight cones attenuate without double-adding fogColor
+                UNITY_APPLY_FOG_COLOR(i.fogCoord, col, fixed4(0, 0, 0, 0));
+                return col;
             }
             ENDCG
         }

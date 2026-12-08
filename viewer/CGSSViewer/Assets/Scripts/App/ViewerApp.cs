@@ -53,6 +53,7 @@ namespace CGSSViewer.App
         string _face = "normal";
         string _wantSong;
         float _wantSeek = -1f;
+        string _multiSeekSpec;
         string _wantComic;
         string _livesDir;
         bool _wantSongs;
@@ -133,6 +134,7 @@ namespace CGSSViewer.App
         float _wantDist = float.NaN;
 
         Camera _cam;
+        LivePostEffects _livePost;
         Vector3 _pivot;
         float _yaw = 180f;
         float _pitch = 6f;
@@ -156,6 +158,9 @@ namespace CGSSViewer.App
             _cam.fieldOfView = _freeFov;
             _cam.nearClipPlane = 0.03f;
             _cam.farClipPlane = 250f;
+            _cam.allowHDR = true;
+            _livePost = _cam.GetComponent<LivePostEffects>() ?? _cam.gameObject.AddComponent<LivePostEffects>();
+            _livePost.ResetState();
             if (_cam.GetComponent<AudioListener>() == null)
                 _cam.gameObject.AddComponent<AudioListener>();
             _audio = new AudioPlayer(gameObject);
@@ -272,9 +277,10 @@ namespace CGSSViewer.App
                     _live.Seek(_wantSeek);
                     _liveEffects?.Tick(_wantSeek, true);
                     TickLiveFaces(_wantSeek);
-                    SyncLiveCharaLighting();
+                    SyncLiveFrameVisuals(_wantSeek);
                 }
             }
+            if (!string.IsNullOrEmpty(_multiSeekSpec)) StartCoroutine(CaptureMultiSeek());
             if (!string.IsNullOrEmpty(_livesDir)) StartCoroutine(CaptureLive());
 
             if (!string.IsNullOrEmpty(_wantComic))
@@ -373,15 +379,33 @@ namespace CGSSViewer.App
             for (int slot = 0; slot < 5; slot++)
             {
                 string head = null;
-                if (lineup != null && slot < lineup.Length && !string.IsNullOrEmpty(lineup[slot].CharaId))
+                if (slot == 0 && !string.IsNullOrEmpty(_wantChara) && _idolAt >= 0 && _idolAt < _idols.Count)
+                {
+                    // Explicit CLI --chara / --costume selection overrides default center lineup
+                    string curId = _idols[_idolAt];
+                    var list = _headsById[curId];
+                    head = list[Mathf.Clamp(_costumeAt, 0, list.Count - 1)];
+                    used.Add(curId);
+                }
+                else if (lineup != null && slot < lineup.Length && !string.IsNullOrEmpty(lineup[slot].CharaId))
                 {
                     string cid = lineup[slot].CharaId;
                     string did = lineup[slot].DressId;
                     if (_headsById.TryGetValue(cid, out var cHeads) && cHeads.Count > 0)
                     {
-                        head = !string.IsNullOrEmpty(did)
-                            ? (cHeads.FirstOrDefault(h => h.Contains("_" + did)) ?? cHeads[0])
-                            : cHeads[0];
+                        if (!string.IsNullOrEmpty(did))
+                        {
+                            head = cHeads.FirstOrDefault(h => h.Contains("_" + did)) ?? cHeads[0];
+                        }
+                        else if (slot == 0 && _idolAt >= 0 && _idolAt < _idols.Count && _idols[_idolAt] == cid)
+                        {
+                            // Preserve user's chosen costume when the idol is already selected and song dress is 0
+                            head = cHeads[Mathf.Clamp(_costumeAt, 0, cHeads.Count - 1)];
+                        }
+                        else
+                        {
+                            head = cHeads[0];
+                        }
                         used.Add(cid);
                     }
                 }
@@ -520,6 +544,8 @@ namespace CGSSViewer.App
                 _builder.Root.transform.rotation = Quaternion.identity;
             }
 
+            _livePost?.ResetState();
+            ApplySceneSettings();
             _cam.fieldOfView = _freeFov;
             _liveCam = false;
             ApplyFace(_face);
@@ -573,11 +599,13 @@ namespace CGSSViewer.App
             if (_unitMode)
             {
                 var lineup = _bodyCatalog?.GetLiveLineup(song.Id);
-                int maxSlots = lineup != null && lineup.Length > 0 && lineup.Length < 5
-                    ? Mathf.Clamp(lineup.Length, 1, 5)
-                    : 5;
-                // Keep 5-member formation unless the song explicitly specifies 2 or 3 members
-                if (lineup != null && lineup.Length == 1) maxSlots = 5;
+                int maxSlots;
+                if (lineup != null && lineup.Length > 1 && lineup.Length < 5)
+                    maxSlots = Mathf.Clamp(lineup.Length, 1, 5);
+                else if (song.CharaMotionNum <= 1 && (lineup == null || lineup.Length <= 1))
+                    maxSlots = 1; // 1-motion solo MVs (e.g. Song 203 Step!)
+                else
+                    maxSlots = Mathf.Clamp(Mathf.Max(song.CharaMotionNum, 5), 1, 5);
 
                 for (int slot = 1; slot < maxSlots; slot++)
                 {
@@ -619,20 +647,17 @@ namespace CGSSViewer.App
 
             // Engage the authentic 60fps Cutt director camera automatically!
             _liveCam = _live.HasDirectorCamera;
-            if (_liveCam && _live.CameraPose(out Vector3 initPos, out Quaternion initRot, out float initFov))
-            {
-                _cam.transform.SetPositionAndRotation(initPos, initRot);
-                _cam.fieldOfView = initFov;
-            }
-            else if (!_liveCam)
+            if (!_liveCam)
             {
                 _cam.fieldOfView = 32f;
                 _pivot = new Vector3(0f, 1.05f, -0.4f);
                 _yaw = 180f;
                 _pitch = 6f;
-                _distance = _unitMode ? 6.2f : 3.6f;
+                _distance = (_unitMode && _live.ActiveDancerCount > 1) ? 6.2f : 3.6f;
                 PlaceCamera();
             }
+            TickLiveFaces(0f);
+            SyncLiveFrameVisuals(0f);
 
             RefreshStatus();
             Debug.Log($"[live] {song.Id} {song.Motion} {_live.Length:F2}s " +
@@ -694,6 +719,7 @@ namespace CGSSViewer.App
                             System.Globalization.CultureInfo.InvariantCulture, out float sk))
                             _wantSeek = sk;
                         break;
+                    case "--multi-seek": _multiSeekSpec = Next(args, ref i); break;
                     case "--lives": _livesDir = Next(args, ref i); break;
                     case "--songs": _wantSongs = true; break;
                     case "--jukebox": _jukebox = true; break;
@@ -1114,22 +1140,51 @@ namespace CGSSViewer.App
                 _live.Seek(t);
                 _liveEffects?.Tick(t, true);
                 TickLiveFaces(t);
-                SyncLiveCharaLighting();
                 yield return null;
-                if (_liveCam && _live.CameraPose(out Vector3 camAt, out Quaternion camRot, out float camFov))
-                {
-                    _cam.fieldOfView = camFov;
-                    _cam.transform.SetPositionAndRotation(camAt, camRot);
-                }
+                SyncLiveFrameVisuals(t);
                 yield return null;
                 SavePng(Path.Combine(_livesDir, $"t{i:00}.png"));
             }
             Application.Quit();
         }
 
+        IEnumerator CaptureMultiSeek()
+        {
+            yield return new WaitForSeconds(0.35f);
+            if (_live?.Current == null)
+            {
+                Application.Quit();
+                yield break;
+            }
+
+            _live.Pause();
+            var entries = _multiSeekSpec.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < entries.Length; i++)
+            {
+                int eq = entries[i].IndexOf('=');
+                if (eq <= 0 || eq >= entries[i].Length - 1) continue;
+                string tStr = entries[i].Substring(0, eq).Trim();
+                string outPath = entries[i].Substring(eq + 1).Trim();
+                if (!float.TryParse(tStr, System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out float t))
+                    continue;
+
+                _live.Seek(t);
+                _liveEffects?.Tick(t, true);
+                TickLiveFaces(t);
+                SyncLiveFrameVisuals(t);
+                yield return null;
+                SyncLiveFrameVisuals(t);
+                bool ok = SavePng(outPath);
+                Debug.Log($"[multi-seek] t={t:F3}s {(ok ? "wrote" : "FAILED")} {outPath}");
+            }
+            Application.Quit();
+        }
+
         bool SavePng(string path)
         {
-            var rt = RenderTexture.GetTemporary(1280, 720, 24);
+            var fmt = _cam != null && _cam.allowHDR ? RenderTextureFormat.DefaultHDR : RenderTextureFormat.ARGB32;
+            var rt = RenderTexture.GetTemporary(1280, 720, 24, fmt);
             var previous = _cam.targetTexture;
             _cam.targetTexture = rt;
             _cam.Render();
@@ -1421,31 +1476,211 @@ namespace CGSSViewer.App
 
         void LateUpdate()
         {
-            // Evaluate Cutt director camera AFTER Unity's Animation pass updates bone matrices!
-            if (_live?.Current != null && _liveCam &&
-                _live.CameraPose(out Vector3 camPos, out Quaternion camRot, out float camFov))
+            if (_live?.Current != null)
+            {
+                SyncLiveFrameVisuals(_live.Time);
+            }
+            else if (_livePost != null && _livePost.Active)
+            {
+                _livePost.ResetState();
+            }
+
+            if (_cam != null)
+                Shader.SetGlobalFloat("_CGSSCameraFov", _cam.fieldOfView);
+        }
+
+        void SyncLiveFrameVisuals(float t)
+        {
+            if (_live == null || _cam == null) return;
+
+            // 1. Evaluate Cutt director camera AFTER character bone animations are sampled
+            if (_liveCam && _live.CameraPose(out Vector3 camPos, out Quaternion camRot, out float camFov))
             {
                 _cam.fieldOfView = camFov;
                 _cam.transform.SetPositionAndRotation(camPos, camRot);
             }
-            if (_cam != null)
-                Shader.SetGlobalFloat("_CGSSCameraFov", _cam.fieldOfView);
+
+            // 2. Match stadium backdrop to GlobalFog concert haze when distance fog is active
+            if (RenderSettings.fog)
+            {
+                Color fc = RenderSettings.fogColor;
+                _cam.backgroundColor = new Color(fc.r * 0.85f, fc.g * 0.85f, fc.b * 0.85f, 1f);
+            }
+            else
+            {
+                ApplySceneSettings();
+            }
+
+            // 3. Orient spotlight beams & lens flare billboards toward active camera
+            _live.UpdateBillboards(_cam.transform);
+
+            // 4. Apply Cutt GlobalLight rim/toon direction & per-slot CharaColor + FollowSpotColor
+            _live.ApplyGlobalCharaLight(_cam.transform.rotation);
+            SyncLiveCharaLighting();
+
+            // 5. Render Jumbotron MonitorCamera (dispID == 0) & planar floor mirror reflection
+            _liveEffects?.UpdateMonitorCamera(
+                t,
+                _live.DancerRoots,
+                _live.StageRoot != null ? _live.StageRoot.transform : null,
+                _cam.backgroundColor);
+            _live.UpdatePlanarMirror(_cam);
+
+            // 6. Configure camera Bloom + PostFilm1 + PostFilm2 from Cutt timeline
+            if (_livePost != null)
+            {
+                var tl = _live.Timeline;
+                if (tl != null)
+                {
+                    _livePost.Active = true;
+                    if (tl.EvaluatePostEffect(t, out float thresh, out float inten, out float bWeight))
+                    {
+                        _livePost.BloomThreshold = thresh;
+                        _livePost.BloomIntensity = Mathf.Max(0f, inten);
+                        _livePost.BloomWeight = bWeight;
+                    }
+                    else
+                    {
+                        _livePost.BloomThreshold = 0.8f;
+                        _livePost.BloomIntensity = 0f;
+                        _livePost.BloomWeight = 0.2f;
+                    }
+                    _livePost.Film1 = tl.EvaluatePostFilm(false, t, out var f1) ? f1 : default;
+                    _livePost.Film2 = tl.EvaluatePostFilm(true, t, out var f2) ? f2 : default;
+                }
+                else
+                {
+                    _livePost.ResetState();
+                }
+            }
         }
 
         void SyncLiveCharaLighting()
         {
             if (_live == null) return;
-            _live.EvaluateCharacterLighting(out Color centerTint, out Color otherTint);
-            _builder?.SetCharaColor(centerTint);
+            _builder?.SetCharaColor(_live.EvaluateDancerTint(0));
             for (int i = 0; i < _unitBuilders.Length; i++)
-                _unitBuilders[i]?.SetCharaColor(otherTint);
+                _unitBuilders[i]?.SetCharaColor(_live.EvaluateDancerTint(i + 1));
         }
 
         void TickLiveFaces(float t)
         {
-            AnimateDancerFace(_builder?.Face, t, 0f);
+            var centerFace = _builder?.Face;
+            var tl = _live?.Timeline;
+            if (centerFace != null && tl != null && tl.HasFacial &&
+                tl.EvaluateCenterFacial(t, out int eL, out int eR, out bool allowBlink,
+                                        out int mouthFlag, out bool hasLip, out int lipVowel, out int faceFlag))
+            {
+                ApplyCuttCenterFace(centerFace, t, eL, eR, allowBlink, mouthFlag, hasLip, lipVowel, faceFlag);
+            }
+            else
+            {
+                AnimateDancerFace(centerFace, t, 0f);
+            }
+
             for (int i = 0; i < _unitBuilders.Length; i++)
                 AnimateDancerFace(_unitBuilders[i]?.Face, t, (i + 1) * 1.37f);
+        }
+
+        static void ApplyCuttCenterFace(FaceSet face, float t, int eL, int eR, bool allowBlink,
+                                        int mouthFlag, bool hasLip, int lipVowel, int faceFlag)
+        {
+            // Numbered special face packages (face01, face02, face10, face11, face12)
+            if (faceFlag == 1 || faceFlag == 2 || faceFlag == 10 || faceFlag == 11 || faceFlag == 12)
+            {
+                string fp = $"face{faceFlag:D2}_";
+                string spL = ResolveClip(face, fp + "eyeL_open", fp + "eyeL_wink", fp + "eyeL_close", "face00_eyeL_open");
+                string spR = ResolveClip(face, fp + "eyeR_open", fp + "eyeR_wink", fp + "eyeR_close", "face00_eyeR_open");
+                string spM = (hasLip && lipVowel >= 0 && lipVowel <= 4)
+                    ? ResolveCuttLipClip(face, lipVowel)
+                    : ResolveClip(face, fp + "mouth_close", "face00_mouth_smile", "face00_mouth_close");
+                face.Apply(spL, spR, spM);
+                return;
+            }
+
+            bool blinking = allowBlink && ((t % 4.2f) > 4.06f);
+            string leftClip = blinking
+                ? ResolveClip(face, "face00_eyeL_close", "face00_eyeL_open")
+                : ResolveCuttEyeClip(face, "eyeL", eL >= 0 ? eL : 0);
+            string rightClip = blinking
+                ? ResolveClip(face, "face00_eyeR_close", "face00_eyeR_open")
+                : ResolveCuttEyeClip(face, "eyeR", eR >= 0 ? eR : 0);
+
+            string mouthClip;
+            if (hasLip && lipVowel >= 0 && lipVowel <= 4)
+            {
+                mouthClip = ResolveCuttLipClip(face, lipVowel);
+            }
+            else if (mouthFlag >= 0)
+            {
+                mouthClip = ResolveCuttMouthClip(face, mouthFlag);
+            }
+            else
+            {
+                mouthClip = ResolveClip(face, "face00_mouth_smile", "face00_mouth_close");
+            }
+
+            face.Apply(leftClip, rightClip, mouthClip);
+        }
+
+        static string ResolveCuttLipClip(FaceSet face, int lipVowel)
+        {
+            string[] vowels =
+            {
+                "face00_mouth_a",
+                "face00_mouth_i",
+                "face00_mouth_u",
+                "face00_mouth_e",
+                "face00_mouth_o",
+            };
+            return ResolveClip(face, vowels[Mathf.Clamp(lipVowel, 0, 4)], "face00_mouth_close");
+        }
+
+        static string ResolveCuttEyeClip(FaceSet face, string side, int flag)
+        {
+            string pfx = "face00_" + side + "_";
+            switch (flag)
+            {
+                case 1:
+                case 2: return ResolveClip(face, pfx + "close", pfx + "open");
+                case 3: return ResolveClip(face, pfx + "closeSmile", pfx + "close", pfx + "open");
+                case 4: return ResolveClip(face, pfx + "closeWink", pfx + "openWink", pfx + "close");
+                case 5: return ResolveClip(face, pfx + "openWink", pfx + "closeWink", pfx + "open");
+                case 6:
+                case 7: return ResolveClip(face, pfx + "openBig", pfx + "open");
+                case 8: return ResolveClip(face, pfx + "openLaugh", pfx + "closeSmile", pfx + "open");
+                case 9:
+                case 10: return ResolveClip(face, pfx + "half", pfx + "halfDeep", pfx + "open");
+                case 11: return ResolveClip(face, pfx + "halfDeep", pfx + "half", pfx + "closeWink", pfx + "open");
+                case 12: return ResolveClip(face, pfx + "closeDeep", pfx + "close", pfx + "open");
+                default: return ResolveClip(face, pfx + "open");
+            }
+        }
+
+        static string ResolveCuttMouthClip(FaceSet face, int flag)
+        {
+            switch (flag)
+            {
+                case 1: return ResolveClip(face, "face00_mouth_a", "face00_mouth_close");
+                case 2: return ResolveClip(face, "face00_mouth_i", "face00_mouth_close");
+                case 3: return ResolveClip(face, "face00_mouth_u", "face00_mouth_close");
+                case 4: return ResolveClip(face, "face00_mouth_e", "face00_mouth_close");
+                case 5: return ResolveClip(face, "face00_mouth_o", "face00_mouth_close");
+                case 6:
+                case 13: return ResolveClip(face, "face00_mouth_smile", "face10_mouth_close", "face00_mouth_close");
+                case 7:
+                case 8: return ResolveClip(face, "face00_mouth_laugh", "face00_mouth_smile", "face00_mouth_a");
+                case 10: return ResolveClip(face, "face10_mouth_close", "face00_mouth_smile", "face00_mouth_close");
+                case 11: return ResolveClip(face, "face11_mouth_close", "face00_mouth_smile", "face00_mouth_close");
+                default: return ResolveClip(face, "face00_mouth_close");
+            }
+        }
+
+        static string ResolveClip(FaceSet face, params string[] candidates)
+        {
+            for (int i = 0; i < candidates.Length; i++)
+                if (face.HasClip(candidates[i])) return candidates[i];
+            return null;
         }
 
         static void AnimateDancerFace(FaceSet face, float t, float phase)
@@ -2248,14 +2483,10 @@ namespace CGSSViewer.App
         {
             yield return new WaitForSeconds(0.4f);
 
-            var rt = RenderTexture.GetTemporary(1280, 720, 24);
-            var previous = _cam.targetTexture;
-            _cam.targetTexture = rt;
-            _cam.Render();
-            _cam.targetTexture = previous;
+            if (_live?.Current != null)
+                SyncLiveFrameVisuals(_live.Time);
 
-            bool ok = TextureExport.Save(rt, _shot);
-            RenderTexture.ReleaseTemporary(rt);
+            bool ok = SavePng(_shot);
             Debug.Log($"[shot] {(ok ? "wrote" : "FAILED")} {_shot}");
 
             yield return new WaitForSeconds(0.2f);
