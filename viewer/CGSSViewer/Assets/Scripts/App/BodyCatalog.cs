@@ -24,6 +24,7 @@ namespace CGSSViewer.App
         {
             public int chara_id;
             public string name;
+            public int height;
             public int model_height_id;
             public int model_weight_id;
             public int model_bust_id;
@@ -56,6 +57,7 @@ namespace CGSSViewer.App
 
         public struct CharaModelSpec
         {
+            public int HeightCm;
             public int Height;
             public int Weight;
             public int Bust;
@@ -103,7 +105,7 @@ namespace CGSSViewer.App
         {
             if (!string.IsNullOrEmpty(charaId) && _specs.TryGetValue(charaId, out spec))
                 return true;
-            spec = new CharaModelSpec { Height = 1, Weight = 0, Bust = 1, Skin = 1, Attribute = 1 };
+            spec = new CharaModelSpec { HeightCm = 158, Height = 1, Weight = 0, Bust = 1, Skin = 1, Attribute = 1 };
             return false;
         }
 
@@ -327,6 +329,7 @@ namespace CGSSViewer.App
                     string key = r.chara_id.ToString("D4");
                     _specs[key] = new CharaModelSpec
                     {
+                        HeightCm = r.height > 80 && r.height < 250 ? r.height : 158,
                         Height = r.model_height_id,
                         Weight = r.model_weight_id,
                         Bust = r.model_bust_id,

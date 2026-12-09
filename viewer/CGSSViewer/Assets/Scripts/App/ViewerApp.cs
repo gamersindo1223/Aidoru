@@ -101,6 +101,7 @@ namespace CGSSViewer.App
         string _songSearch = "";
         bool _audioOnlySongs;
         bool _unitMode = true;
+        bool? _forceUnit;
         bool _autoCast = true;
         int _editingUnitSlot = -1;
         readonly string[] _unitHeads = new string[5];
@@ -147,6 +148,7 @@ namespace CGSSViewer.App
 
         void Start()
         {
+            Application.runInBackground = true;
             _cam = Camera.main;
             if (_cam == null)
             {
@@ -539,6 +541,7 @@ namespace CGSSViewer.App
             if (_builder?.Root != null)
             {
                 _builder.SetCharaColor(Color.white);
+                _builder.SetCheekEnabled(false);
                 _builder.Root.transform.SetParent(null, false);
                 _builder.Root.transform.position = Vector3.zero;
                 _builder.Root.transform.rotation = Quaternion.identity;
@@ -554,7 +557,7 @@ namespace CGSSViewer.App
             RefreshStatus();
         }
 
-        void StartSong(int songId)
+        void StartSong(int songId, bool keepPlayback = false)
         {
             if (_live == null) return;
 
@@ -565,9 +568,28 @@ namespace CGSSViewer.App
                 return;
             }
 
+            // Captured before Stop() clears Current: re-starting the same song (unit toggle,
+            // slot re-cast, costume change) must keep the user's Solo / 5-Idol choice.
+            bool songChanged = _live.Current == null || _live.Current.Id != song.Id;
+            float resumeTime = keepPlayback && !songChanged ? _live.Time : 0f;
+            bool resumePlaying = !keepPlayback || songChanged || _live.Playing;
+
             _liveEffects?.Detach();
             _live.Stop();
             ClearUnitFollowers();
+
+            var lineup = _bodyCatalog?.GetLiveLineup(song.Id);
+            if (songChanged && _autoCast && _forceUnit.HasValue)
+            {
+                _unitMode = _forceUnit.Value;
+            }
+            else if (songChanged && _autoCast)
+            {
+                // Solo MVs (one motion, one-idol lineup, e.g. Song 203 Step!) default to
+                // Solo Idol; everything else to the 5-Idol unit. The button still toggles.
+                bool soloMv = song.CharaMotionNum <= 1 && lineup != null && lineup.Length == 1;
+                _unitMode = !soloMv;
+            }
 
             if (_autoCast)
                 ApplySongLineupToUnit(song.Id);
@@ -596,16 +618,14 @@ namespace CGSSViewer.App
             _live.LoadStage(song);
 
             var bodies = new List<GameObject>(5) { _builder.Body };
+            var metrics = new List<CuttTimeline.DancerMetrics>(5) { _builder.DancerMetrics };
             if (_unitMode)
             {
-                var lineup = _bodyCatalog?.GetLiveLineup(song.Id);
-                int maxSlots;
-                if (lineup != null && lineup.Length > 1 && lineup.Length < 5)
-                    maxSlots = Mathf.Clamp(lineup.Length, 1, 5);
-                else if (song.CharaMotionNum <= 1 && (lineup == null || lineup.Length <= 1))
-                    maxSlots = 1; // 1-motion solo MVs (e.g. Song 203 Step!)
-                else
-                    maxSlots = Mathf.Clamp(Mathf.Max(song.CharaMotionNum, 5), 1, 5);
+                // 5-Idol Unit always fills the five slots shown in the panel, except
+                // auto-cast songs whose official lineup has 2..4 idols.
+                int maxSlots = (_autoCast && lineup != null && lineup.Length > 1 && lineup.Length < 5)
+                    ? lineup.Length
+                    : 5;
 
                 for (int slot = 1; slot < maxSlots; slot++)
                 {
@@ -617,16 +637,18 @@ namespace CGSSViewer.App
                         fb.Face?.ApplyPreset("smile");
                         _unitBuilders[slot - 1] = fb;
                         bodies.Add(fb.Body);
+                        metrics.Add(fb.DancerMetrics);
                     }
                     else
                     {
                         fb.Dispose();
                         bodies.Add(null);
+                        metrics.Add(default);
                     }
                 }
             }
 
-            if (!_live.PlayFormation(song, bodies))
+            if (!_live.PlayFormation(song, bodies, metrics))
             {
                 _status = "live: " + (_live.Error ?? "failed to start motion");
                 Debug.LogWarning($"[live] {_live.Error}");
@@ -658,6 +680,15 @@ namespace CGSSViewer.App
             }
             TickLiveFaces(0f);
             SyncLiveFrameVisuals(0f);
+
+            if (resumeTime > 0f)
+            {
+                _live.Seek(resumeTime);
+                if (!resumePlaying) _live.Pause();
+                _liveEffects?.Tick(resumeTime, resumePlaying);
+                TickLiveFaces(resumeTime);
+                SyncLiveFrameVisuals(resumeTime);
+            }
 
             RefreshStatus();
             Debug.Log($"[live] {song.Id} {song.Motion} {_live.Length:F2}s " +
@@ -708,6 +739,7 @@ namespace CGSSViewer.App
                             System.Globalization.CultureInfo.InvariantCulture, out float ds) && ds > 0.05f) _wantDist = ds;
                         break;
                     case "--song": _wantSong = Next(args, ref i); break;
+                    case "--unit": _forceUnit = Next(args, ref i) != "0"; break;
                     case "--switch-song": _switchSong = Next(args, ref i); break;
                     case "--wait":
                         if (float.TryParse(Next(args, ref i), System.Globalization.NumberStyles.Float,
@@ -1451,7 +1483,7 @@ namespace CGSSViewer.App
                 _liveEffects?.Tick(_live.Time, _live.Playing);
                 _audio?.Sync(_live.Playing, _live.Time);
                 SyncLiveCharaLighting();
-                if (_live.Playing) TickLiveFaces(_live.Time);
+                TickLiveFaces(_live.Time);
 
                 if (!typing)
                 {
@@ -1565,113 +1597,241 @@ namespace CGSSViewer.App
 
         void TickLiveFaces(float t)
         {
-            var centerFace = _builder?.Face;
             var tl = _live?.Timeline;
-            if (centerFace != null && tl != null && tl.HasFacial &&
-                tl.EvaluateCenterFacial(t, out int eL, out int eR, out bool allowBlink,
-                                        out int mouthFlag, out bool hasLip, out int lipVowel, out int faceFlag))
+            var centerFace = _builder?.Face;
+            if (centerFace != null)
             {
-                ApplyCuttCenterFace(centerFace, t, eL, eR, allowBlink, mouthFlag, hasLip, lipVowel, faceFlag);
-            }
-            else
-            {
-                AnimateDancerFace(centerFace, t, 0f);
+                if (tl != null && tl.HasFacial && tl.EvaluateCenterFacial(t, out var st))
+                    ApplyCuttFace(_builder, t, st, 0f);
+                else
+                {
+                    _builder?.SetCheekEnabled(false);
+                    AnimateDancerFace(centerFace, tl, 0, t, 0f);
+                }
             }
 
             for (int i = 0; i < _unitBuilders.Length; i++)
-                AnimateDancerFace(_unitBuilders[i]?.Face, t, (i + 1) * 1.37f);
+                AnimateDancerFace(_unitBuilders[i]?.Face, tl, i + 1, t, (i + 1) * 1.37f);
         }
 
-        static void ApplyCuttCenterFace(FaceSet face, float t, int eL, int eR, bool allowBlink,
-                                        int mouthFlag, bool hasLip, int lipVowel, int faceFlag)
+        static int CharaIdInt(string charaId)
+            => int.TryParse(charaId, out int v) ? v : -1;
+
+        // ------------------------------------------------------------------
+        // 3d_chara_data "SpecialFace" and "Cheek" rows:
+        //   - SpecialFace: chara_id, faceFlag, faceIdx[slot]...
+        //     A Cutt face key with faceFlag > 100 is a per-idol signature face
+        //     (LiveTimelineKeyFacialFaceData.isChrSpecialFace) that resolves to
+        //     face01/face02/... for the matching idol.
+        //   - Cheek: chara_id (idols whose faceFlag 1..8 enables cheek blush).
+        // ------------------------------------------------------------------
+        Dictionary<long, int[]> _specialFaces;
+        HashSet<int> _cheekCharas;
+
+        void EnsureCharaFaceTables()
         {
-            // Numbered special face packages (face01, face02, face10, face11, face12)
-            if (faceFlag == 1 || faceFlag == 2 || faceFlag == 10 || faceFlag == 11 || faceFlag == 12)
+            if (_specialFaces != null) return;
+            _specialFaces = new Dictionary<long, int[]>();
+            _cheekCharas = new HashSet<int>();
+            try
             {
-                string fp = $"face{faceFlag:D2}_";
-                string spL = ResolveClip(face, fp + "eyeL_open", fp + "eyeL_wink", fp + "eyeL_close", "face00_eyeL_open");
-                string spR = ResolveClip(face, fp + "eyeR_open", fp + "eyeR_wink", fp + "eyeR_close", "face00_eyeR_open");
-                string spM = (hasLip && lipVowel >= 0 && lipVowel <= 4)
-                    ? ResolveCuttLipClip(face, lipVowel)
-                    : ResolveClip(face, fp + "mouth_close", "face00_mouth_smile", "face00_mouth_close");
-                face.Apply(spL, spR, spM);
-                return;
+                var bundle = _host?.Load("3d_chara_data" + CgssBundles.Unity3dExt);
+                var text = bundle?.LoadAllAssets().OfType<TextAsset>().FirstOrDefault();
+                if (text != null)
+                {
+                    foreach (string raw in text.text.Split('\n'))
+                    {
+                        var cells = raw.Trim().Split(',');
+                        if (cells.Length < 2) continue;
+                        string tag = cells[0].Trim('"');
+                        if (tag == "SpecialFace" && cells.Length >= 4)
+                        {
+                            if (!int.TryParse(cells[1], out int cid) || !int.TryParse(cells[2], out int key)) continue;
+                            var faces = new List<int>();
+                            for (int c = 3; c < cells.Length; c++)
+                                if (int.TryParse(cells[c], out int f)) faces.Add(f);
+                            if (faces.Count > 0) _specialFaces[((long)cid << 32) | (uint)key] = faces.ToArray();
+                        }
+                        else if (tag == "Cheek" && int.TryParse(cells[1], out int cheekCid))
+                        {
+                            _cheekCharas.Add(cheekCid);
+                        }
+                    }
+                }
             }
-
-            bool blinking = allowBlink && ((t % 4.2f) > 4.06f);
-            string leftClip = blinking
-                ? ResolveClip(face, "face00_eyeL_close", "face00_eyeL_open")
-                : ResolveCuttEyeClip(face, "eyeL", eL >= 0 ? eL : 0);
-            string rightClip = blinking
-                ? ResolveClip(face, "face00_eyeR_close", "face00_eyeR_open")
-                : ResolveCuttEyeClip(face, "eyeR", eR >= 0 ? eR : 0);
-
-            string mouthClip;
-            if (hasLip && lipVowel >= 0 && lipVowel <= 4)
+            catch (Exception e)
             {
-                mouthClip = ResolveCuttLipClip(face, lipVowel);
+                Debug.LogWarning($"[face] special face table unavailable: {e.Message}");
             }
-            else if (mouthFlag >= 0)
-            {
-                mouthClip = ResolveCuttMouthClip(face, mouthFlag);
-            }
-            else
-            {
-                mouthClip = ResolveClip(face, "face00_mouth_smile", "face00_mouth_close");
-            }
-
-            face.Apply(leftClip, rightClip, mouthClip);
         }
 
-        static string ResolveCuttLipClip(FaceSet face, int lipVowel)
+        int ResolveSpecialFace(int charaId, int faceFlag, int slotIdx)
         {
-            string[] vowels =
-            {
-                "face00_mouth_a",
-                "face00_mouth_i",
-                "face00_mouth_u",
-                "face00_mouth_e",
-                "face00_mouth_o",
-            };
-            return ResolveClip(face, vowels[Mathf.Clamp(lipVowel, 0, 4)], "face00_mouth_close");
+            EnsureCharaFaceTables();
+            if (charaId < 0 || !_specialFaces.TryGetValue(((long)charaId << 32) | (uint)faceFlag, out var list))
+                return 0;
+            return list[Mathf.Clamp(slotIdx, 0, list.Length - 1)];
         }
 
-        static string ResolveCuttEyeClip(FaceSet face, string side, int flag)
+        bool IsCheekChara(int charaId)
         {
-            string pfx = "face00_" + side + "_";
+            EnsureCharaFaceTables();
+            return charaId >= 0 && _cheekCharas.Contains(charaId);
+        }
+
+        static bool IsPackageFace(int faceFlag) =>
+            faceFlag == 1 || faceFlag == 2 || faceFlag == 10 || faceFlag == 11 || faceFlag == 12;
+
+        /// <summary>
+        /// LipSyncController.GetBlinkCloseEyeFlag: halfDeep blinks into closeDeep,
+        /// openLaugh into closeSmile, everything else into close.
+        /// </summary>
+        static int BlinkCloseEyeFlag(int cur) => cur == 21 ? 13 : (cur == 3 ? 11 : 10);
+
+        static bool IsOpenEyeFlag(int f) => f == 0 || f == 1 || f == 3 || f == 20 || f == 21;
+
+        /// <summary>
+        /// Deterministic stand-in for the game's random 3..5 s auto-blink, which
+        /// only runs while no Cutt eye key is driving the eyes.
+        /// </summary>
+        static bool AutoBlinkClosed(float t, float phase)
+        {
+            float cycle = 4.0f + Mathf.Repeat(phase * 0.71f, 1f);
+            return Mathf.Repeat(t + phase, cycle) > cycle - 0.12f;
+        }
+
+        void ApplyCuttFace(CharacterBuilder builder, float t, CuttTimeline.FacialState st, float phase)
+        {
+            var face = builder?.Face;
+            if (face == null) return;
+
+            int charaId = CharaIdInt(builder.CharaId);
+            int rawFaceFlag = st.FaceFlag;
+            int faceFlag = rawFaceFlag;
+            if (faceFlag > 100)
+                faceFlag = ResolveSpecialFace(charaId, faceFlag, st.FaceSlotIdx);
+            if (faceFlag != 0 && !IsPackageFace(faceFlag)) faceFlag = 0;
+
+            bool cheekOn = (st.FaceCheekControl & 1) != 0
+                ? (st.FaceCheekControl & 2) != 0
+                : (rawFaceFlag == 12 || (rawFaceFlag >= 1 && rawFaceFlag <= 8 && IsCheekChara(charaId)));
+            builder.SetCheekEnabled(cheekOn);
+
+            int eyeL = st.EyeL, eyeR = st.EyeR;
+            float frame = t * CuttTimeline.TargetFps;
+            bool packageFaceDrivesEyes = faceFlag != 0 &&
+                (st.FaceEyeNop || (rawFaceFlag > 100 && (!st.HasEyeKey || st.EyeKeyFrame < st.FaceKeyFrame)));
+            if (packageFaceDrivesEyes)
+            {
+                eyeL = 0;
+                eyeR = 0;
+            }
+            else if (st.HasEyeKey)
+            {
+                // Blink-attributed key: a short close (~7 frames) before settling on the key's eyes.
+                if (st.EyeKeyBlink && frame - st.EyeKeyFrame < 7f)
+                {
+                    eyeL = BlinkCloseEyeFlag(eyeL);
+                    eyeR = BlinkCloseEyeFlag(eyeR);
+                }
+            }
+            else if (AutoBlinkClosed(t, phase) && IsOpenEyeFlag(eyeL) && IsOpenEyeFlag(eyeR))
+            {
+                eyeL = BlinkCloseEyeFlag(eyeL);
+                eyeR = BlinkCloseEyeFlag(eyeR);
+            }
+
+            string l = ResolveEyeClip(face, faceFlag, "eyeL", eyeL);
+            string r = ResolveEyeClip(face, faceFlag, "eyeR", eyeR);
+            string m = ResolveMouthClip(face, faceFlag, st.Mouth, st.MouthSize);
+            face.Apply(l, r, m, t, EyeFadeSeconds(st.EyeSpeed), MouthFadeSeconds(st.MouthSpeed));
+        }
+
+        // AnyState transition durations of the head controller (normalized to the
+        // 1-frame pose clips), selected by Eye*SpeedFlag / MouthSpeedFlag.
+        static float EyeFadeSeconds(int speed)
+            => (speed >= 2 ? 12f : speed == 1 ? 6f : 1.25f) / CuttTimeline.TargetFps;
+
+        static float MouthFadeSeconds(int speed)
+            => (speed >= 11 ? 20f : speed == 10 ? 10f : speed == 1 ? 1f : 2f) / CuttTimeline.TargetFps;
+
+        /// <summary>
+        /// The head AnimatorController's eye layer (EyeLFlag/EyeRFlag), transcribed
+        /// from the AnyState transitions of ac_chr*: 0 open, 1 openBig, 2 openWink,
+        /// 3 openLaugh, 10 close, 11 closeSmile, 12 closeWink, 13 closeDeep,
+        /// 20 half, 21 halfDeep. Package faces only know open / close (or wink).
+        /// </summary>
+        static string ResolveEyeClip(FaceSet face, int faceFlag, string side, int flag)
+        {
+            if (IsPackageFace(faceFlag))
+            {
+                string fp = $"face{faceFlag:D2}_{side}_";
+                bool closed = flag >= 10 && flag <= 13;
+                return ResolveClip(face,
+                    faceFlag == 11 ? fp + "wink" : (closed ? fp + "close" : fp + "open"),
+                    fp + "wink", fp + "open", fp + "close",
+                    closed ? $"face00_{side}_close" : $"face00_{side}_open");
+            }
+
+            string p = $"face00_{side}_";
+            string name;
             switch (flag)
             {
-                case 1:
-                case 2: return ResolveClip(face, pfx + "close", pfx + "open");
-                case 3: return ResolveClip(face, pfx + "closeSmile", pfx + "close", pfx + "open");
-                case 4: return ResolveClip(face, pfx + "closeWink", pfx + "openWink", pfx + "close");
-                case 5: return ResolveClip(face, pfx + "openWink", pfx + "closeWink", pfx + "open");
-                case 6:
-                case 7: return ResolveClip(face, pfx + "openBig", pfx + "open");
-                case 8: return ResolveClip(face, pfx + "openLaugh", pfx + "closeSmile", pfx + "open");
-                case 9:
-                case 10: return ResolveClip(face, pfx + "half", pfx + "halfDeep", pfx + "open");
-                case 11: return ResolveClip(face, pfx + "halfDeep", pfx + "half", pfx + "closeWink", pfx + "open");
-                case 12: return ResolveClip(face, pfx + "closeDeep", pfx + "close", pfx + "open");
-                default: return ResolveClip(face, pfx + "open");
+                case 1: name = "openBig"; break;
+                case 2: name = "openWink"; break;
+                case 3: name = "openLaugh"; break;
+                case 10: name = "close"; break;
+                case 11: name = "closeSmile"; break;
+                case 12: name = "closeWink"; break;
+                case 13: name = "closeDeep"; break;
+                case 20: name = "half"; break;
+                case 21: name = "halfDeep"; break;
+                default: name = "open"; break;
             }
+            bool isClosed = flag >= 10 && flag <= 13;
+            return ResolveClip(face, p + name, isClosed ? p + "close" : p + "open");
         }
 
-        static string ResolveCuttMouthClip(FaceSet face, int flag)
+        /// <summary>
+        /// The mouth layer (MouthFlag + MouthSizeFlag). Cutt mouth keys and
+        /// rip-sync vowels share this value domain: 1..5 = a/i/u/e/o (size 0 = _half),
+        /// 6 close, 7 laugh, 8 smile; 0/10..13 = close/smile/wink/halfDeep/laugh.
+        /// </summary>
+        static string ResolveMouthClip(FaceSet face, int faceFlag, int flag, int size)
         {
+            string vowel = null;
             switch (flag)
             {
-                case 1: return ResolveClip(face, "face00_mouth_a", "face00_mouth_close");
-                case 2: return ResolveClip(face, "face00_mouth_i", "face00_mouth_close");
-                case 3: return ResolveClip(face, "face00_mouth_u", "face00_mouth_close");
-                case 4: return ResolveClip(face, "face00_mouth_e", "face00_mouth_close");
-                case 5: return ResolveClip(face, "face00_mouth_o", "face00_mouth_close");
-                case 6:
-                case 13: return ResolveClip(face, "face00_mouth_smile", "face10_mouth_close", "face00_mouth_close");
-                case 7:
-                case 8: return ResolveClip(face, "face00_mouth_laugh", "face00_mouth_smile", "face00_mouth_a");
-                case 10: return ResolveClip(face, "face10_mouth_close", "face00_mouth_smile", "face00_mouth_close");
-                case 11: return ResolveClip(face, "face11_mouth_close", "face00_mouth_smile", "face00_mouth_close");
+                case 1: vowel = "a"; break;
+                case 2: vowel = "i"; break;
+                case 3: vowel = "u"; break;
+                case 4: vowel = "e"; break;
+                case 5: vowel = "o"; break;
+            }
+            if (vowel != null)
+            {
+                string full = "face00_mouth_" + vowel;
+                return size == 0
+                    ? ResolveClip(face, full + "_half", full, "face00_mouth_close")
+                    : ResolveClip(face, full, full + "_half", "face00_mouth_close");
+            }
+
+            switch (flag)
+            {
+                case 6: return ResolveClip(face, "face00_mouth_close");
+                case 7: return ResolveClip(face, "face00_mouth_laugh", "face00_mouth_a", "face00_mouth_close");
+                case 8: return ResolveClip(face, "face00_mouth_smile", "face00_mouth_close");
+            }
+
+            if (IsPackageFace(faceFlag))
+                return ResolveClip(face, $"face{faceFlag:D2}_mouth_close", "face00_mouth_close");
+
+            switch (flag)
+            {
+                case 10: return ResolveClip(face, "face00_mouth_smile", "face00_mouth_close");
+                case 11: return ResolveClip(face, "face00_mouth_wink", "face00_mouth_smile", "face00_mouth_close");
+                case 12: return ResolveClip(face, "face00_mouth_halfDeep", "face00_mouth_close");
+                case 13: return ResolveClip(face, "face00_mouth_laugh", "face00_mouth_a", "face00_mouth_close");
                 default: return ResolveClip(face, "face00_mouth_close");
             }
         }
@@ -1683,17 +1843,30 @@ namespace CGSSViewer.App
             return null;
         }
 
-        static void AnimateDancerFace(FaceSet face, float t, float phase)
+        /// <summary>
+        /// Faces for dancers without their own Cutt facial track (formation slots
+        /// 1..4, or songs without facial keys): open eyes with the auto-blink, and
+        /// the slot's own rip-sync track when the song has one.
+        /// </summary>
+        static void AnimateDancerFace(FaceSet face, CuttTimeline tl, int slot, float t, float phase)
         {
             if (face == null) return;
-            float blinkCycle = (t + phase) % 4.4f;
-            bool blinking = blinkCycle > 4.24f && blinkCycle < 4.38f;
-            bool happySquint = !blinking && ((t * 0.25f + phase * 0.3f) % 4f > 3.2f);
-            string eyeL = blinking ? "face00_eyeL_close" : (happySquint ? "face00_eyeL_closeSmile" : "face00_eyeL_open");
-            string eyeR = blinking ? "face00_eyeR_close" : (happySquint ? "face00_eyeR_closeSmile" : "face00_eyeR_open");
+            bool blink = AutoBlinkClosed(t, phase);
+            string eyeL = blink ? "face00_eyeL_close" : "face00_eyeL_open";
+            string eyeR = blink ? "face00_eyeR_close" : "face00_eyeR_open";
 
-            int mouthIdx = Mathf.Abs((int)(t * 4.8f + phase * 2f)) % LiveSingMouths.Length;
-            face.Apply(eyeL, eyeR, LiveSingMouths[mouthIdx]);
+            string mouth;
+            if (tl != null && tl.EvaluateSlotLipSync(slot, t, out int m, out int size))
+                mouth = ResolveMouthClip(face, 0, m, size);
+            else if (tl != null && tl.LipSyncKeys.Count > 0)
+                mouth = ResolveMouthClip(face, 0, 8, 1);
+            else
+                mouth = LiveSingMouths[Mathf.Abs((int)(t * 4.8f + phase * 2f)) % LiveSingMouths.Length];
+
+            face.Apply(ResolveClip(face, eyeL, "face00_eyeL_open"),
+                       ResolveClip(face, eyeR, "face00_eyeR_open"),
+                       ResolveClip(face, mouth, "face00_mouth_close"),
+                       t, EyeFadeSeconds(0), MouthFadeSeconds(0));
         }
 
         // ====================================================================
@@ -2018,7 +2191,7 @@ namespace CGSSViewer.App
                            _unitMode ? UiTheme.ButtonActive : UiTheme.Button))
             {
                 _unitMode = !_unitMode;
-                if (_live?.Current != null) StartSong(_live.Current.Id);
+                if (_live?.Current != null) StartSong(_live.Current.Id, keepPlayback: true);
             }
             if (GUI.Button(new Rect(inner.x + 198f, y - 1f, inner.width - 198f, 21f),
                            _autoCast ? "Auto Cast ✓" : "Custom Cast",

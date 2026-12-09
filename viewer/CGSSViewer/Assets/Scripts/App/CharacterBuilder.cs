@@ -37,6 +37,7 @@ namespace CGSSViewer.App
         readonly BodyCatalog _catalog;
         readonly List<UnityEngine.Object> _created = new List<UnityEngine.Object>();
         readonly List<UnityEngine.Object> _accessory = new List<UnityEngine.Object>();
+        readonly List<Renderer> _cheekRenderers = new List<Renderer>();
         Texture2D _globalEnvTex;
         bool _envTexResolved;
 
@@ -50,6 +51,7 @@ namespace CGSSViewer.App
         public string LastAttachBone { get; private set; }
         public bool LastUsedAccParam { get; private set; }
         public FaceSet Face { get; private set; }
+        public CuttTimeline.DancerMetrics DancerMetrics { get; private set; }
 
         public CharacterBuilder(BundleIndex index, BundleHost host, Dictionary<string, string> bodies)
         {
@@ -104,6 +106,12 @@ namespace CGSSViewer.App
             var mat = new Material(_additive) { mainTexture = texture };
             if (mat.HasProperty("_Color")) mat.SetColor("_Color", tint);
             return mat;
+        }
+
+        public void SetCheekEnabled(bool enabled)
+        {
+            for (int i = 0; i < _cheekRenderers.Count; i++)
+                if (_cheekRenderers[i] != null) _cheekRenderers[i].enabled = enabled;
         }
 
         public void SetCharaColor(Color tint)
@@ -195,6 +203,8 @@ namespace CGSSViewer.App
                     if (body != null) Root = body;
                 }
 
+                ApplyCharaHeightScale(charaId);
+                CaptureInitialMetrics(charaId);
                 return true;
             }
             catch (Exception e)
@@ -319,6 +329,70 @@ namespace CGSSViewer.App
             }
 
             return body;
+        }
+
+        /// <summary>
+        /// Matches Character3DBase.SetScale(): scales the assembled character from
+        /// its T-pose Neck + Head_Height stature to (heightCm + HEEL_HEIGHT) cm.
+        /// </summary>
+        void ApplyCharaHeightScale(string charaId)
+        {
+            if (Body == null) return;
+
+            int heightCm = 158;
+            if (_catalog != null && _catalog.TryGetCharaSpec(charaId, out var spec) && spec.HeightCm > 80)
+                heightCm = spec.HeightCm;
+
+            float rootY = Body.transform.position.y;
+            Transform bodyNeck = FindBone(Body, CgssSkeleton.NeckBone);
+            Transform headHeight = Head != null ? FindBone(Head, "Head_Height") : null;
+            float charaHeight = 0f;
+            if (headHeight != null)
+            {
+                charaHeight = headHeight.position.y - rootY;
+            }
+            else if (bodyNeck != null)
+            {
+                charaHeight = (bodyNeck.position.y - rootY) + 0.31f;
+            }
+
+            if (charaHeight > 0.8f && charaHeight < 2.2f)
+            {
+                const float heelHeightCm = 8f; // Character3DBase.HEEL_HEIGHT
+                float subScale = Mathf.Clamp(((heightCm + heelHeightCm) / charaHeight) / 100f, 0.78f, 1.25f);
+                Body.transform.localScale = Vector3.one * subScale;
+            }
+        }
+
+        void CaptureInitialMetrics(string charaId)
+        {
+            int heightCm = 158;
+            if (_catalog != null && _catalog.TryGetCharaSpec(charaId, out var spec) && spec.HeightCm > 80)
+                heightCm = spec.HeightCm;
+
+            float ratio = (heightCm - 127f) / 55f;
+            if (Mathf.Abs(ratio) < 0.001f) ratio = 0f;
+
+            float headH = 1.46f, chestH = 1.24f, waistH = 0.98f;
+            GameObject rig = Body != null ? Body : Root;
+            if (rig != null)
+            {
+                float rootY = rig.transform.position.y;
+                var headBone = FindBone(rig, CgssSkeleton.HeadBone);
+                var chestBone = FindBone(rig, "Chest");
+                var waistBone = FindBone(rig, "Waist");
+                if (headBone != null) headH = Mathf.Clamp(headBone.position.y - rootY + 0.10f, 1.05f, 1.85f);
+                if (chestBone != null) chestH = Mathf.Clamp(chestBone.position.y - rootY, 0.85f, 1.55f);
+                if (waistBone != null) waistH = Mathf.Clamp(waistBone.position.y - rootY, 0.65f, 1.30f);
+            }
+
+            DancerMetrics = new CuttTimeline.DancerMetrics
+            {
+                InitialHeadHeight = headH,
+                InitialChestHeight = chestH,
+                InitialWaistHeight = waistH,
+                HeightRatio = ratio,
+            };
         }
 
         static Transform FindBone(GameObject root, string name)
@@ -609,6 +683,8 @@ namespace CGSSViewer.App
                 renderer.sharedMaterials = rebuilt;
 
                 if (renderer is SkinnedMeshRenderer skinned) skinned.updateWhenOffscreen = true;
+                if (isHead && renderer.name.IndexOf("cheek", StringComparison.OrdinalIgnoreCase) >= 0)
+                    _cheekRenderers.Add(renderer);
             }
         }
 
@@ -1219,6 +1295,7 @@ namespace CGSSViewer.App
             foreach (var created in _created)
                 if (created != null) UnityEngine.Object.Destroy(created);
             _created.Clear();
+            _cheekRenderers.Clear();
 
             if (Root != null)
             {

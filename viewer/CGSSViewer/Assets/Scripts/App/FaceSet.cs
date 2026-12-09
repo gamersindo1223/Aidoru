@@ -10,13 +10,12 @@ namespace CGSSViewer.App
     /// <summary>
     /// The expression clips a head carries, and the rig they pose.
     ///
-    /// A head bundle holds 58 AnimationClips named
-    /// <c>an_&lt;head&gt;_face00_eyeL_close</c>, <c>..._mouth_a</c> and so on,
-    /// all one frame long. The clips translate the face bones, so an expression
-    /// is a choice of three clips — left eye, right eye, mouth — played
-    /// together. Unity never exposes those clips by name, but the head's
-    /// AnimatorController references every one of them, and loading the
-    /// controller loads the clips with it.
+    /// A head bundle holds ~60 one-frame AnimationClips named
+    /// <c>an_&lt;head&gt;_face00_eyeL_close</c>, <c>..._mouth_a</c> and so on.
+    /// An expression is three clips — left eye, right eye, mouth — each on its
+    /// own layer, exactly like the head's AnimatorController (Mouth / Eye R /
+    /// Eye L layers). Changing a part crossfades from the previous clip, like
+    /// the controller's AnyState transitions do, instead of snapping.
     /// </summary>
     public sealed class FaceSet : IDisposable
     {
@@ -24,15 +23,21 @@ namespace CGSSViewer.App
         readonly Dictionary<string, AnimationClip> _clips = new Dictionary<string, AnimationClip>(StringComparer.Ordinal);
 
         readonly Animator _animator;
-        readonly Transform[] _bones;
-        readonly Vector3[] _restPositions;
-        readonly Quaternion[] _restRotations;
-        readonly Vector3[] _restScales;
+
+        sealed class Part
+        {
+            public AnimationMixerPlayable Mixer;
+            public AnimationClipPlayable Prev;
+            public AnimationClipPlayable Cur;
+            public string Key;
+            public bool Set;
+            public float Start;
+            public float Duration;
+        }
 
         PlayableGraph _graph;
-        bool _playing;
-        string _curL, _curR, _curM;
-        bool _hasApplied;
+        readonly Part[] _parts = { new Part(), new Part(), new Part() };
+        float _lastNow = float.NaN;
 
         FaceSet(Animator animator, IEnumerable<AnimationClip> clips)
         {
@@ -42,17 +47,6 @@ namespace CGSSViewer.App
                 string key = ShortName(clip.name);
                 if (key != null) _clips[key] = clip;
             }
-
-            // Every bone the face clips can touch, with its resting pose, so a
-            // new expression starts from the same place the last one ended.
-            var bones = new List<Transform>();
-            foreach (var t in animator.GetComponentsInChildren<Transform>(true))
-                if (IsFaceBone(t.name)) bones.Add(t);
-
-            _bones = bones.ToArray();
-            _restPositions = _bones.Select(t => t.localPosition).ToArray();
-            _restRotations = _bones.Select(t => t.localRotation).ToArray();
-            _restScales = _bones.Select(t => t.localScale).ToArray();
         }
 
         /// <summary>
@@ -81,8 +75,7 @@ namespace CGSSViewer.App
         /// <summary>
         /// The expressions the viewer offers, each a clip triple. face00 is the
         /// head's own set of eye and mouth shapes; the numbered sets (01, 02,
-        /// 10, 11, 12) are fixed alternative faces — a wink, a closed smile —
-        /// that come as a package rather than as separate parts.
+        /// 10, 11, 12) are fixed alternative faces that come as a package.
         /// </summary>
         public static readonly (string Name, string Left, string Right, string Mouth)[] Presets =
         {
@@ -122,79 +115,145 @@ namespace CGSSViewer.App
         }
 
         /// <summary>
-        /// Poses the face with three clips. Each may be null to leave that part
-        /// at rest. Returns false when a clip is missing.
+        /// Poses the face instantly with three clips. Each may be null to leave
+        /// that part at rest. Returns false when a clip is missing.
         /// </summary>
         public bool Apply(string leftEye, string rightEye, string mouth)
-        {
-            if (_hasApplied && leftEye == _curL && rightEye == _curR && mouth == _curM)
-                return true;
+            => Apply(leftEye, rightEye, mouth, 0f, 0f, 0f);
 
-            var chosen = new List<AnimationClip>();
+        /// <summary>
+        /// Poses the face, crossfading each changed part over its duration
+        /// (seconds, measured on the caller's clock <paramref name="now"/>).
+        /// </summary>
+        public bool Apply(string leftEye, string rightEye, string mouth, float now, float eyeFade, float mouthFade)
+        {
             foreach (string key in new[] { leftEye, rightEye, mouth })
             {
-                if (string.IsNullOrEmpty(key)) continue;
-                if (!_clips.TryGetValue(key, out var clip))
+                if (!string.IsNullOrEmpty(key) && !_clips.ContainsKey(key))
                 {
                     Debug.LogWarning($"[face] no clip {key}");
                     return false;
                 }
-                chosen.Add(clip);
             }
 
-            Stop();
-            Restore();
-            _curL = leftEye;
-            _curR = rightEye;
-            _curM = mouth;
-            _hasApplied = true;
-
-            if (chosen.Count == 0) return true;
-
-            _graph = PlayableGraph.Create("face");
-            var mixer = AnimationLayerMixerPlayable.Create(_graph, chosen.Count);
-            for (int i = 0; i < chosen.Count; i++)
+            EnsureGraph();
+            // Discontinuous timeline jumps (initial pose, scrubbing, --seek) must snap
+            // directly to the target expression rather than stalling at fade alpha = 0.
+            bool snap = float.IsNaN(_lastNow) || now < _lastNow - 0.001f || (now - _lastNow) > 0.25f;
+            _lastNow = now;
+            if (snap)
             {
-                var playable = AnimationClipPlayable.Create(_graph, chosen[i]);
-                playable.SetApplyFootIK(false);
-                _graph.Connect(playable, 0, mixer, i);
-                mixer.SetInputWeight(i, 1f);
+                eyeFade = 0f;
+                mouthFade = 0f;
             }
-
-            var output = AnimationPlayableOutput.Create(_graph, "face", _animator);
-            output.SetSourcePlayable(mixer);
-            _graph.Play();
-            _graph.Evaluate(chosen.Max(c => c.length) * 0.5f);
-            _playing = true;
+            SetPart(_parts[0], mouth, now, mouthFade);
+            SetPart(_parts[1], rightEye, now, eyeFade);
+            SetPart(_parts[2], leftEye, now, eyeFade);
+            UpdateWeights(now);
+            _graph.Evaluate(0f);
             return true;
         }
 
-        void Restore()
+        void EnsureGraph()
         {
-            for (int i = 0; i < _bones.Length; i++)
+            if (_graph.IsValid()) return;
+
+            _graph = PlayableGraph.Create("face");
+            var layers = AnimationLayerMixerPlayable.Create(_graph, _parts.Length);
+            for (int i = 0; i < _parts.Length; i++)
             {
-                var bone = _bones[i];
-                if (bone == null) continue;
-                bone.localPosition = _restPositions[i];
-                bone.localRotation = _restRotations[i];
-                bone.localScale = _restScales[i];
+                var p = _parts[i];
+                p.Mixer = AnimationMixerPlayable.Create(_graph, 2);
+                p.Key = null;
+                p.Set = false;
+                _graph.Connect(p.Mixer, 0, layers, i);
+                layers.SetInputWeight(i, 1f);
             }
+
+            var output = AnimationPlayableOutput.Create(_graph, "face", _animator);
+            output.SetSourcePlayable(layers);
+            _animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+            _graph.Play();
         }
 
-        void Stop()
+        AnimationClipPlayable MakeClip(string key)
         {
-            if (_playing && _graph.IsValid())
+            var playable = AnimationClipPlayable.Create(_graph, _clips[key]);
+            playable.SetApplyFootIK(false);
+            // Pose clips: hold one sample, never let the graph advance time.
+            playable.SetTime(0.0);
+            playable.SetSpeed(0.0);
+            return playable;
+        }
+
+        void SetPart(Part p, string key, float now, float fade)
+        {
+            if (p.Set && string.Equals(p.Key, key, StringComparison.Ordinal)) return;
+
+            if (p.Prev.IsValid())
             {
-                _graph.Stop();
-                _graph.Destroy();
+                _graph.Disconnect(p.Mixer, 0);
+                p.Prev.Destroy();
             }
-            _playing = false;
+            p.Prev = default;
+
+            if (p.Cur.IsValid())
+            {
+                _graph.Disconnect(p.Mixer, 1);
+                // A part changing mid-fade just restarts from the clip it was heading to.
+                if (p.Set && fade > 0f)
+                {
+                    p.Prev = p.Cur;
+                    _graph.Connect(p.Prev, 0, p.Mixer, 0);
+                }
+                else
+                {
+                    p.Cur.Destroy();
+                }
+            }
+            p.Cur = default;
+
+            if (!string.IsNullOrEmpty(key))
+            {
+                p.Cur = MakeClip(key);
+                _graph.Connect(p.Cur, 0, p.Mixer, 1);
+            }
+
+            p.Key = key;
+            p.Set = true;
+            p.Start = now;
+            p.Duration = Mathf.Max(0f, fade);
+        }
+
+        void UpdateWeights(float now)
+        {
+            foreach (var p in _parts)
+            {
+                float w = 1f;
+                if (p.Duration > 0f && now >= p.Start)
+                    w = Mathf.Clamp01((now - p.Start) / p.Duration);
+                p.Mixer.SetInputWeight(0, p.Prev.IsValid() ? 1f - w : 0f);
+                p.Mixer.SetInputWeight(1, p.Cur.IsValid() ? w : 0f);
+                if (w >= 1f && p.Prev.IsValid())
+                {
+                    _graph.Disconnect(p.Mixer, 0);
+                    p.Prev.Destroy();
+                    p.Prev = default;
+                }
+            }
         }
 
         public void Dispose()
         {
-            Stop();
             if (_graph.IsValid()) _graph.Destroy();
+            _lastNow = float.NaN;
+            foreach (var p in _parts)
+            {
+                p.Prev = default;
+                p.Cur = default;
+                p.Set = false;
+                p.Key = null;
+            }
         }
 
         /// <summary>
@@ -209,17 +268,6 @@ namespace CGSSViewer.App
 
             int face = clipName.IndexOf("_face", StringComparison.Ordinal);
             return face < 0 ? null : clipName.Substring(face + 1);
-        }
-
-        static bool IsFaceBone(string name)
-        {
-            return name.StartsWith("Eye", StringComparison.Ordinal) ||
-                   name.StartsWith("Eyebrow", StringComparison.Ordinal) ||
-                   name.StartsWith("Eyelashes", StringComparison.Ordinal) ||
-                   name.StartsWith("Mouth", StringComparison.Ordinal) ||
-                   name.StartsWith("Tooth", StringComparison.Ordinal) ||
-                   name.StartsWith("Cheek", StringComparison.Ordinal) ||
-                   name == "Nose";
         }
     }
 }

@@ -34,6 +34,7 @@ namespace CGSSViewer.App
         {
             public GameObject Body;
             public Transform Anchor;
+            public Vector3 BaseStandOffset;
             public Animation Anim;
             public AnimationState State;
             public AnimationClip Clip;
@@ -105,6 +106,7 @@ namespace CGSSViewer.App
         readonly BundleIndex _index;
         readonly List<DancerTrack> _dancers = new List<DancerTrack>(5);
         readonly List<Transform> _dancerRoots = new List<Transform>(5);
+        readonly List<CuttTimeline.DancerMetrics> _dancerMetrics = new List<CuttTimeline.DancerMetrics>(5);
         readonly List<GameObject> _anchors = new List<GameObject>(5);
         readonly List<Material> _stageMaterials = new List<Material>();
         readonly List<Material> _ambientMaterials = new List<Material>();
@@ -281,10 +283,14 @@ namespace CGSSViewer.App
             return PlayFormation(song, new[] { body });
         }
 
+        public bool PlayFormation(Song song, IReadOnlyList<GameObject> bodies)
+            => PlayFormation(song, bodies, null);
+
         /// <summary>
         /// Plays choreography across 1..5 formation dancers (Center, Left1, Right1, Left2, Right2).
         /// </summary>
-        public bool PlayFormation(Song song, IReadOnlyList<GameObject> bodies)
+        public bool PlayFormation(Song song, IReadOnlyList<GameObject> bodies,
+                                  IReadOnlyList<CuttTimeline.DancerMetrics> metrics)
         {
             Error = null;
             StopDancers();
@@ -312,6 +318,7 @@ namespace CGSSViewer.App
                 if (body == null)
                 {
                     _dancerRoots.Add(null);
+                    _dancerMetrics.Add(default);
                     continue;
                 }
 
@@ -379,11 +386,15 @@ namespace CGSSViewer.App
                     ? Vector3.zero
                     : (standMap.TryGetValue(StandSlotNames[i], out Vector3 fromRig) ? fromRig : DefaultStandOffsets[i]);
                 anchorGo.transform.localPosition = standOffset;
+                Vector3 standWorld = anchorGo.transform.parent != null
+                    ? anchorGo.transform.parent.TransformPoint(standOffset)
+                    : standOffset;
 
                 _dancers.Add(new DancerTrack
                 {
                     Body = body,
                     Anchor = anchorGo.transform,
+                    BaseStandOffset = standOffset,
                     Anim = anim,
                     State = state,
                     Clip = clip,
@@ -391,12 +402,19 @@ namespace CGSSViewer.App
                     Playable = playable,
                 });
                 _dancerRoots.Add(body.transform);
+                var dm = metrics != null && i < metrics.Count
+                    ? metrics[i]
+                    : new CuttTimeline.DancerMetrics { HeightRatio = 0.6181818f };
+                dm.HasStandPos = true;
+                dm.StandPos = standWorld;
+                _dancerMetrics.Add(dm);
             }
 
             _cuttTimeline?.ClearBoneCache();
             _playing = true;
             Current = song;
             Time = 0f;
+            ApplyFormationOffsets(0f);
             return true;
         }
 
@@ -420,11 +438,23 @@ namespace CGSSViewer.App
                         worldBaked = true;
                 }
 
-                d.Anchor.localPosition = worldBaked
+                Vector3 standOffset = worldBaked
                     ? Vector3.zero
                     : (standMap.TryGetValue(StandSlotNames[i], out Vector3 fromRig) ? fromRig : DefaultStandOffsets[i]);
+                d.BaseStandOffset = standOffset;
+                _dancers[i] = d;
+                d.Anchor.localPosition = standOffset;
+                d.Anchor.localRotation = Quaternion.identity;
+                if (i < _dancerMetrics.Count)
+                {
+                    var dm = _dancerMetrics[i];
+                    dm.HasStandPos = true;
+                    dm.StandPos = d.Anchor.parent != null ? d.Anchor.parent.TransformPoint(standOffset) : standOffset;
+                    _dancerMetrics[i] = dm;
+                }
             }
             _cuttTimeline?.ClearBoneCache();
+            ApplyFormationOffsets(Time);
         }
 
         AnimationClip LoadMotionClipForSlot(Song song, int slotIndex, out string err)
@@ -531,6 +561,7 @@ namespace CGSSViewer.App
 
         void SampleAllDancers(float time)
         {
+            ApplyFormationOffsets(time);
             var wrap = Loop ? WrapMode.Loop : WrapMode.ClampForever;
             for (int i = 0; i < _dancers.Count; i++)
             {
@@ -556,6 +587,38 @@ namespace CGSSViewer.App
             }
         }
 
+        void ApplyFormationOffsets(float time)
+        {
+            if (_dancers.Count == 0) return;
+            for (int i = 0; i < _dancers.Count; i++)
+            {
+                var d = _dancers[i];
+                if (d.Anchor == null) continue;
+
+                if (_cuttTimeline != null && _cuttTimeline.EvaluateFormationOffset(i, time, out var fo))
+                {
+                    bool soloMvFollower = i > 0 && Current != null && Current.CharaMotionNum <= 1;
+                    // On solo MVs where the user toggles 5-Idol Unit, unused backup tracks may
+                    // park off-stage (e.g. posY = 1000); keep forced followers on their stand spots.
+                    if (soloMvFollower && Mathf.Abs(fo.PosY) > 50f)
+                    {
+                        d.Anchor.localPosition = d.BaseStandOffset;
+                        d.Anchor.localRotation = Quaternion.identity;
+                    }
+                    else
+                    {
+                        d.Anchor.localPosition = d.BaseStandOffset + new Vector3(fo.PosXZ.x, fo.PosY, fo.PosXZ.y);
+                        d.Anchor.localRotation = Quaternion.Euler(0f, fo.RotY, 0f);
+                    }
+                }
+                else
+                {
+                    d.Anchor.localPosition = d.BaseStandOffset;
+                    d.Anchor.localRotation = Quaternion.identity;
+                }
+            }
+        }
+
         void StopDancers()
         {
             for (int i = 0; i < _dancers.Count; i++)
@@ -574,6 +637,7 @@ namespace CGSSViewer.App
             }
             _dancers.Clear();
             _dancerRoots.Clear();
+            _dancerMetrics.Clear();
 
             foreach (var a in _anchors)
                 if (a != null) UnityEngine.Object.Destroy(a);
@@ -623,7 +687,7 @@ namespace CGSSViewer.App
                 {
                     Debug.Log($"[cutt] {cuttBundle}: {_cuttTimeline.PosKeys.Count} pos, " +
                               $"{_cuttTimeline.LookAtKeys.Count} look, {_cuttTimeline.FovKeys.Count} fov, " +
-                              $"{_cuttTimeline.RollKeys.Count} roll keys");
+                              $"{_cuttTimeline.RollKeys.Count} roll, {_cuttTimeline.CameraLayerKeys.Count} layer keys");
                 }
             }
             catch (Exception e)
@@ -1831,7 +1895,7 @@ namespace CGSSViewer.App
         {
             fov = 26f;
             if (_cuttTimeline != null && _cuttTimeline.HasCamera &&
-                _cuttTimeline.Evaluate(Time, _dancerRoots, _stage != null ? _stage.transform : null,
+                _cuttTimeline.Evaluate(Time, _dancerRoots, _dancerMetrics, _stage != null ? _stage.transform : null,
                                        out position, out rotation, out fov))
             {
                 return true;

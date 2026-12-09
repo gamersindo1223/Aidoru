@@ -258,12 +258,15 @@ namespace CGSSViewer.App
             public int EyeR;
             public bool IsNop;
             public bool IsBlink;
+            public int Speed;
         }
 
         public struct FacialMouthKey
         {
             public int Frame;
             public int Mouth;
+            public int MouthSize;
+            public int Speed;
             public bool IsNop;
         }
 
@@ -271,13 +274,41 @@ namespace CGSSViewer.App
         {
             public int Frame;
             public int FaceFlag;
+            public int FaceSlotIdx;
+            public bool IsEyeNop;
+            public int CheekControl;
         }
 
         public struct LipSyncKey
         {
             public int Frame;
             public int CharacterMask;
-            public int Vowel; // 0..4=a,i,u,e,o; >=5=closed
+            public int Vowel;    // same value domain as the head Animator's MouthFlag (1..8, 0/10..13)
+            public bool IsSmall; // LiveTimelineKeyRipSyncData.IsSmallMouth
+            public int Speed;
+        }
+
+        /// <summary>
+        /// One frame of Cutt facial state, already resolved with the same priority
+        /// rules as the game's LipSyncController: the latest non-Nop mouth key wins,
+        /// a Nop mouth key (or none) hands the mouth back to rip-sync.
+        /// </summary>
+        public struct FacialState
+        {
+            public int EyeL;
+            public int EyeR;
+            public bool HasEyeKey;
+            public int EyeKeyFrame;
+            public bool EyeKeyBlink;
+            public int Mouth;
+            public int MouthSize;
+            public int FaceFlag;
+            public int FaceSlotIdx;
+            public int FaceKeyFrame;
+            public bool FaceEyeNop;
+            public int FaceCheekControl;
+            public int EyeSpeed;   // EyeL/RSpeedFlag: 0 / 1 / 2 -> 1.25 / 6 / 12 frame fades
+            public int MouthSpeed; // MouthSpeedFlag: 0 / 1 / 10 / 11 -> 2 / 1 / 10 / 20 frame fades
         }
 
         public struct Color2Key
@@ -370,10 +401,55 @@ namespace CGSSViewer.App
             public float Degree;
         }
 
+        public struct CameraLayerKey
+        {
+            public int Frame;
+            public int InterpolateType;
+            public CurvePoint[] Curve;
+            public int EasingType;
+            public Vector3 LayerOffset;
+        }
+
+        public struct FormationOffsetKey
+        {
+            public int Frame;
+            public int InterpolateType;
+            public CurvePoint[] Curve;
+            public int EasingType;
+            public Vector2 PosXZ;
+            public float PosY;
+            public float RotY;
+            public bool Visible;
+        }
+
+        /// <summary>
+        /// Per-dancer static height metrics captured in T-pose (matching CharacterObject.BindResource)
+        /// plus LiveTimelineControl's height ratio <c>(heightCm - 127) / 55</c> for cameraLayerKeys
+        /// and base stand anchor position (<c>_liveCharaInitialPosition</c>).
+        /// </summary>
+        public struct DancerMetrics
+        {
+            public float InitialHeadHeight;
+            public float InitialChestHeight;
+            public float InitialWaistHeight;
+            public float HeightRatio;
+            public bool HasStandPos;
+            public Vector3 StandPos;
+        }
+
         public readonly List<PosKey> PosKeys = new List<PosKey>();
         public readonly List<LookAtKey> LookAtKeys = new List<LookAtKey>();
         public readonly List<FovKey> FovKeys = new List<FovKey>();
         public readonly List<RollKey> RollKeys = new List<RollKey>();
+        public readonly List<CameraLayerKey> CameraLayerKeys = new List<CameraLayerKey>();
+        public readonly List<FormationOffsetKey>[] FormationOffsetKeys =
+        {
+            new List<FormationOffsetKey>(),
+            new List<FormationOffsetKey>(),
+            new List<FormationOffsetKey>(),
+            new List<FormationOffsetKey>(),
+            new List<FormationOffsetKey>(),
+        };
         public readonly Dictionary<string, List<Color1Key>> Color1Tracks =
             new Dictionary<string, List<Color1Key>>(StringComparer.OrdinalIgnoreCase);
         public readonly List<Color1TrackEntry> AllColor1Tracks = new List<Color1TrackEntry>();
@@ -424,11 +500,17 @@ namespace CGSSViewer.App
             public float ConstFaceHeight;
             public float ConstChestHeight;
             public float ConstWaistHeight;
+            public Vector3 StandPos;
         }
 
         public void ClearBoneCache() => _boneCache.Clear();
 
         public bool Evaluate(float timeSeconds, IReadOnlyList<Transform> dancers, Transform rigRoot,
+                             out Vector3 position, out Quaternion rotation, out float fov)
+            => Evaluate(timeSeconds, dancers, null, rigRoot, out position, out rotation, out fov);
+
+        public bool Evaluate(float timeSeconds, IReadOnlyList<Transform> dancers,
+                             IReadOnlyList<DancerMetrics> dancerMetrics, Transform rigRoot,
                              out Vector3 position, out Quaternion rotation, out float fov)
         {
             position = Vector3.zero;
@@ -437,9 +519,10 @@ namespace CGSSViewer.App
             if (!HasCamera) return false;
 
             float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            Vector3 layerOffset = EvalCameraLayerOffset(frame);
 
-            position = EvalPos(frame, dancers, rigRoot);
-            Vector3 look = EvalLookAt(frame, position, dancers, rigRoot);
+            position = EvalPos(frame, dancers, dancerMetrics, layerOffset, rigRoot);
+            Vector3 look = EvalLookAt(frame, position, dancers, dancerMetrics, layerOffset, rigRoot);
             fov = EvalFov(frame);
             float roll = EvalRoll(frame);
 
@@ -669,7 +752,7 @@ namespace CGSSViewer.App
                         float t = EvalRatio(frame, a.Pos.Frame, b.Pos.Frame, b.Pos.InterpolateType, b.Pos.EasingType, b.Pos.Curve);
                         Vector3 pa = ResolvePosKey(a.Pos, dancers, rigRoot);
                         Vector3 pb = ResolvePosKey(b.Pos, dancers, rigRoot);
-                        position = (b.Pos.InterpolateType == 3 && b.Pos.BezierPoints != null && b.Pos.BezierPoints.Length >= 2)
+                        position = (b.Pos.BezierPoints != null && b.Pos.BezierPoints.Length > 0)
                             ? EvalBezierSegment(pa, pb, b.Pos.BezierPoints, t)
                             : Vector3.LerpUnclamped(pa, pb, t);
                         fov = Mathf.Clamp(Mathf.LerpUnclamped(a.Fov, b.Fov, t), 4f, 90f);
@@ -704,7 +787,7 @@ namespace CGSSViewer.App
                         float tL = EvalRatio(frame, la.Frame, lb.Frame, lb.InterpolateType, lb.EasingType, lb.Curve);
                         Vector3 pLa = ResolveLookAtKey(la, position, dancers, rigRoot);
                         Vector3 pLb = ResolveLookAtKey(lb, position, dancers, rigRoot);
-                        look = (lb.InterpolateType == 3 && lb.BezierPoints != null && lb.BezierPoints.Length >= 2)
+                        look = (lb.BezierPoints != null && lb.BezierPoints.Length > 0)
                             ? EvalBezierSegment(pLa, pLb, lb.BezierPoints, tL)
                             : Vector3.LerpUnclamped(pLa, pLb, tL);
                     }
@@ -934,90 +1017,157 @@ namespace CGSSViewer.App
             return true;
         }
 
-        public bool EvaluateCenterFacial(float timeSeconds, out int eyeL, out int eyeR, out bool allowBlink,
-                                         out int mouthFlag, out bool hasLipVowel, out int lipVowel, out int faceFlag)
+        public bool EvaluateCenterFacial(float timeSeconds, out FacialState state)
         {
-            eyeL = -1;
-            eyeR = -1;
-            allowBlink = true;
-            mouthFlag = -1;
-            hasLipVowel = false;
-            lipVowel = 7;
-            faceFlag = 0;
+            state = new FacialState
+            {
+                EyeL = 0,
+                EyeR = 0,
+                Mouth = 0,
+                MouthSize = 1,
+                FaceFlag = 0,
+                FaceKeyFrame = -1,
+                EyeSpeed = 1,
+            };
             if (!HasFacial) return false;
 
             float frame = Mathf.Max(0f, timeSeconds * TargetFps);
-            if (CenterFaceKeys.Count > 0)
+
+            for (int i = 0; i < CenterFaceKeys.Count; i++)
             {
-                FacialFaceKey fk = CenterFaceKeys[0];
-                for (int i = 0; i < CenterFaceKeys.Count; i++)
-                {
-                    if (CenterFaceKeys[i].Frame <= frame) fk = CenterFaceKeys[i];
-                    else break;
-                }
-                faceFlag = fk.FaceFlag;
+                if (CenterFaceKeys[i].Frame > frame) break;
+                state.FaceFlag = CenterFaceKeys[i].FaceFlag;
+                state.FaceSlotIdx = CenterFaceKeys[i].FaceSlotIdx;
+                state.FaceKeyFrame = CenterFaceKeys[i].Frame;
+                state.FaceEyeNop = CenterFaceKeys[i].IsEyeNop;
+                state.FaceCheekControl = CenterFaceKeys[i].CheekControl;
             }
 
-            if (CenterEyeKeys.Count > 0)
+            for (int i = 0; i < CenterEyeKeys.Count; i++)
             {
-                FacialEyeKey ek = default;
-                bool foundEye = false;
-                for (int i = 0; i < CenterEyeKeys.Count; i++)
-                {
-                    if (CenterEyeKeys[i].Frame > frame) break;
-                    if (!CenterEyeKeys[i].IsNop)
-                    {
-                        ek = CenterEyeKeys[i];
-                        foundEye = true;
-                    }
-                }
-                if (foundEye)
-                {
-                    eyeL = ek.EyeL;
-                    eyeR = ek.EyeR;
-                    allowBlink = ek.IsBlink;
-                }
+                var k = CenterEyeKeys[i];
+                if (k.Frame > frame) break;
+                if (k.IsNop) continue;
+                state.EyeL = k.EyeL;
+                state.EyeR = k.EyeR;
+                state.HasEyeKey = true;
+                state.EyeKeyFrame = k.Frame;
+                state.EyeKeyBlink = k.IsBlink;
+                state.EyeSpeed = k.Speed;
             }
 
-            int lastMouthFrame = -1;
-            if (CenterMouthKeys.Count > 0)
+            // LipSyncController.AlterUpdateFacialNew: the latest mouth key decides.
+            // A real key overrides rip-sync; a Nop key (or no key yet) hands the
+            // mouth back to the rip-sync track.
+            bool mouthFromKey = false;
+            for (int i = 0; i < CenterMouthKeys.Count; i++)
             {
-                for (int i = 0; i < CenterMouthKeys.Count; i++)
+                var k = CenterMouthKeys[i];
+                if (k.Frame > frame) break;
+                mouthFromKey = !k.IsNop;
+                if (mouthFromKey)
                 {
-                    if (CenterMouthKeys[i].Frame > frame) break;
-                    if (!CenterMouthKeys[i].IsNop)
-                    {
-                        mouthFlag = CenterMouthKeys[i].Mouth;
-                        lastMouthFrame = CenterMouthKeys[i].Frame;
-                    }
+                    state.Mouth = k.Mouth;
+                    state.MouthSize = k.MouthSize;
+                    state.MouthSpeed = k.Speed;
                 }
             }
 
-            if (LipSyncKeys.Count > 0)
+            if (!mouthFromKey)
             {
+                state.Mouth = 0;
+                state.MouthSize = 1;
                 for (int i = 0; i < LipSyncKeys.Count; i++)
                 {
-                    if (LipSyncKeys[i].Frame > frame) break;
-                    if ((LipSyncKeys[i].CharacterMask & 1) == 0) continue;
-                    if (LipSyncKeys[i].Frame >= lastMouthFrame)
-                    {
-                        lipVowel = LipSyncKeys[i].Vowel;
-                        hasLipVowel = true;
-                    }
+                    var k = LipSyncKeys[i];
+                    if (k.Frame > frame) break;
+                    if ((k.CharacterMask & 1) == 0) continue;
+                    state.Mouth = k.Vowel;
+                    state.MouthSize = k.IsSmall ? 0 : 1;
+                    state.MouthSpeed = k.Speed;
                 }
             }
 
             return true;
         }
 
-        Vector3 EvalPos(float frame, IReadOnlyList<Transform> dancers, Transform rigRoot)
+        /// <summary>Rip-sync mouth for a formation slot (bit <paramref name="slot"/> of the character mask).</summary>
+        public bool EvaluateSlotLipSync(int slot, float timeSeconds, out int mouth, out int mouthSize)
+        {
+            mouth = 0;
+            mouthSize = 1;
+            if (LipSyncKeys.Count == 0) return false;
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            int bit = 1 << Mathf.Clamp(slot, 0, 30);
+            bool found = false;
+            for (int i = 0; i < LipSyncKeys.Count; i++)
+            {
+                var k = LipSyncKeys[i];
+                if (k.Frame > frame) break;
+                if ((k.CharacterMask & bit) == 0) continue;
+                mouth = k.Vowel;
+                mouthSize = k.IsSmall ? 0 : 1;
+                found = true;
+            }
+            return found;
+        }
+
+        public bool EvaluateFormationOffset(int slot, float timeSeconds, out FormationOffsetKey result)
+        {
+            result = new FormationOffsetKey { Visible = true };
+            if (slot < 0 || slot >= FormationOffsetKeys.Length) return false;
+            var keys = FormationOffsetKeys[slot];
+            if (keys == null || keys.Count == 0) return false;
+
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+            if (frame < keys[0].Frame) return false;
+            if (keys.Count == 1) { result = keys[0]; return true; }
+            int last = keys.Count - 1;
+            if (frame >= keys[last].Frame) { result = keys[last]; return true; }
+
+            int idx = FindSegment(keys, frame, k => k.Frame);
+            var a = keys[idx];
+            var b = keys[idx + 1];
+            if (b.InterpolateType == 0 || b.Frame <= a.Frame) { result = a; return true; }
+
+            float t = EvalRatio(frame, a.Frame, b.Frame, b.InterpolateType, b.EasingType, b.Curve);
+            result = a;
+            result.PosXZ = Vector2.LerpUnclamped(a.PosXZ, b.PosXZ, t);
+            result.PosY = Mathf.LerpUnclamped(a.PosY, b.PosY, t);
+            result.RotY = Mathf.LerpUnclamped(a.RotY, b.RotY, t);
+            return true;
+        }
+
+        Vector3 EvalCameraLayerOffset(float frame)
+        {
+            if (CameraLayerKeys.Count == 0 || frame < CameraLayerKeys[0].Frame)
+                return Vector3.zero;
+            if (CameraLayerKeys.Count == 1)
+                return CameraLayerKeys[0].LayerOffset;
+
+            int last = CameraLayerKeys.Count - 1;
+            if (frame >= CameraLayerKeys[last].Frame)
+                return CameraLayerKeys[last].LayerOffset;
+
+            int idx = FindSegment(CameraLayerKeys, frame, k => k.Frame);
+            var a = CameraLayerKeys[idx];
+            var b = CameraLayerKeys[idx + 1];
+            if (b.InterpolateType == 0 || b.Frame <= a.Frame)
+                return a.LayerOffset;
+
+            float t = EvalRatio(frame, a.Frame, b.Frame, b.InterpolateType, b.EasingType, b.Curve);
+            return Vector3.LerpUnclamped(a.LayerOffset, b.LayerOffset, t);
+        }
+
+        Vector3 EvalPos(float frame, IReadOnlyList<Transform> dancers, IReadOnlyList<DancerMetrics> metrics,
+                        Vector3 layerOffset, Transform rigRoot)
         {
             if (PosKeys.Count == 1 || frame <= PosKeys[0].Frame)
-                return ResolvePosKey(PosKeys[0], dancers, rigRoot);
+                return ResolvePosKey(PosKeys[0], dancers, metrics, layerOffset, rigRoot);
 
             int last = PosKeys.Count - 1;
             if (frame >= PosKeys[last].Frame)
-                return ResolvePosKey(PosKeys[last], dancers, rigRoot);
+                return ResolvePosKey(PosKeys[last], dancers, metrics, layerOffset, rigRoot);
 
             int idx = FindSegment(PosKeys, frame, k => k.Frame);
             var a = PosKeys[idx];
@@ -1025,39 +1175,40 @@ namespace CGSSViewer.App
 
             // Destination key owns the segment interpolation mode in Cutt.
             if (b.InterpolateType == 0 || b.Frame <= a.Frame)
-                return ResolvePosKey(a, dancers, rigRoot);
+                return ResolvePosKey(a, dancers, metrics, layerOffset, rigRoot);
 
             float t = EvalRatio(frame, a.Frame, b.Frame, b.InterpolateType, b.EasingType, b.Curve);
-            Vector3 pa = ResolvePosKey(a, dancers, rigRoot);
-            Vector3 pb = ResolvePosKey(b, dancers, rigRoot);
+            Vector3 pa = ResolvePosKey(a, dancers, metrics, layerOffset, rigRoot);
+            Vector3 pb = ResolvePosKey(b, dancers, metrics, layerOffset, rigRoot);
 
-            if (b.InterpolateType == 3 && b.BezierPoints != null && b.BezierPoints.Length >= 2)
+            if (b.BezierPoints != null && b.BezierPoints.Length > 0)
                 return EvalBezierSegment(pa, pb, b.BezierPoints, t);
 
             return Vector3.LerpUnclamped(pa, pb, t);
         }
 
-        Vector3 EvalLookAt(float frame, Vector3 camPos, IReadOnlyList<Transform> dancers, Transform rigRoot)
+        Vector3 EvalLookAt(float frame, Vector3 camPos, IReadOnlyList<Transform> dancers,
+                           IReadOnlyList<DancerMetrics> metrics, Vector3 layerOffset, Transform rigRoot)
         {
             if (LookAtKeys.Count == 1 || frame <= LookAtKeys[0].Frame)
-                return ResolveLookAtKey(LookAtKeys[0], camPos, dancers, rigRoot);
+                return ResolveLookAtKey(LookAtKeys[0], camPos, dancers, metrics, layerOffset, rigRoot);
 
             int last = LookAtKeys.Count - 1;
             if (frame >= LookAtKeys[last].Frame)
-                return ResolveLookAtKey(LookAtKeys[last], camPos, dancers, rigRoot);
+                return ResolveLookAtKey(LookAtKeys[last], camPos, dancers, metrics, layerOffset, rigRoot);
 
             int idx = FindSegment(LookAtKeys, frame, k => k.Frame);
             var a = LookAtKeys[idx];
             var b = LookAtKeys[idx + 1];
 
             if (b.InterpolateType == 0 || b.Frame <= a.Frame)
-                return ResolveLookAtKey(a, camPos, dancers, rigRoot);
+                return ResolveLookAtKey(a, camPos, dancers, metrics, layerOffset, rigRoot);
 
             float t = EvalRatio(frame, a.Frame, b.Frame, b.InterpolateType, b.EasingType, b.Curve);
-            Vector3 la = ResolveLookAtKey(a, camPos, dancers, rigRoot);
-            Vector3 lb = ResolveLookAtKey(b, camPos, dancers, rigRoot);
+            Vector3 la = ResolveLookAtKey(a, camPos, dancers, metrics, layerOffset, rigRoot);
+            Vector3 lb = ResolveLookAtKey(b, camPos, dancers, metrics, layerOffset, rigRoot);
 
-            if (b.InterpolateType == 3 && b.BezierPoints != null && b.BezierPoints.Length >= 2)
+            if (b.BezierPoints != null && b.BezierPoints.Length > 0)
                 return EvalBezierSegment(la, lb, b.BezierPoints, t);
 
             return Vector3.LerpUnclamped(la, lb, t);
@@ -1142,15 +1293,42 @@ namespace CGSSViewer.App
             return t;
         }
 
-        static Vector3 EvalBezierSegment(Vector3 p0, Vector3 p3, Vector3[] ctrl, float t)
+        static Vector3 EvalBezierSegment(Vector3 p0, Vector3 pEnd, Vector3[] ctrlOffsets, float t)
         {
-            Vector3 c1 = ctrl[0];
-            Vector3 c2 = ctrl.Length >= 2 ? ctrl[1] : ctrl[0];
-            float u = 1f - t;
-            return u * u * u * p0 + 3f * u * u * t * c1 + 3f * u * t * t * c2 + t * t * t * p3;
+            int k = ctrlOffsets != null ? ctrlOffsets.Length : 0;
+            if (k == 0) return Vector3.LerpUnclamped(p0, pEnd, t);
+            if (k == 1)
+            {
+                Vector3 c = pEnd + ctrlOffsets[0];
+                float u = 1f - t;
+                return u * u * p0 + 2f * u * t * c + t * t * pEnd;
+            }
+            if (k == 2)
+            {
+                Vector3 c1 = pEnd + ctrlOffsets[0];
+                Vector3 c2 = pEnd + ctrlOffsets[1];
+                float u = 1f - t;
+                return u * u * u * p0 + 3f * u * u * t * c1 + 3f * u * t * t * c2 + t * t * t * pEnd;
+            }
+
+            int n = k + 2;
+            var pts = new Vector3[n];
+            pts[0] = p0;
+            for (int i = 0; i < k; i++) pts[i + 1] = pEnd + ctrlOffsets[i];
+            pts[n - 1] = pEnd;
+            for (int r = 1; r < n; r++)
+            {
+                for (int i = 0; i < n - r; i++)
+                    pts[i] = Vector3.LerpUnclamped(pts[i], pts[i + 1], t);
+            }
+            return pts[0];
         }
 
         Vector3 ResolvePosKey(PosKey key, IReadOnlyList<Transform> dancers, Transform rigRoot)
+            => ResolvePosKey(key, dancers, null, Vector3.zero, rigRoot);
+
+        Vector3 ResolvePosKey(PosKey key, IReadOnlyList<Transform> dancers, IReadOnlyList<DancerMetrics> metrics,
+                              Vector3 layerOffset, Transform rigRoot)
         {
             switch (key.SetType)
             {
@@ -1160,11 +1338,15 @@ namespace CGSSViewer.App
                     return key.PosDirect + key.Offset;
                 case 2: // Character
                 default:
-                    return ResolveCharacterPoint(key.CharaFlag, key.CharaParts, dancers) + key.Offset;
+                    return ResolveCharacterPoint(key.CharaFlag, key.CharaParts, dancers, metrics, layerOffset) + key.Offset;
             }
         }
 
         Vector3 ResolveLookAtKey(LookAtKey key, Vector3 camPos, IReadOnlyList<Transform> dancers, Transform rigRoot)
+            => ResolveLookAtKey(key, camPos, dancers, null, Vector3.zero, rigRoot);
+
+        Vector3 ResolveLookAtKey(LookAtKey key, Vector3 camPos, IReadOnlyList<Transform> dancers,
+                                 IReadOnlyList<DancerMetrics> metrics, Vector3 layerOffset, Transform rigRoot)
         {
             switch (key.LookAtType)
             {
@@ -1175,7 +1357,7 @@ namespace CGSSViewer.App
                     return camPos + Quaternion.Euler(key.Rotation) * (Vector3.forward * dist) + key.Offset;
                 case 0: // Character
                 default:
-                    return ResolveCharacterPoint(key.CharaFlag, key.CharaParts, dancers) + key.Offset;
+                    return ResolveCharacterPoint(key.CharaFlag, key.CharaParts, dancers, metrics, layerOffset) + key.Offset;
             }
         }
 
@@ -1187,10 +1369,11 @@ namespace CGSSViewer.App
             return Vector3.zero;
         }
 
-        Vector3 ResolveCharacterPoint(int charaFlag, int parts, IReadOnlyList<Transform> dancers)
+        Vector3 ResolveCharacterPoint(int charaFlag, int parts, IReadOnlyList<Transform> dancers,
+                                      IReadOnlyList<DancerMetrics> metrics, Vector3 layerOffset)
         {
             if (dancers == null || dancers.Count == 0)
-                return new Vector3(0f, DefaultPartHeight(parts), 0f);
+                return new Vector3(0f, DefaultPartHeight(parts), 0f) + layerOffset * 0.6181818f;
 
             Vector3 sum = Vector3.zero;
             int matched = 0;
@@ -1200,17 +1383,23 @@ namespace CGSSViewer.App
                 if ((charaFlag & (1 << slot)) == 0) continue;
                 var d = dancers[slot];
                 if (d == null) continue;
-                sum += PartWorldPos(d, parts);
+                DancerMetrics? m = (metrics != null && slot < metrics.Count) ? metrics[slot] : (DancerMetrics?)null;
+                float heightRatio = m.HasValue ? m.Value.HeightRatio : 0.6181818f;
+                sum += PartWorldPos(d, parts, m) + layerOffset * heightRatio;
                 matched++;
             }
 
             if (matched == 0 && dancers[0] != null)
-                return PartWorldPos(dancers[0], parts);
+            {
+                DancerMetrics? m0 = (metrics != null && metrics.Count > 0) ? metrics[0] : (DancerMetrics?)null;
+                float r0 = m0.HasValue ? m0.Value.HeightRatio : 0.6181818f;
+                return PartWorldPos(dancers[0], parts, m0) + layerOffset * r0;
+            }
 
             return matched > 0 ? sum / matched : new Vector3(0f, DefaultPartHeight(parts), 0f);
         }
 
-        Vector3 PartWorldPos(Transform dancerRoot, int parts)
+        Vector3 PartWorldPos(Transform dancerRoot, int parts, DancerMetrics? metrics)
         {
             if (!_boneCache.TryGetValue(dancerRoot, out var b))
             {
@@ -1230,43 +1419,63 @@ namespace CGSSViewer.App
                     }
                 }
                 b.ConstFaceHeight = b.Head != null
-                    ? Mathf.Clamp(b.Head.position.y - dancerRoot.position.y + 0.08f, 1.28f, 1.66f)
+                    ? Mathf.Clamp(b.Head.position.y - dancerRoot.position.y + 0.10f, 1.05f, 1.85f)
                     : 1.46f;
                 b.ConstChestHeight = b.Chest != null
-                    ? Mathf.Clamp(b.Chest.position.y - dancerRoot.position.y, 1.05f, 1.45f)
+                    ? Mathf.Clamp(b.Chest.position.y - dancerRoot.position.y, 0.85f, 1.55f)
                     : 1.24f;
                 b.ConstWaistHeight = b.Waist != null
-                    ? Mathf.Clamp(b.Waist.position.y - dancerRoot.position.y, 0.80f, 1.18f)
+                    ? Mathf.Clamp(b.Waist.position.y - dancerRoot.position.y, 0.65f, 1.30f)
                     : 0.98f;
+                // Static stand point (CharacterObject._liveCharaInitialPosition).
+                b.StandPos = dancerRoot.position;
                 _boneCache[dancerRoot] = b;
             }
 
+            float faceH = (metrics.HasValue && metrics.Value.InitialHeadHeight > 0.1f)
+                ? metrics.Value.InitialHeadHeight : b.ConstFaceHeight;
+            float chestH = (metrics.HasValue && metrics.Value.InitialChestHeight > 0.1f)
+                ? metrics.Value.InitialChestHeight : b.ConstChestHeight;
+            float waistH = (metrics.HasValue && metrics.Value.InitialWaistHeight > 0.1f)
+                ? metrics.Value.InitialWaistHeight : b.ConstWaistHeight;
+
             Vector3 baseXz = b.Waist != null ? b.Waist.position : dancerRoot.position;
-            float floorY = dancerRoot.position.y;
+            float floorY = (metrics.HasValue && metrics.Value.HasStandPos) ? metrics.Value.StandPos.y : dancerRoot.position.y;
+            // CharacterObject.get_liveCharaConstHeight*Position returns the static
+            // _liveCharaInitialPosition (the base stand point), NOT formationOffset or dancing body.
+            Vector3 standXz = (metrics.HasValue && metrics.Value.HasStandPos) ? metrics.Value.StandPos : b.StandPos;
 
             switch (parts)
             {
-                case 0: // Face
-                case 11: // AxisLockedFace
-                    return b.Head != null ? b.Head.position + new Vector3(0f, 0.08f, 0f) : new Vector3(baseXz.x, floorY + b.ConstFaceHeight, baseXz.z);
+                case 0: // Face (kLiveCharaHeadPositionOffset = (0, 0.10, 0))
+                    return b.Head != null ? b.Head.position + new Vector3(0f, 0.10f, 0f) : new Vector3(baseXz.x, floorY + faceH, baseXz.z);
+                case 11: // AxisLockedFace: follows the head on XZ, height locked
+                    return b.Head != null
+                        ? new Vector3(b.Head.position.x, floorY + faceH, b.Head.position.z)
+                        : new Vector3(baseXz.x, floorY + faceH, baseXz.z);
                 case 1: // Waist
+                    return b.Waist != null ? b.Waist.position : new Vector3(baseXz.x, floorY + waistH, baseXz.z);
                 case 13: // AxisLockedWaist
-                    return b.Waist != null ? b.Waist.position : new Vector3(baseXz.x, floorY + b.ConstWaistHeight, baseXz.z);
+                    return new Vector3(baseXz.x, floorY + waistH, baseXz.z);
                 case 2: // LeftHandWrist
                     return b.WristL != null ? b.WristL.position : new Vector3(baseXz.x, floorY + 1.10f, baseXz.z);
                 case 3: // RightHandAttach
                     return b.HandAttachR != null ? b.HandAttachR.position : new Vector3(baseXz.x, floorY + 1.10f, baseXz.z);
                 case 4: // Chest
+                    return b.Chest != null ? b.Chest.position : new Vector3(baseXz.x, floorY + chestH, baseXz.z);
                 case 12: // AxisLockedChest
-                    return b.Chest != null ? b.Chest.position : new Vector3(baseXz.x, floorY + b.ConstChestHeight, baseXz.z);
-                case 5: // Foot
-                    return new Vector3(baseXz.x, floorY + 0.08f, baseXz.z);
+                    return b.Chest != null
+                        ? new Vector3(b.Chest.position.x, floorY + chestH, b.Chest.position.z)
+                        : new Vector3(baseXz.x, floorY + chestH, baseXz.z);
+                case 5: // Foot: CharacterObject.get_liveCharaFootPosition = (Chest.x, floorY, Chest.z)
+                    Vector3 footXz = b.Chest != null ? b.Chest.position : baseXz;
+                    return new Vector3(footXz.x, floorY, footXz.z);
                 case 6: // ConstHeightFace
-                    return new Vector3(baseXz.x, floorY + b.ConstFaceHeight, baseXz.z);
+                    return new Vector3(standXz.x, floorY + faceH, standXz.z);
                 case 7: // ConstHeightWaist
-                    return new Vector3(baseXz.x, floorY + b.ConstWaistHeight, baseXz.z);
+                    return new Vector3(standXz.x, floorY + waistH, standXz.z);
                 case 8: // ConstHeightChest
-                    return new Vector3(baseXz.x, floorY + b.ConstChestHeight, baseXz.z);
+                    return new Vector3(standXz.x, floorY + chestH, standXz.z);
                 case 9: // RightHandWrist
                     return b.WristR != null ? b.WristR.position : new Vector3(baseXz.x, floorY + 1.10f, baseXz.z);
                 case 10: // LeftHandAttach
@@ -1280,9 +1489,9 @@ namespace CGSSViewer.App
         {
             switch (parts)
             {
-                case 0: case 6: case 11: return 1.38f;
-                case 1: case 7: case 13: return 0.96f;
-                case 5: return 0.08f;
+                case 0: case 6: case 11: return 1.46f;
+                case 1: case 7: case 13: return 0.98f;
+                case 5: return 0f;
                 default: return 1.20f;
             }
         }
@@ -1338,6 +1547,18 @@ namespace CGSSViewer.App
                         merged.FovKeys.AddRange(sheet.FovKeys);
                         merged.RollKeys.Clear();
                         merged.RollKeys.AddRange(sheet.RollKeys);
+                        merged.CameraLayerKeys.Clear();
+                        merged.CameraLayerKeys.AddRange(sheet.CameraLayerKeys);
+                    }
+                    else if (merged.CameraLayerKeys.Count == 0 && sheet.CameraLayerKeys.Count > 0)
+                    {
+                        merged.CameraLayerKeys.AddRange(sheet.CameraLayerKeys);
+                    }
+
+                    for (int s = 0; s < 5; s++)
+                    {
+                        if (merged.FormationOffsetKeys[s].Count == 0 && sheet.FormationOffsetKeys[s].Count > 0)
+                            merged.FormationOffsetKeys[s].AddRange(sheet.FormationOffsetKeys[s]);
                     }
 
                     foreach (var kv in sheet.Color1Tracks)
@@ -2112,6 +2333,40 @@ namespace CGSSViewer.App
                 });
             }
 
+            foreach (var d in GetThisList(root, "cameraLayerKeys"))
+            {
+                tl.CameraLayerKeys.Add(new CameraLayerKey
+                {
+                    Frame = GetInt(d, "frame"),
+                    InterpolateType = GetInt(d, "interpolateType"),
+                    Curve = GetCurve(d),
+                    EasingType = GetInt(d, "easingType"),
+                    LayerOffset = GetVec3(d, "layerOffset"),
+                });
+            }
+
+            if (root.TryGetValue("formationOffsetSet", out object foObj) && foObj is Dictionary<string, object> foSet)
+            {
+                string[] slotKeyNames = { "centerKeys", "left1Keys", "right1Keys", "left2Keys", "right2Keys" };
+                for (int s = 0; s < slotKeyNames.Length; s++)
+                {
+                    foreach (var kd in GetThisList(foSet, slotKeyNames[s]))
+                    {
+                        tl.FormationOffsetKeys[s].Add(new FormationOffsetKey
+                        {
+                            Frame = GetInt(kd, "frame"),
+                            InterpolateType = GetInt(kd, "interpolateType"),
+                            Curve = GetCurve(kd),
+                            EasingType = GetInt(kd, "easingType"),
+                            PosXZ = GetVec2(kd, "posXZ", Vector2.zero),
+                            PosY = GetFloat(kd, "posY", 0f),
+                            RotY = GetFloat(kd, "rotY", 0f),
+                            Visible = GetInt(kd, "visible", 1) != 0,
+                        });
+                    }
+                }
+            }
+
             foreach (var elem in GetObjectArray(root, "bgColor1List"))
             {
                 string trackName = GetString(elem, "name");
@@ -2362,6 +2617,7 @@ namespace CGSSViewer.App
                         EyeR = GetInt(kd, "eyeRFlag", 0),
                         IsNop = (attr & 65536) != 0,
                         IsBlink = (attr & 131072) != 0,
+                        Speed = GetInt(kd, "eyeSpeed", 1),
                     });
                 }
                 foreach (var kd in GetThisList(fSet, "mouthKeys"))
@@ -2371,15 +2627,21 @@ namespace CGSSViewer.App
                     {
                         Frame = GetInt(kd, "frame"),
                         Mouth = GetInt(kd, "mouthFlag", 0),
+                        MouthSize = GetInt(kd, "mouthSizeFlag", 1),
+                        Speed = GetInt(kd, "mouthSpeed", 0),
                         IsNop = (attr & 65536) != 0,
                     });
                 }
                 foreach (var kd in GetThisList(fSet, "faceKeys"))
                 {
+                    int attr = GetInt(kd, "attribute", 0);
                     tl.CenterFaceKeys.Add(new FacialFaceKey
                     {
                         Frame = GetInt(kd, "frame"),
                         FaceFlag = GetInt(kd, "faceFlag", 0),
+                        FaceSlotIdx = GetInt(kd, "faceSlotIdx", 0),
+                        IsEyeNop = (attr & 131072) != 0,
+                        CheekControl = GetInt(kd, "_cheekControl", 0),
                     });
                 }
             }
@@ -2390,7 +2652,9 @@ namespace CGSSViewer.App
                 {
                     Frame = GetInt(kd, "frame"),
                     CharacterMask = GetInt(kd, "character", 31),
-                    Vowel = GetInt(kd, "vowel", 7),
+                    Vowel = GetInt(kd, "vowel", 6),
+                    IsSmall = (GetInt(kd, "attribute", 0) & 65536) != 0,
+                    Speed = GetInt(kd, "mouthSpeed", 0),
                 });
             }
 
