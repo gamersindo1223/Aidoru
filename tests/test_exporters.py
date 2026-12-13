@@ -1,7 +1,7 @@
-"""Exporter re-import verification tests (PLAN.md §6 & §8).
+"""Exporter re-import and geometry verification tests (PLAN.md §6 & §8).
 
-Verifies that exported glTF 2.0 and FBX ASCII 7.4 files re-import cleanly
-and match expected vertex counts, bone counts, and texture presence.
+Verifies that exported GLB, glTF 2.0, ASCII FBX 7.4, and OBJ + MTL files pass
+strict structural, texture, skinning round-trip, and bounding-box validation.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.re.config import load_game_config  # noqa: E402
+from tools.validate_export import validate_model  # noqa: E402
 
 
 class TestExporters(unittest.TestCase):
@@ -30,53 +31,72 @@ class TestExporters(unittest.TestCase):
         if not cls.exe.is_file():
             raise unittest.SkipTest("CGSSViewer.exe not built")
 
-    def test_viewer_gltf_and_fbx_export_reimport(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="cgss_exp_") as tmp:
+    def _run_all_formats_check(self, chara: str, costume: str) -> None:
+        with tempfile.TemporaryDirectory(prefix=f"cgss_exp_{chara}_") as tmp:
             tmp_dir = Path(tmp)
+            glb_dir = tmp_dir / "glb"
             gltf_dir = tmp_dir / "gltf"
             fbx_dir = tmp_dir / "fbx"
+            obj_dir = tmp_dir / "obj"
 
-            r1 = subprocess.run(
-                [str(self.exe), "--chara", "0020", "--costume", "9001", "--export-gltf", str(gltf_dir)],
+            res = subprocess.run(
+                [
+                    str(self.exe),
+                    "--chara", chara,
+                    "--costume", costume,
+                    "--export-glb", str(glb_dir),
+                    "--export-gltf", str(gltf_dir),
+                    "--export-fbx", str(fbx_dir),
+                    "--export-obj", str(obj_dir),
+                ],
                 capture_output=True,
                 text=True,
                 timeout=120,
             )
-            self.assertEqual(r1.returncode, 0, r1.stderr)
-            gltf_path = gltf_dir / "0020.gltf"
-            self.assertTrue(gltf_path.is_file(), "missing 0020.gltf")
+            self.assertEqual(res.returncode, 0, res.stderr)
 
+            glb_path = glb_dir / f"{chara}.glb"
+            gltf_path = gltf_dir / f"{chara}.gltf"
+            fbx_path = fbx_dir / f"{chara}.fbx"
+            obj_path = obj_dir / f"{chara}.obj"
+
+            for p in (glb_path, gltf_path, fbx_path, obj_path):
+                self.assertTrue(p.is_file(), f"missing exported file {p.name}")
+
+            # Strict schema + FK skinning + texture + geometry validation across all 4 formats
+            reports = {fmt: validate_model(p) for fmt, p in [
+                ("glb", glb_path), ("gltf", gltf_path), ("fbx", fbx_path), ("obj", obj_path)
+            ]}
+            for fmt, rep in reports.items():
+                self.assertTrue(rep.ok, f"{chara} {fmt} failed validation: {rep.errors}")
+                self.assertGreater(rep.stats["vertices"], 1000)
+                self.assertGreater(rep.stats["triangles"], 1000)
+
+            # Verify glTF / GLB skin joints and external files
             doc = json.loads(gltf_path.read_text(encoding="utf-8"))
             self.assertEqual(doc["asset"]["version"], "2.0")
-            self.assertGreater(len(doc["meshes"]), 0)
             self.assertGreater(len(doc["skins"][0]["joints"]), 50)
             bin_path = gltf_dir / doc["buffers"][0]["uri"]
             self.assertTrue(bin_path.is_file())
             self.assertEqual(bin_path.stat().st_size, doc["buffers"][0]["byteLength"])
-            self.assertGreater(len(doc.get("images", [])), 0)
             with Image.open(gltf_dir / doc["images"][0]["uri"]) as img:
                 self.assertGreater(img.width, 0)
 
-            gltf_verts = sum(
-                doc["accessors"][prim["attributes"]["POSITION"]]["count"]
-                for m in doc["meshes"]
-                for prim in m["primitives"]
-            )
-            self.assertGreater(gltf_verts, 1000)
-
-            r2 = subprocess.run(
-                [str(self.exe), "--chara", "0020", "--costume", "9001", "--export-fbx", str(fbx_dir)],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            self.assertEqual(r2.returncode, 0, r2.stderr)
-            fbx_path = fbx_dir / "0020.fbx"
-            self.assertTrue(fbx_path.is_file(), "missing 0020.fbx")
+            # Verify FBX 7.4 ASCII structure
             fbx_text = fbx_path.read_text(encoding="utf-8")
             self.assertIn("FBXVersion: 7400", fbx_text)
             fbx_verts = sum(int(m.group(1)) // 3 for m in re.finditer(r"Vertices:\s*\*(\d+)", fbx_text))
             self.assertGreater(fbx_verts, 1000)
+
+            # All 4 formats must produce identical world bounding height (head-on-neck alignment)
+            heights = [rep.stats["height_m"] for rep in reports.values()]
+            self.assertLess(max(heights) - min(heights), 0.01, f"height mismatch across formats: {heights}")
+
+    def test_viewer_gltf_and_fbx_export_reimport(self) -> None:
+        self._run_all_formats_check("0020", "9001")
+
+    def test_viewer_hq_nonreadable_bundle_export_all_formats(self) -> None:
+        self._run_all_formats_check("0234", "3201")
 
 
 if __name__ == "__main__":

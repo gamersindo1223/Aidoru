@@ -18,6 +18,7 @@ namespace CGSSViewer.App
         static Texture2D _texBtnHover;
         static Texture2D _texAccent;
         static Texture2D _texAccentPink;
+        static Texture2D _texAccentRed;
         static Texture2D _texInput;
         static Texture2D _texRowHover;
         static Texture2D _texRowAlt;
@@ -30,6 +31,7 @@ namespace CGSSViewer.App
         public static GUIStyle Button { get; private set; }
         public static GUIStyle ButtonActive { get; private set; }
         public static GUIStyle ButtonPink { get; private set; }
+        public static GUIStyle ButtonRecord { get; private set; }
         public static GUIStyle Tab { get; private set; }
         public static GUIStyle TabActive { get; private set; }
         public static GUIStyle ListRow { get; private set; }
@@ -70,6 +72,7 @@ namespace CGSSViewer.App
             _texBtnHover = Solid(new Color(0.21f, 0.27f, 0.39f, 0.98f));
             _texAccent = Solid(new Color(0.22f, 0.49f, 0.92f, 0.96f));
             _texAccentPink = Solid(new Color(0.86f, 0.27f, 0.55f, 0.96f));
+            _texAccentRed = Solid(new Color(0.86f, 0.16f, 0.22f, 0.97f));
             _texInput = Solid(new Color(0.04f, 0.05f, 0.08f, 0.96f));
             _texRowHover = Solid(new Color(0.18f, 0.24f, 0.35f, 0.80f));
             _texRowAlt = Solid(new Color(1f, 1f, 1f, 0.025f));
@@ -120,6 +123,7 @@ namespace CGSSViewer.App
             Button = MakeBtnStyle(_texBtn, _texBtnHover, new Color(0.92f, 0.95f, 1f), 11, FontStyle.Normal);
             ButtonActive = MakeBtnStyle(_texAccent, _texAccent, Color.white, 11, FontStyle.Bold);
             ButtonPink = MakeBtnStyle(_texAccentPink, _texAccentPink, Color.white, 11, FontStyle.Bold);
+            ButtonRecord = MakeBtnStyle(_texAccentRed, _texAccentRed, Color.white, 11, FontStyle.Bold);
 
             Tab = MakeBtnStyle(_texBtn, _texBtnHover, new Color(0.84f, 0.89f, 0.97f), 12, FontStyle.Normal);
             TabActive = MakeBtnStyle(_texAccent, _texAccent, Color.white, 12, FontStyle.Bold);

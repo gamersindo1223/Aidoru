@@ -166,7 +166,7 @@ namespace CGSSViewer.Assets
                     int blobEnd = stringsStart + stringSize;
                     if (blobEnd < 0 || blobEnd > d.Length) return null;
 
-                    if (classId == ClassTexture2D || classId == 21 || classId == 48 || classId == 114)
+                    if (classId == ClassTexture2D || classId == 21 || classId == 43 || classId == 48 || classId == 114)
                         nodes = ParseTypeTreeBlob(d, nodesStart, nodeCount, stride, stringsStart, stringSize);
 
                     p = blobEnd;
@@ -271,6 +271,75 @@ namespace CGSSViewer.Assets
         {
             if (typeId < 0 || typeId >= TypeTrees.Count) return null;
             return TypeTrees[typeId];
+        }
+
+        /// <summary>
+        /// Sets <c>m_IsReadable</c>, <c>m_KeepVertices</c>, and <c>m_KeepIndices</c>
+        /// to <c>1</c> in-place on every <c>Mesh</c> (class 43) object in the serialized
+        /// file so runtime model exporters can read vertices, UVs, and skin weights
+        /// on every bundle (including <c>_hq</c> meshes shipped with CPU read disabled).
+        /// </summary>
+        public int PatchMeshesReadable(byte[] d, int baseOffset = 0)
+        {
+            int patched = 0;
+            for (int i = 0; i < Objects.Count; i++)
+            {
+                var obj = Objects[i];
+                if (ClassIdOf(obj.TypeId) != 43) continue;
+                var tree = TypeTreeOf(obj.TypeId);
+                if (tree == null || tree.Length < 2) continue;
+
+                int p = baseOffset + obj.Offset;
+                int end = p + obj.Size;
+                if (p < 0 || end > d.Length) continue;
+
+                int idx = 1;
+                byte lastCompression = 0;
+                bool sawCompression = false;
+                bool didPatch = false;
+                while (idx < tree.Length && tree[idx].Level == 1)
+                {
+                    string name = tree[idx].Name;
+                    if (name == "m_MeshCompression" && tree[idx].ByteSize == 1)
+                    {
+                        if (p + 1 > end) break;
+                        lastCompression = d[p];
+                        sawCompression = true;
+                        p++;
+                        if ((tree[idx].MetaFlag & AlignMetaFlag) != 0) p = (p + 3) & ~3;
+                        idx++;
+                    }
+                    else if ((name == "m_IsReadable" || name == "m_KeepVertices" || name == "m_KeepIndices") &&
+                             tree[idx].ByteSize == 1)
+                    {
+                        if (p + 1 > end) break;
+                        // Sanity guard: compression must be 0..3 and bool byte must be 0 or 1.
+                        if ((!sawCompression || lastCompression <= 3) && (d[p] == 0 || d[p] == 1))
+                        {
+                            if (d[p] == 0)
+                            {
+                                d[p] = 1;
+                                didPatch = true;
+                            }
+                        }
+                        else
+                        {
+                            break;
+                        }
+                        p++;
+                        if ((tree[idx].MetaFlag & AlignMetaFlag) != 0) p = (p + 3) & ~3;
+                        idx++;
+                        if (name == "m_KeepIndices") break;
+                    }
+                    else
+                    {
+                        if (!SkipGenericNode(d, ref p, end, tree, ref idx))
+                            break;
+                    }
+                }
+                if (didPatch) patched++;
+            }
+            return patched;
         }
 
         /// <summary>

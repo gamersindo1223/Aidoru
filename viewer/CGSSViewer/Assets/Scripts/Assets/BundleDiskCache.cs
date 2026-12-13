@@ -30,7 +30,7 @@ namespace CGSSViewer.Assets
         }
 
         public static string KeyOf(string hash) =>
-            $"{hash}_v{CgssCacheConfig.PipelineVersion}";
+            $"{hash}_v{CgssCacheConfig.PipelineVersion}r";
 
         public bool TryGet(string hash, out byte[] data)
         {

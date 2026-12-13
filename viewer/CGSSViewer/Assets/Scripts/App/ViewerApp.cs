@@ -76,8 +76,19 @@ namespace CGSSViewer.App
         int _bgPreset;
         float _freeFov = 26f;
 
+        string _exportGlbDir;
         string _exportGltfDir;
         string _exportFbxDir;
+        string _exportObjDir;
+        string _recordPath;
+        float _recordSecs = 3f;
+        int _recordCliFps = 30;
+        int _recordCliW = 1280;
+        int _recordCliH = 720;
+        bool _cliRecordingActive;
+        VideoRecorder _recorder;
+        int _recordFps = 30;
+        bool _record1080p;
         string _benchOut;
         Coroutine _audioPlayback;
         bool _jukebox;
@@ -93,8 +104,10 @@ namespace CGSSViewer.App
 
         // UI state (strictly non-overlapping docks)
         bool _hideUi;
+        bool _wantHideUi;
+        float _hideUiHintUntil;
         int _leftTab;           // 0 = Idols & Costumes, 1 = Live MV & Unit
-        int _rightTab;          // 0 = Face & Gear, 1 = Light & Cam
+        int _rightTab;          // 0 = Face & Gear, 1 = Cam & Export
         bool _collapseLeft;
         bool _collapseRight;
         string _idolSearch = "";
@@ -145,6 +158,7 @@ namespace CGSSViewer.App
         Vector3 _dragFrom;
 
         Vector2 _idolScroll;
+        Vector2 _rightScroll;
 
         void Start()
         {
@@ -334,21 +348,51 @@ namespace CGSSViewer.App
             }
             if (!string.IsNullOrEmpty(_benchOut))
                 StartCoroutine(RunBenchmark(_benchOut));
+            if (_wantHideUi)
+            {
+                _hideUi = true;
+                _hideUiHintUntil = 0f;
+            }
+            if (!string.IsNullOrEmpty(_recordPath))
+            {
+                StartCoroutine(CaptureRecording());
+                return;
+            }
+            bool didExport = false;
+            if (!string.IsNullOrEmpty(_exportGlbDir) && _builder?.Root != null)
+            {
+                didExport = true;
+                if (ModelExporter.ExportGlb(_builder.Root, _exportGlbDir, _builder.CharaId ?? "model", out string p, out string err))
+                    Debug.Log($"[export] glb -> {p}");
+                else
+                    Debug.LogError($"[export] glb failed: {err}");
+            }
             if (!string.IsNullOrEmpty(_exportGltfDir) && _builder?.Root != null)
             {
+                didExport = true;
                 if (ModelExporter.ExportGltf(_builder.Root, _exportGltfDir, _builder.CharaId ?? "model", out string p, out string err))
                     Debug.Log($"[export] gltf -> {p}");
                 else
                     Debug.LogError($"[export] gltf failed: {err}");
-                Application.Quit();
-                return;
             }
             if (!string.IsNullOrEmpty(_exportFbxDir) && _builder?.Root != null)
             {
+                didExport = true;
                 if (ModelExporter.ExportFbxAscii(_builder.Root, _exportFbxDir, _builder.CharaId ?? "model", out string p, out string err))
                     Debug.Log($"[export] fbx -> {p}");
                 else
                     Debug.LogError($"[export] fbx failed: {err}");
+            }
+            if (!string.IsNullOrEmpty(_exportObjDir) && _builder?.Root != null)
+            {
+                didExport = true;
+                if (ModelExporter.ExportObj(_builder.Root, _exportObjDir, _builder.CharaId ?? "model", out string p, out string err))
+                    Debug.Log($"[export] obj -> {p}");
+                else
+                    Debug.LogError($"[export] obj failed: {err}");
+            }
+            if (didExport)
+            {
                 Application.Quit();
                 return;
             }
@@ -765,8 +809,24 @@ namespace CGSSViewer.App
                     case "--sprite": _wantSprites = true; _wantSprite = Next(args, ref i); break;
                     case "--room": _wantRoom = true; _wantRoomAt = Int(Next(args, ref i)); break;
                     case "--uv": _wantUv = Next(args, ref i); break;
+                    case "--hide-ui": _wantHideUi = true; break;
+                    case "--export-glb": _exportGlbDir = Next(args, ref i); break;
                     case "--export-gltf": _exportGltfDir = Next(args, ref i); break;
                     case "--export-fbx": _exportFbxDir = Next(args, ref i); break;
+                    case "--export-obj": _exportObjDir = Next(args, ref i); break;
+                    case "--record": _recordPath = Next(args, ref i); break;
+                    case "--record-secs":
+                        if (float.TryParse(Next(args, ref i), System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out float rs) && rs > 0.1f)
+                            _recordSecs = rs;
+                        break;
+                    case "--record-fps":
+                        if (int.TryParse(Next(args, ref i), out int rfps) && rfps >= 10 && rfps <= 120)
+                            _recordCliFps = rfps;
+                        break;
+                    case "--record-res":
+                        ParseResArg(Next(args, ref i));
+                        break;
                     case "--bench": _benchOut = Next(args, ref i); break;
                 }
             }
@@ -774,6 +834,19 @@ namespace CGSSViewer.App
 
         static string Next(string[] args, ref int i) => i + 1 >= args.Length ? null : args[++i];
         static int Int(string value) => int.TryParse(value, out int parsed) ? parsed : 0;
+
+        void ParseResArg(string spec)
+        {
+            if (string.IsNullOrEmpty(spec)) return;
+            var parts = spec.ToLowerInvariant().Split('x');
+            if (parts.Length == 2 &&
+                int.TryParse(parts[0], out int w) && int.TryParse(parts[1], out int h) &&
+                w >= 160 && h >= 120)
+            {
+                _recordCliW = w;
+                _recordCliH = h;
+            }
+        }
 
         static T Safe<T>(Func<T> make, string label) where T : class
         {
@@ -1269,6 +1342,8 @@ namespace CGSSViewer.App
 
         void OnDestroy()
         {
+            _recorder?.Dispose();
+            _recorder = null;
             ClearUnitFollowers();
             _builder?.Dispose();
             _liveEffects?.Dispose();
@@ -1367,10 +1442,12 @@ namespace CGSSViewer.App
             if (Input.GetKeyDown(KeyCode.Escape))
             {
                 if (_editingUnitSlot >= 0) _editingUnitSlot = -1;
-                else _hideUi = !_hideUi;
+                else SetHideUi(!_hideUi);
             }
             if (Input.GetKeyDown(KeyCode.Tab))
-                _hideUi = !_hideUi;
+                SetHideUi(!_hideUi);
+            if (Input.GetKeyDown(KeyCode.F9))
+                ToggleRecording();
 
             bool overUi = !_hideUi && UiTheme.IsPointerOverUi();
 
@@ -1430,6 +1507,7 @@ namespace CGSSViewer.App
             bool typing = GUIUtility.keyboardControl != 0;
             if (!typing)
             {
+                if (Input.GetKeyDown(KeyCode.H)) SetHideUi(!_hideUi);
                 if (Input.GetKeyDown(KeyCode.RightArrow)) LoadIdol(_idolAt + 1, 0);
                 if (Input.GetKeyDown(KeyCode.LeftArrow)) LoadIdol(_idolAt - 1, 0);
                 if (Input.GetKeyDown(KeyCode.UpArrow)) LoadIdol(_idolAt, _costumeAt + 1);
@@ -1519,6 +1597,9 @@ namespace CGSSViewer.App
 
             if (_cam != null)
                 Shader.SetGlobalFloat("_CGSSCameraFov", _cam.fieldOfView);
+
+            if (_recorder != null && _recorder.IsRecording && !_cliRecordingActive)
+                _recorder.CaptureFrame();
         }
 
         void SyncLiveFrameVisuals(float t)
@@ -1904,10 +1985,24 @@ namespace CGSSViewer.App
 
             if (_hideUi)
             {
-                var pill = new Rect(Screen.width - 142f, 10f, 132f, 26f);
-                UiTheme.RegisterRect(pill);
-                if (GUI.Button(pill, "Show UI (Tab / Esc)", UiTheme.Button))
-                    _hideUi = false;
+                bool hoverCorner = Input.mousePosition.x >= Screen.width - 270f &&
+                                   Input.mousePosition.y >= Screen.height - 56f;
+                bool showHint = hoverCorner || Time.unscaledTime < _hideUiHintUntil;
+                if (showHint)
+                {
+                    var pill = new Rect(Screen.width - 148f, 10f, 138f, 26f);
+                    UiTheme.RegisterRect(pill);
+                    if (GUI.Button(pill, "Show UI (H / Tab)", UiTheme.Button))
+                        SetHideUi(false);
+
+                    if (_recorder != null && _recorder.IsRecording)
+                    {
+                        var recPill = new Rect(Screen.width - 276f, 10f, 122f, 26f);
+                        UiTheme.RegisterRect(recPill);
+                        if (GUI.Button(recPill, $"■ REC {FormatClock(_recorder.ElapsedSeconds)}", UiTheme.ButtonRecord))
+                            StopRecording();
+                    }
+                }
                 return;
             }
 
@@ -1932,33 +2027,63 @@ namespace CGSSViewer.App
         {
             UiTheme.DrawBox(new Rect(0, 0, Screen.width, 58f), true);
 
-            // Row 1: Breadcrumb status + window actions
-            GUI.Label(new Rect(14f, 4f, Screen.width - 250f, 22f), _status, UiTheme.Title);
+            // Row 1: Breadcrumb status + recording & window actions
+            GUI.Label(new Rect(14f, 4f, Screen.width - 332f, 22f), _status, UiTheme.Title);
 
-            if (GUI.Button(new Rect(Screen.width - 216f, 4f, 96f, 22f), "Hide UI (Tab)", UiTheme.Button))
-                _hideUi = true;
-            if (GUI.Button(new Rect(Screen.width - 114f, 4f, 104f, 22f),
+            bool recActive = _recorder != null && _recorder.IsRecording;
+            string recLabel = recActive ? $"■ REC {FormatClock(_recorder.ElapsedSeconds)}" : "● Rec (F9)";
+            if (GUI.Button(new Rect(Screen.width - 310f, 4f, 102f, 22f), recLabel,
+                           recActive ? UiTheme.ButtonRecord : UiTheme.Button))
+                ToggleRecording();
+
+            if (GUI.Button(new Rect(Screen.width - 204f, 4f, 88f, 22f), "Hide UI (H)", UiTheme.Button))
+                SetHideUi(true);
+            if (GUI.Button(new Rect(Screen.width - 112f, 4f, 102f, 22f),
                            Screen.fullScreen ? "Windowed (F11)" : "Fullscreen (F11)", UiTheme.Button))
                 ToggleFullscreen();
 
-            // Row 2: Workspace Mode Tabs (left) + Model Exporters (right)
+            // Row 2: Workspace Mode Tabs (left) + Model Exporters (right, adaptive so zero overlap even at 960px)
             string[] modes = { "Idol 3D", "Live MV", "Story", "Cards", "2D Sprites", "3D Room", "Comics", "Assets" };
             int activeMode = ActiveModeIndex();
-            float x = 12f, y = 30f, w = 84f, h = 24f;
+            bool showExports = _builder?.Root != null && !_storyMode && !_comicMode;
+            float exportStripW = showExports ? (Screen.width >= 1060 ? 304f : 254f) : 0f;
+            float availTabW = Mathf.Max(420f, Screen.width - 24f - exportStripW);
+            float gap = 3f;
+            float w = Mathf.Clamp((availTabW - gap * (modes.Length - 1)) / modes.Length, 52f, 84f);
+            float x = 12f, y = 30f, h = 24f;
 
             for (int i = 0; i < modes.Length; i++)
             {
                 var style = i == activeMode ? UiTheme.TabActive : UiTheme.Tab;
-                if (GUI.Button(new Rect(x + i * (w + 4f), y, w, h), modes[i], style))
+                if (GUI.Button(new Rect(x + i * (w + gap), y, w, h), modes[i], style))
                     SwitchWorkspaceMode(i);
             }
 
-            if (_builder?.Root != null && !_storyMode && !_comicMode)
+            if (showExports)
             {
-                if (GUI.Button(new Rect(Screen.width - 178f, y, 80f, h), "Export glTF", UiTheme.Button))
-                    ExportCurrentModel(false);
-                if (GUI.Button(new Rect(Screen.width - 92f, y, 82f, h), "Export FBX", UiTheme.Button))
-                    ExportCurrentModel(true);
+                bool wide = Screen.width >= 1060;
+                float glbW = wide ? 82f : 56f;
+                float gltfW = wide ? 50f : 44f;
+                float fbxW = wide ? 48f : 42f;
+                float objW = wide ? 48f : 42f;
+                float dirW = wide ? 52f : 46f;
+                float rx = Screen.width - 10f;
+
+                rx -= dirW;
+                if (GUI.Button(new Rect(rx, y, dirW, h), "Folder", UiTheme.Button))
+                    OpenFolder(Path.Combine(ViewerPaths.Root, "work", "export_viewer"));
+                rx -= objW + 4f;
+                if (GUI.Button(new Rect(rx, y, objW, h), "OBJ", UiTheme.Button))
+                    ExportCurrentModel("obj");
+                rx -= fbxW + 4f;
+                if (GUI.Button(new Rect(rx, y, fbxW, h), "FBX", UiTheme.Button))
+                    ExportCurrentModel("fbx");
+                rx -= gltfW + 4f;
+                if (GUI.Button(new Rect(rx, y, gltfW, h), "glTF", UiTheme.Button))
+                    ExportCurrentModel("gltf");
+                rx -= glbW + 4f;
+                if (GUI.Button(new Rect(rx, y, glbW, h), wide ? "Export GLB" : "GLB", UiTheme.ButtonActive))
+                    ExportCurrentModel("glb");
             }
         }
 
@@ -2300,7 +2425,7 @@ namespace CGSSViewer.App
             if (GUI.Button(new Rect(area.x + 6f, area.y + 6f, tabW, 24f), "Face & Gear",
                            _rightTab == 0 ? UiTheme.TabActive : UiTheme.Tab))
                 _rightTab = 0;
-            if (GUI.Button(new Rect(area.x + 10f + tabW, area.y + 6f, tabW, 24f), "Light & Cam",
+            if (GUI.Button(new Rect(area.x + 10f + tabW, area.y + 6f, tabW, 24f), "Cam & Export",
                            _rightTab == 1 ? UiTheme.TabActive : UiTheme.Tab))
                 _rightTab = 1;
             if (GUI.Button(new Rect(area.xMax - 32f, area.y + 6f, 26f, 24f), "▶", UiTheme.Button))
@@ -2374,6 +2499,7 @@ namespace CGSSViewer.App
         void DrawLightingAndCameraTab(Rect inner)
         {
             GUILayout.BeginArea(inner);
+            _rightScroll = GUILayout.BeginScrollView(_rightScroll, false, false);
 
             GUILayout.Label($"Key Light Intensity: {_lightIntensity:F2}", UiTheme.Section);
             float ni = GUILayout.HorizontalSlider(_lightIntensity, 0.2f, 2.5f);
@@ -2414,9 +2540,9 @@ namespace CGSSViewer.App
 
             if (_live?.Current != null && _live.HasDirectorCamera)
             {
-                GUILayout.Space(8f);
+                GUILayout.Space(6f);
                 if (GUILayout.Button(_liveCam ? "Camera: Cutt Director (C)" : "Camera: Free Orbit (C)",
-                                     _liveCam ? UiTheme.ButtonActive : UiTheme.Button, GUILayout.Height(26f)))
+                                     _liveCam ? UiTheme.ButtonActive : UiTheme.Button, GUILayout.Height(24f)))
                 {
                     _liveCam = !_liveCam;
                     if (!_liveCam) _cam.fieldOfView = _freeFov;
@@ -2424,6 +2550,39 @@ namespace CGSSViewer.App
                 }
             }
 
+            GUILayout.Space(10f);
+            bool recActive = _recorder != null && _recorder.IsRecording;
+            GUILayout.Label("Video Recording (F9)", UiTheme.Section);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button(_record1080p ? "1080p" : "720p", UiTheme.Button, GUILayout.Height(22f)) && !recActive)
+                _record1080p = !_record1080p;
+            if (GUILayout.Button($"{_recordFps} fps", UiTheme.Button, GUILayout.Height(22f)) && !recActive)
+                _recordFps = _recordFps == 30 ? 60 : 30;
+            if (GUILayout.Button("Folder", UiTheme.Button, GUILayout.Height(22f)))
+                OpenFolder(Path.Combine(ViewerPaths.Root, "work", "recordings"));
+            GUILayout.EndHorizontal();
+
+            if (GUILayout.Button(
+                    recActive ? $"■ Stop Recording ({FormatClock(_recorder.ElapsedSeconds)})" : "● Record Clean Video (F9)",
+                    recActive ? UiTheme.ButtonRecord : UiTheme.ButtonPink, GUILayout.Height(24f)))
+                ToggleRecording();
+
+            GUILayout.Label(
+                VideoRecorder.HasFfmpeg ? "Encoder: ffmpeg H.264 MP4 (+Song Audio)" : "Encoder: PNG sequence (ffmpeg not on PATH)",
+                UiTheme.Hint);
+
+            GUILayout.Space(8f);
+            GUILayout.Label("Export 3D Model", UiTheme.Section);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("GLB (Packed)", UiTheme.ButtonActive, GUILayout.Height(23f))) ExportCurrentModel("glb");
+            if (GUILayout.Button("glTF 2.0", UiTheme.Button, GUILayout.Height(23f))) ExportCurrentModel("gltf");
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("FBX 7.4", UiTheme.Button, GUILayout.Height(23f))) ExportCurrentModel("fbx");
+            if (GUILayout.Button("OBJ + MTL", UiTheme.Button, GUILayout.Height(23f))) ExportCurrentModel("obj");
+            GUILayout.EndHorizontal();
+
+            GUILayout.EndScrollView();
             GUILayout.EndArea();
         }
 
@@ -2543,7 +2702,7 @@ namespace CGSSViewer.App
 
         void DrawFooterBar()
         {
-            DrawFooterText("Right-drag: Orbit  ·  Middle/Shift-drag: Pan  ·  Wheel: Zoom  ·  Space: Play/Pause  ·  C: Director/Free Cam  ·  Tab / Esc: Toggle UI  ·  F11: Fullscreen");
+            DrawFooterText("Right-drag: Orbit  ·  Shift/Mid-drag: Pan  ·  Wheel: Zoom  ·  Space: Play/Pause  ·  C: Cam  ·  H / Tab: Hide UI  ·  F9: Record  ·  F11: Fullscreen");
         }
 
         static void DrawFooterText(string text)
@@ -2621,15 +2780,180 @@ namespace CGSSViewer.App
             Application.Quit();
         }
 
-        void ExportCurrentModel(bool fbx)
+        void SetHideUi(bool hide)
+        {
+            _hideUi = hide;
+            if (hide) _hideUiHintUntil = Time.unscaledTime + 2.5f;
+        }
+
+        void ToggleRecording()
+        {
+            if (_recorder != null && _recorder.IsRecording)
+                StopRecording();
+            else
+                StartRecording();
+        }
+
+        void StartRecording(string customPath = null, int? fpsOverride = null, int? widthOverride = null, int? heightOverride = null)
+        {
+            if (_cam == null) { _status = "record: no camera"; return; }
+            _recorder ??= new VideoRecorder();
+            if (_recorder.IsRecording) return;
+
+            int fps = fpsOverride ?? _recordFps;
+            int w = widthOverride ?? (_record1080p ? 1920 : 1280);
+            int h = heightOverride ?? (_record1080p ? 1080 : 720);
+
+            string outPath = customPath;
+            if (string.IsNullOrEmpty(outPath))
+            {
+                string recDir = Path.Combine(ViewerPaths.Root, "work", "recordings");
+                string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                string stem = _live?.Current != null
+                    ? $"live_{_live.Current.Id:D4}_{stamp}"
+                    : $"idol_{_builder?.CharaId ?? "scene"}_{_builder?.DressId ?? "0001"}_{stamp}";
+                outPath = Path.Combine(recDir, stem + ".mp4");
+            }
+
+            string audioPath = null;
+            float audioOffset = 0f;
+            if (_live?.Current != null && (_live.Playing || !string.IsNullOrEmpty(customPath)) &&
+                Mathf.Abs(_live.Speed - 1f) < 0.05f)
+            {
+                string cand = AudioPlayer.PathFor(_live.Current.MusicId);
+                if (File.Exists(cand))
+                {
+                    audioPath = cand;
+                    audioOffset = Mathf.Max(0f, _live.Time);
+                }
+            }
+
+            if (_recorder.Start(_cam, outPath, w, h, fps, audioPath, audioOffset, useFixedTimestep: true))
+                _status = $"Recording {w}x{h} @{fps}fps -> {Path.GetFileName(_recorder.OutputPath)} (F9 to stop)";
+            else
+                _status = $"Record failed: {_recorder.LastError}";
+        }
+
+        void StopRecording()
+        {
+            if (_recorder == null || !_recorder.IsRecording) return;
+            bool ok = _recorder.Stop(out string path, out string err);
+            _status = ok
+                ? $"Recorded {_recorder.FrameCount}f ({_recorder.ElapsedSeconds:F1}s{(_recorder.HasMuxedAudio ? " +audio" : "")}) -> {path}"
+                : $"Recording failed: {err}";
+        }
+
+        IEnumerator CaptureRecording()
+        {
+            _cliRecordingActive = true;
+            yield return null;
+            yield return null;
+
+            int fps = Mathf.Clamp(_recordCliFps, 10, 120);
+            int totalFrames = Mathf.Max(1, Mathf.RoundToInt(_recordSecs * fps));
+            bool isLive = _live?.Current != null;
+            float startTime = isLive ? Mathf.Max(0f, _wantSeek >= 0f ? _wantSeek : 0f) : 0f;
+
+            if (isLive)
+            {
+                _audio?.Stop();
+                _live.Pause();
+                _live.Seek(startTime);
+                _liveEffects?.Tick(startTime, true);
+                TickLiveFaces(startTime);
+                yield return null;
+                SyncLiveFrameVisuals(startTime);
+            }
+
+            _recorder ??= new VideoRecorder();
+            string audioPath = null;
+            if (isLive)
+            {
+                string cand = AudioPlayer.PathFor(_live.Current.MusicId);
+                if (File.Exists(cand)) audioPath = cand;
+            }
+
+            if (!_recorder.Start(_cam, _recordPath, _recordCliW, _recordCliH, fps, audioPath, startTime, useFixedTimestep: true))
+            {
+                Debug.LogError($"[record-cli] start failed: {_recorder.LastError}");
+                _cliRecordingActive = false;
+                Application.Quit();
+                yield break;
+            }
+
+            float baseYaw = _yaw;
+            for (int f = 0; f < totalFrames; f++)
+            {
+                if (isLive)
+                {
+                    float t = startTime + (float)f / fps;
+                    _live.Seek(t);
+                    _liveEffects?.Tick(t, true);
+                    TickLiveFaces(t);
+                    yield return null;
+                    SyncLiveFrameVisuals(t);
+                }
+                else
+                {
+                    _yaw = baseYaw + (360f * f / Mathf.Max(1, totalFrames));
+                    PlaceCamera();
+                    yield return null;
+                }
+
+                if (!_recorder.CaptureFrame())
+                    break;
+            }
+
+            bool ok = _recorder.Stop(out string finalPath, out string err);
+            Debug.Log($"[record-cli] {(ok ? "wrote" : "FAILED")} {finalPath ?? _recordPath} frames={_recorder.FrameCount} audio={_recorder.HasMuxedAudio} err={err ?? ""}");
+            _cliRecordingActive = false;
+            yield return null;
+            Application.Quit();
+        }
+
+        static void OpenFolder(string dir)
+        {
+            try
+            {
+                Directory.CreateDirectory(dir);
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = Path.GetFullPath(dir),
+                    UseShellExecute = true,
+                });
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[viewer] open folder {dir}: {e.Message}");
+            }
+        }
+
+        void ExportCurrentModel(string format)
         {
             if (_builder?.Root == null) { _status = "export: no model loaded"; return; }
-            string dir = Path.Combine(ViewerPaths.Root, "work", "export_viewer", _builder.CharaId ?? "model");
-            string stem = _builder.CharaId ?? "model";
-            bool ok = fbx
-                ? ModelExporter.ExportFbxAscii(_builder.Root, dir, stem, out string path, out string err)
-                : ModelExporter.ExportGltf(_builder.Root, dir, stem, out path, out err);
-            _status = ok ? $"Exported {(fbx ? "FBX" : "glTF")} -> {path}" : $"Export failed: {err}";
+            string stem = $"{_builder.CharaId ?? "model"}_{_builder.DressId ?? "0001"}";
+            string dir = Path.Combine(ViewerPaths.Root, "work", "export_viewer", stem);
+            string path, err;
+            bool ok;
+            switch ((format ?? "glb").ToLowerInvariant())
+            {
+                case "glb":
+                    ok = ModelExporter.ExportGlb(_builder.Root, dir, stem, out path, out err);
+                    break;
+                case "gltf":
+                    ok = ModelExporter.ExportGltf(_builder.Root, dir, stem, out path, out err);
+                    break;
+                case "fbx":
+                    ok = ModelExporter.ExportFbxAscii(_builder.Root, dir, stem, out path, out err);
+                    break;
+                case "obj":
+                    ok = ModelExporter.ExportObj(_builder.Root, dir, stem, out path, out err);
+                    break;
+                default:
+                    ok = false; path = null; err = "unknown format: " + format;
+                    break;
+            }
+            _status = ok ? $"Exported {format.ToUpperInvariant()} -> {path}" : $"Export failed: {err}";
         }
 
         IEnumerator CaptureWithGui()

@@ -162,9 +162,24 @@ namespace CGSSViewer.Assets
                 if (node.path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase) ||
                     node.path.EndsWith(".resource", StringComparison.OrdinalIgnoreCase)) continue;
 
-                int offset = PlatformOffset(data, (int)node.offset, (int)node.size, out bool little);
+                int nodeOff = (int)node.offset;
+                int nodeLen = (int)node.size;
+                int offset = PlatformOffset(data, nodeOff, nodeLen, out bool little);
                 if (offset < 0) return null;
                 WriteI32(data, offset, platform, little);
+
+                // Best-effort: enable CPU Read/Write on bundled Mesh assets so GLB/glTF export
+                // preserves full skinning even on _hq bundles shipped with m_IsReadable=false.
+                if (nodeLen > 64 && nodeOff >= 0 && nodeOff + nodeLen <= data.Length)
+                {
+                    var slice = new byte[nodeLen];
+                    Buffer.BlockCopy(data, nodeOff, slice, 0, nodeLen);
+                    var sf = SerializedFile.TryRead(slice);
+                    if (sf != null && sf.TypeTreeEnabled && sf.PatchMeshesReadable(data, nodeOff) > 0)
+                    {
+                        // patched in-place inside data
+                    }
+                }
             }
 
             // --- rebuild the blocksInfo with every block uncompressed -------
