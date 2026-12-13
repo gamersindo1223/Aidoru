@@ -9,13 +9,26 @@ using UnityEngine;
 namespace CGSSViewer.App
 {
     /// <summary>
-    /// Exports an assembled 3D character (visible SkinnedMeshRenderers + static MeshRenderer
-    /// accessories, skeleton hierarchy, per-mesh skins, normalized skin weights, right-handed
-    /// coordinate conversion, unit normals, UVs, materials, and PNG textures) to:
-    ///   - Binary glTF 2.0 (.glb, single self-contained file)
-    ///   - glTF 2.0 (.gltf + .bin + .png)
-    ///   - ASCII FBX 7.4 (.fbx + .png, posed/world-aligned with normals, UVs, and materials)
-    ///   - Wavefront OBJ (.obj + .mtl + .png)
+    /// Exports the currently loaded character model to production-ready 3D formats:
+    ///   - <b>GLB</b> (single self-contained binary glTF 2.0 with embedded PNG textures
+    ///     and one unified skeleton skin)
+    ///   - <b>glTF 2.0</b> (<c>.gltf</c> + <c>.bin</c> + deduplicated <c>.png</c>)
+    ///   - <b>Binary FBX 7.4</b> (<c>.fbx</c> with full <c>LimbNode</c> skeleton,
+    ///     <c>Deformer::Skin</c>/<c>Cluster</c> weights, <c>BindPose</c>, normals, UVs,
+    ///     materials, and embedded + external PNG textures — directly importable by
+    ///     Blender, Unity, Maya, Unreal, and Roblox Studio)
+    ///   - <b>Wavefront OBJ + MTL</b> (<c>.obj</c> + <c>.mtl</c> + <c>.png</c>)
+    ///
+    /// All formats share a single unified rig builder that:
+    ///   1. Converts Unity left-handed (+X right, +Y up, +Z forward) to standard
+    ///      right-handed Y-up via reflection <c>S = diag(-1, 1, 1)</c> with flipped
+    ///      triangle winding.
+    ///   2. Merges the head prefab's duplicate <c>Neck</c>/<c>Head</c> bones cleanly onto
+    ///      the body skeleton, strips non-bone mesh holders and wrapper empties, and
+    ///      bakes character height scale into clean unit-scale (<c>1,1,1</c>) bone
+    ///      positions and rest-pose geometry in meters.
+    ///   3. Excludes disabled overlay renderers (such as hidden <c>M_Cheek</c> blush masks)
+    ///      and generates unique per-texture material names.
     /// </summary>
     public static class ModelExporter
     {
@@ -24,288 +37,794 @@ namespace CGSSViewer.App
         const uint GlbChunkJson = 0x4E4F534A;   // "JSON"
         const uint GlbChunkBin = 0x004E4942;    // "BIN\0"
 
+        // ====================================================================
+        // Public Entry Points
+        // ====================================================================
+
         public static bool ExportGlb(GameObject root, string outDir, string stem, out string outPath, out string error)
             => ExportGltfInternal(root, outDir, stem, binaryGlb: true, out outPath, out error);
 
         public static bool ExportGltf(GameObject root, string outDir, string stem, out string outPath, out string error)
             => ExportGltfInternal(root, outDir, stem, binaryGlb: false, out outPath, out error);
 
+        public static bool ExportFbx(GameObject root, string outDir, string stem, out string outPath, out string error)
+            => ExportFbxBinaryInternal(root, outDir, stem, out outPath, out error);
+
+        /// <summary>Compatibility alias; writes rigged Binary FBX 7.4.</summary>
+        public static bool ExportFbxAscii(GameObject root, string outDir, string stem, out string outPath, out string error)
+            => ExportFbxBinaryInternal(root, outDir, stem, out outPath, out error);
+
+        public static bool ExportObj(GameObject root, string outDir, string stem, out string outPath, out string error)
+            => ExportObjInternal(root, outDir, stem, out outPath, out error);
+
+        // ====================================================================
+        // Unified Clean Rig + Mesh Data Model
+        // ====================================================================
+
+        sealed class RigBone
+        {
+            public string Name;
+            public int Parent;          // -1 for single root bone
+            public Transform Source;
+            public Vector3 WorldPos;    // Right-handed meters, centered at root
+            public Quaternion WorldRot; // Right-handed pure rotation
+            public Matrix4x4 WorldMat;  // TRS(WorldPos, WorldRot, 1)
+            public Matrix4x4 Ibm;       // WorldMat.inverse
+            public Vector3 LocalPos;    // Relative to parent bone
+            public Quaternion LocalRot; // Relative to parent bone
+            public Vector3 LocalEulerFbxDeg;
+        }
+
+        sealed class RigMaterial
+        {
+            public string Name;
+            public bool IsBlend;
+            public string TextureFile;  // Unique PNG filename (if textured)
+            public byte[] TexturePng;   // Decoded PNG bytes (shared across mats with same Texture)
+            public int ImageIndex;      // Index into Rig.Images, or -1
+        }
+
+        sealed class RigImage
+        {
+            public string FileName;
+            public byte[] PngBytes;
+        }
+
+        sealed class RigPart
+        {
+            public string Name;
+            public Vector3[] Positions; // Right-handed world meters (rest pose)
+            public Vector3[] Normals;   // Right-handed unit normals
+            public Vector2[] Uvs;       // Unity bottom-left V (glTF flips to 1 - v)
+            public ushort[] Joints;     // 4 per vertex (indices into Rig.Bones), or null
+            public float[] Weights;     // 4 per vertex (normalized to sum 1.0), or null
+            public bool HasSkinning => Joints != null && Weights != null;
+            public List<int[]> SubTriangles = new List<int[]>(); // Already winding-flipped
+            public List<int> SubMaterials = new List<int>();
+        }
+
+        sealed class ExportRig
+        {
+            public readonly List<RigBone> Bones = new List<RigBone>();
+            public readonly List<RigMaterial> Materials = new List<RigMaterial>();
+            public readonly List<RigImage> Images = new List<RigImage>();
+            public readonly List<RigPart> Parts = new List<RigPart>();
+        }
+
+        static ExportRig BuildExportRig(GameObject root, out string error)
+        {
+            error = null;
+            if (root == null) { error = "no model loaded"; return null; }
+
+            var rig = new ExportRig();
+
+            // 1. Collect visible enabled SkinnedMeshRenderers (body first) & static MeshRenderers
+            var skinned = root.GetComponentsInChildren<SkinnedMeshRenderer>(false)
+                .Where(r => r != null && r.enabled && r.gameObject.activeInHierarchy &&
+                            r.sharedMesh != null && r.sharedMesh.vertexCount > 0)
+                .OrderByDescending(r => r.bones != null ? r.bones.Length : 0)
+                .ThenBy(r => r.name, StringComparer.Ordinal)
+                .ToList();
+
+            var statics = new List<(MeshRenderer Renderer, MeshFilter Filter)>();
+            foreach (var mr in root.GetComponentsInChildren<MeshRenderer>(false))
+            {
+                if (mr == null || !mr.enabled || !mr.gameObject.activeInHierarchy) continue;
+                var mf = mr.GetComponent<MeshFilter>();
+                if (mf == null || mf.sharedMesh == null || mf.sharedMesh.vertexCount == 0) continue;
+                statics.Add((mr, mf));
+            }
+
+            if (skinned.Count == 0 && statics.Count == 0)
+            {
+                error = "no visible mesh renderers on root";
+                return null;
+            }
+
+            // 2. Centered world frame (removes stage translation/yaw, preserves height scale)
+            Vector3 rootPos = root.transform.position;
+            Quaternion rootRot = root.transform.rotation;
+            Quaternion invRootRot = Quaternion.Inverse(rootRot);
+            Matrix4x4 invRootNoScale = Matrix4x4.TRS(rootPos, rootRot, Vector3.one).inverse;
+
+            // 3. Detect duplicate head prefab Neck/Head bones so head merges seamlessly onto body
+            Transform bodyNeck = FindFirstNamed(root.transform, "Neck");
+            Transform bodyHead = bodyNeck != null ? FindDirectOrNearChild(bodyNeck, "Head") : FindFirstNamed(root.transform, "Head");
+
+            var aliasMap = new Dictionary<Transform, Transform>();
+            var skipWrappers = new HashSet<Transform>();
+            var meshOnlyHolders = new HashSet<Transform>();
+
+            foreach (var smr in skinned)
+            {
+                if (smr.transform != root.transform && smr.transform.childCount == 0)
+                    meshOnlyHolders.Add(smr.transform);
+            }
+
+            if (bodyNeck != null)
+            {
+                foreach (var t in bodyNeck.GetComponentsInChildren<Transform>(true))
+                {
+                    if (t == bodyNeck || t == bodyHead) continue;
+                    if (t.name.StartsWith("md_chr", StringComparison.OrdinalIgnoreCase) ||
+                        t.name == "Position")
+                    {
+                        skipWrappers.Add(t);
+                        aliasMap[t] = bodyNeck;
+                    }
+                    else if (t.name == "Neck" && Vector3.Distance(t.position, bodyNeck.position) < 0.03f)
+                    {
+                        skipWrappers.Add(t);
+                        aliasMap[t] = bodyNeck;
+                    }
+                    else if (bodyHead != null && t.name == "Head" && Vector3.Distance(t.position, bodyHead.position) < 0.03f)
+                    {
+                        skipWrappers.Add(t);
+                        aliasMap[t] = bodyHead;
+                    }
+                }
+            }
+
+            Transform ResolveAlias(Transform t)
+            {
+                while (t != null && aliasMap.TryGetValue(t, out var mapped) && mapped != t)
+                    t = mapped;
+                return t;
+            }
+
+            // 4. Determine clean skeleton root (Position when present, else root) and collect active bones
+            Transform skelStart = FindDirectChild(root.transform, "Position") ?? root.transform;
+            var keepTransforms = new HashSet<Transform> { skelStart };
+
+            void MarkWithAncestors(Transform t)
+            {
+                t = ResolveAlias(t);
+                while (t != null)
+                {
+                    if (!skipWrappers.Contains(t) && !meshOnlyHolders.Contains(t))
+                        keepTransforms.Add(t);
+                    if (t == skelStart || t == root.transform) break;
+                    t = ResolveAlias(t.parent);
+                }
+            }
+
+            // Include every bone referenced by every SkinnedMeshRenderer
+            foreach (var smr in skinned)
+            {
+                if (smr.bones == null) continue;
+                foreach (var b in smr.bones)
+                    if (b != null) MarkWithAncestors(b);
+            }
+
+            // Include active helper/attach/tip bones under the skeleton (excluding disabled/mesh-only nodes)
+            foreach (var t in root.GetComponentsInChildren<Transform>(false))
+            {
+                if (t == root.transform || skipWrappers.Contains(t) || meshOnlyHolders.Contains(t)) continue;
+                if (t.GetComponent<SkinnedMeshRenderer>() != null && t.childCount == 0) continue;
+                if (t.GetComponent<MeshRenderer>() != null && t.childCount == 0) continue;
+                if (IsDescendantOf(t, skelStart) || t == skelStart)
+                    MarkWithAncestors(t);
+            }
+
+            // Static accessory ancestor bones
+            foreach (var st in statics)
+            {
+                Transform anchor = ResolveAlias(st.Renderer.transform.parent) ?? skelStart;
+                MarkWithAncestors(anchor);
+            }
+
+            // 5. Build clean parent-before-child bone list with unique names and unit scale (1,1,1)
+            var transformToBone = new Dictionary<Transform, int>();
+            var usedBoneNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            int AddBoneRecursive(Transform t, int parentIdx)
+            {
+                t = ResolveAlias(t);
+                if (t == null) return parentIdx;
+                if (transformToBone.TryGetValue(t, out int existing)) return existing;
+
+                int myIdx = parentIdx;
+                if (keepTransforms.Contains(t) && !skipWrappers.Contains(t) && !meshOnlyHolders.Contains(t))
+                {
+                    Vector3 wp = ConvertPos(invRootNoScale.MultiplyPoint3x4(t.position));
+                    Quaternion wr = ConvertRot(invRootRot * t.rotation);
+                    Matrix4x4 wm = Matrix4x4.TRS(wp, wr, Vector3.one);
+                    Matrix4x4 lm = parentIdx >= 0 ? rig.Bones[parentIdx].WorldMat.inverse * wm : wm;
+                    Vector3 lp = new Vector3(lm.m03, lm.m13, lm.m23);
+                    Quaternion lr = NormalizeQuat(lm.rotation);
+
+                    myIdx = rig.Bones.Count;
+                    rig.Bones.Add(new RigBone
+                    {
+                        Name = UniqueToken(t.name, "Bone_" + myIdx, usedBoneNames),
+                        Parent = parentIdx,
+                        Source = t,
+                        WorldPos = wp,
+                        WorldRot = wr,
+                        WorldMat = wm,
+                        Ibm = wm.inverse,
+                        LocalPos = lp,
+                        LocalRot = lr,
+                        LocalEulerFbxDeg = MatrixToFbxEulerXYZDeg(Matrix4x4.Rotate(lr)),
+                    });
+                    transformToBone[t] = myIdx;
+                }
+
+                // Walk original children (plus any aliased transforms' children that merge onto this bone!)
+                for (int c = 0; c < t.childCount; c++)
+                    AddBoneRecursive(t.GetChild(c), myIdx);
+
+                foreach (var kv in aliasMap)
+                {
+                    if (kv.Value == t && kv.Key != t)
+                    {
+                        for (int c = 0; c < kv.Key.childCount; c++)
+                            AddBoneRecursive(kv.Key.GetChild(c), myIdx);
+                    }
+                }
+
+                return myIdx;
+            }
+
+            AddBoneRecursive(skelStart, -1);
+
+            // Guarantee at least one root bone exists
+            if (rig.Bones.Count == 0)
+            {
+                rig.Bones.Add(new RigBone
+                {
+                    Name = "Root",
+                    Parent = -1,
+                    Source = root.transform,
+                    WorldPos = Vector3.zero,
+                    WorldRot = Quaternion.identity,
+                    WorldMat = Matrix4x4.identity,
+                    Ibm = Matrix4x4.identity,
+                    LocalPos = Vector3.zero,
+                    LocalRot = Quaternion.identity,
+                    LocalEulerFbxDeg = Vector3.zero,
+                });
+                transformToBone[root.transform] = 0;
+            }
+
+            int MapTransformToBone(Transform t)
+            {
+                t = ResolveAlias(t);
+                while (t != null)
+                {
+                    if (transformToBone.TryGetValue(t, out int idx)) return idx;
+                    t = ResolveAlias(t.parent);
+                }
+                return 0;
+            }
+
+            // 6. Register deduplicated materials & PNG images
+            var matToIdx = new Dictionary<Material, int>();
+            var texToImgIdx = new Dictionary<Texture, int>();
+            var usedTexNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var usedMatNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            int RegisterMaterial(Material mat)
+            {
+                if (mat == null)
+                {
+                    if (rig.Materials.Count == 0)
+                        rig.Materials.Add(new RigMaterial { Name = "default", ImageIndex = -1 });
+                    return 0;
+                }
+                if (matToIdx.TryGetValue(mat, out int existing)) return existing;
+
+                string shLow = (mat.shader != null ? mat.shader.name : "").ToLowerInvariant();
+                bool isBlend = shLow.Contains("transparent") || shLow.Contains("cheek") ||
+                               shLow.Contains("splitalpha") || shLow.Contains("additive") ||
+                               mat.renderQueue >= 2900;
+
+                int imgIdx = -1;
+                string texFile = null;
+                byte[] texPng = null;
+                if (mat.mainTexture != null)
+                {
+                    if (!texToImgIdx.TryGetValue(mat.mainTexture, out imgIdx))
+                    {
+                        byte[] png = EncodeTextureToPng(mat.mainTexture);
+                        if (png != null && png.Length > 0)
+                        {
+                            imgIdx = rig.Images.Count;
+                            string fileName = UniquePngName(mat.mainTexture.name, imgIdx, usedTexNames);
+                            rig.Images.Add(new RigImage { FileName = fileName, PngBytes = png });
+                            texToImgIdx[mat.mainTexture] = imgIdx;
+                        }
+                        else
+                        {
+                            imgIdx = -1;
+                        }
+                    }
+                    if (imgIdx >= 0)
+                    {
+                        texFile = rig.Images[imgIdx].FileName;
+                        texPng = rig.Images[imgIdx].PngBytes;
+                    }
+                }
+
+                int mIdx = rig.Materials.Count;
+                string texHint = !string.IsNullOrEmpty(texFile) ? Path.GetFileNameWithoutExtension(texFile) : null;
+                rig.Materials.Add(new RigMaterial
+                {
+                    Name = UniqueMatName(mat.name, texHint, mIdx, usedMatNames),
+                    IsBlend = isBlend,
+                    TextureFile = texFile,
+                    TexturePng = texPng,
+                    ImageIndex = imgIdx,
+                });
+                matToIdx[mat] = mIdx;
+                return mIdx;
+            }
+
+            // 7. Extract every visible SkinnedMeshRenderer into world-space meters + unified skin weights
+            var usedPartNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var smr in skinned)
+            {
+                var part = ExtractSkinnedPart(smr, invRootNoScale, MapTransformToBone, RegisterMaterial, usedPartNames);
+                if (part != null) rig.Parts.Add(part);
+            }
+
+            // 8. Extract static MeshRenderer accessories, rigidly skinned (weight 1.0) to their parent bone
+            foreach (var st in statics)
+            {
+                int anchorBone = MapTransformToBone(st.Renderer.transform.parent ?? st.Renderer.transform);
+                var part = ExtractStaticPart(st.Renderer, st.Filter.sharedMesh, invRootNoScale, anchorBone, RegisterMaterial, usedPartNames);
+                if (part != null) rig.Parts.Add(part);
+            }
+
+            if (rig.Parts.Count == 0)
+            {
+                error = "no readable mesh geometry on model";
+                return null;
+            }
+
+            if (rig.Materials.Count == 0)
+                rig.Materials.Add(new RigMaterial { Name = "default", ImageIndex = -1 });
+
+            return rig;
+        }
+
+        static RigPart ExtractSkinnedPart(
+            SkinnedMeshRenderer smr,
+            Matrix4x4 invRootNoScale,
+            Func<Transform, int> mapBone,
+            Func<Material, int> registerMat,
+            HashSet<string> usedPartNames)
+        {
+            Mesh src = smr.sharedMesh;
+            if (src == null || src.vertexCount == 0) return null;
+
+            bool readable = src.isReadable;
+            Vector3[] rawVerts = readable ? src.vertices : null;
+            if (rawVerts == null || rawVerts.Length == 0)
+            {
+                // Fallback for non-readable GPU-only meshes: bake pose and skin rigidly to rootBone/parent
+                var baked = new Mesh();
+                try
+                {
+                    smr.BakeMesh(baked, true);
+                    Matrix4x4 toRoot = invRootNoScale * smr.transform.localToWorldMatrix;
+                    int anchor = mapBone(smr.rootBone != null ? smr.rootBone : smr.transform.parent);
+                    return BuildRigidPart(UniqueToken(smr.name, "Mesh", usedPartNames), baked, smr.sharedMaterials, toRoot, anchor, registerMat);
+                }
+                finally
+                {
+                    UnityEngine.Object.DestroyImmediate(baked);
+                }
+            }
+
+            int vc = rawVerts.Length;
+            Vector3[] rawNorms = src.normals;
+            Vector2[] rawUvs = src.uv;
+            BoneWeight[] rawWeights = src.boneWeights;
+            Transform[] smrBones = smr.bones ?? Array.Empty<Transform>();
+            Matrix4x4[] bindposes = src.bindposes ?? Array.Empty<Matrix4x4>();
+
+            bool hasBones = smrBones.Length > 0 && rawWeights != null && rawWeights.Length == vc;
+            int[] localToUnified = hasBones ? new int[smrBones.Length] : null;
+            Matrix4x4[] skinMats = hasBones ? new Matrix4x4[smrBones.Length] : null;
+            Matrix4x4[] normMats = hasBones ? new Matrix4x4[smrBones.Length] : null;
+
+            if (hasBones)
+            {
+                for (int b = 0; b < smrBones.Length; b++)
+                {
+                    Transform bt = smrBones[b];
+                    localToUnified[b] = bt != null ? mapBone(bt) : 0;
+                    Matrix4x4 bp = b < bindposes.Length ? bindposes[b] : Matrix4x4.identity;
+                    Matrix4x4 bm = bt != null ? invRootNoScale * bt.localToWorldMatrix * bp : Matrix4x4.identity;
+                    skinMats[b] = bm;
+                    normMats[b] = Mathf.Abs(bm.determinant) > 1e-10f ? bm.inverse.transpose : Matrix4x4.identity;
+                }
+            }
+
+            Matrix4x4 fallbackToRoot = invRootNoScale * smr.transform.localToWorldMatrix;
+            Matrix4x4 fallbackNorm = fallbackToRoot.inverse.transpose;
+            int fallbackAnchor = mapBone(smr.rootBone != null ? smr.rootBone : smr.transform.parent);
+
+            var positions = new Vector3[vc];
+            var normals = new Vector3[vc];
+            var uvs = new Vector2[vc];
+            var joints = new ushort[vc * 4];
+            var weights = new float[vc * 4];
+
+            for (int i = 0; i < vc; i++)
+            {
+                Vector3 vIn = SanitizeVec3(rawVerts[i]);
+                Vector3 nIn = (rawNorms != null && rawNorms.Length == vc) ? SanitizeVec3(rawNorms[i]) : Vector3.up;
+
+                if (hasBones)
+                {
+                    var bw = rawWeights[i];
+                    float w0 = Mathf.Max(0f, bw.weight0);
+                    float w1 = Mathf.Max(0f, bw.weight1);
+                    float w2 = Mathf.Max(0f, bw.weight2);
+                    float w3 = Mathf.Max(0f, bw.weight3);
+
+                    int b0 = (w0 > 0f && bw.boneIndex0 >= 0 && bw.boneIndex0 < smrBones.Length) ? bw.boneIndex0 : -1;
+                    int b1 = (w1 > 0f && bw.boneIndex1 >= 0 && bw.boneIndex1 < smrBones.Length) ? bw.boneIndex1 : -1;
+                    int b2 = (w2 > 0f && bw.boneIndex2 >= 0 && bw.boneIndex2 < smrBones.Length) ? bw.boneIndex2 : -1;
+                    int b3 = (w3 > 0f && bw.boneIndex3 >= 0 && bw.boneIndex3 < smrBones.Length) ? bw.boneIndex3 : -1;
+
+                    if (b0 < 0) w0 = 0f;
+                    if (b1 < 0) w1 = 0f;
+                    if (b2 < 0) w2 = 0f;
+                    if (b3 < 0) w3 = 0f;
+
+                    float sum = w0 + w1 + w2 + w3;
+                    if (sum > 1e-6f)
+                    {
+                        float inv = 1f / sum;
+                        w0 *= inv; w1 *= inv; w2 *= inv; w3 *= inv;
+
+                        Vector3 pU = Vector3.zero;
+                        Vector3 nU = Vector3.zero;
+                        if (b0 >= 0) { pU += skinMats[b0].MultiplyPoint3x4(vIn) * w0; nU += normMats[b0].MultiplyVector(nIn) * w0; }
+                        if (b1 >= 0) { pU += skinMats[b1].MultiplyPoint3x4(vIn) * w1; nU += normMats[b1].MultiplyVector(nIn) * w1; }
+                        if (b2 >= 0) { pU += skinMats[b2].MultiplyPoint3x4(vIn) * w2; nU += normMats[b2].MultiplyVector(nIn) * w2; }
+                        if (b3 >= 0) { pU += skinMats[b3].MultiplyPoint3x4(vIn) * w3; nU += normMats[b3].MultiplyVector(nIn) * w3; }
+
+                        positions[i] = ConvertPos(pU);
+                        normals[i] = ConvertNormal(nU);
+
+                        // Merge duplicate unified bone indices (if two merged bones both influenced this vertex)
+                        WriteMergedBoneWeights(
+                            joints, weights, i * 4,
+                            b0 >= 0 ? localToUnified[b0] : 0, w0,
+                            b1 >= 0 ? localToUnified[b1] : 0, w1,
+                            b2 >= 0 ? localToUnified[b2] : 0, w2,
+                            b3 >= 0 ? localToUnified[b3] : 0, w3);
+                    }
+                    else
+                    {
+                        positions[i] = ConvertPos(fallbackToRoot.MultiplyPoint3x4(vIn));
+                        normals[i] = ConvertNormal(fallbackNorm.MultiplyVector(nIn));
+                        joints[i * 4] = (ushort)fallbackAnchor;
+                        weights[i * 4] = 1f;
+                    }
+                }
+                else
+                {
+                    positions[i] = ConvertPos(fallbackToRoot.MultiplyPoint3x4(vIn));
+                    normals[i] = ConvertNormal(fallbackNorm.MultiplyVector(nIn));
+                    joints[i * 4] = (ushort)fallbackAnchor;
+                    weights[i * 4] = 1f;
+                }
+
+                if (rawUvs != null && rawUvs.Length == vc)
+                {
+                    Vector2 uv = rawUvs[i];
+                    uvs[i] = new Vector2(
+                        float.IsNaN(uv.x) || float.IsInfinity(uv.x) ? 0f : uv.x,
+                        float.IsNaN(uv.y) || float.IsInfinity(uv.y) ? 0f : uv.y);
+                }
+            }
+
+            var part = new RigPart
+            {
+                Name = UniqueToken(smr.name, "Mesh", usedPartNames),
+                Positions = positions,
+                Normals = normals,
+                Uvs = uvs,
+                Joints = joints,
+                Weights = weights,
+            };
+
+            CollectSubMeshes(src, smr.sharedMaterials, registerMat, part);
+            return part.SubTriangles.Count > 0 ? part : null;
+        }
+
+        static RigPart ExtractStaticPart(
+            MeshRenderer mr, Mesh mesh, Matrix4x4 invRootNoScale, int anchorBone,
+            Func<Material, int> registerMat, HashSet<string> usedPartNames)
+        {
+            if (mesh == null || mesh.vertexCount == 0 || !mesh.isReadable) return null;
+            Matrix4x4 toRoot = invRootNoScale * mr.transform.localToWorldMatrix;
+            return BuildRigidPart(UniqueToken(mr.name, "Acc", usedPartNames), mesh, mr.sharedMaterials, toRoot, anchorBone, registerMat);
+        }
+
+        static RigPart BuildRigidPart(
+            string partName, Mesh mesh, Material[] sharedMats, Matrix4x4 toRoot, int anchorBone,
+            Func<Material, int> registerMat)
+        {
+            var rawVerts = mesh.vertices;
+            if (rawVerts == null || rawVerts.Length == 0) return null;
+            int vc = rawVerts.Length;
+            var rawNorms = mesh.normals;
+            var rawUvs = mesh.uv;
+            Matrix4x4 normMat = toRoot.inverse.transpose;
+
+            var positions = new Vector3[vc];
+            var normals = new Vector3[vc];
+            var uvs = new Vector2[vc];
+            var joints = new ushort[vc * 4];
+            var weights = new float[vc * 4];
+
+            for (int i = 0; i < vc; i++)
+            {
+                positions[i] = ConvertPos(toRoot.MultiplyPoint3x4(SanitizeVec3(rawVerts[i])));
+                Vector3 n = (rawNorms != null && rawNorms.Length == vc) ? SanitizeVec3(rawNorms[i]) : Vector3.up;
+                normals[i] = ConvertNormal(normMat.MultiplyVector(n));
+                if (rawUvs != null && rawUvs.Length == vc)
+                {
+                    Vector2 uv = rawUvs[i];
+                    uvs[i] = new Vector2(
+                        float.IsNaN(uv.x) || float.IsInfinity(uv.x) ? 0f : uv.x,
+                        float.IsNaN(uv.y) || float.IsInfinity(uv.y) ? 0f : uv.y);
+                }
+                joints[i * 4] = (ushort)anchorBone;
+                weights[i * 4] = 1f;
+            }
+
+            var part = new RigPart
+            {
+                Name = partName,
+                Positions = positions,
+                Normals = normals,
+                Uvs = uvs,
+                Joints = joints,
+                Weights = weights,
+            };
+            CollectSubMeshes(mesh, sharedMats, registerMat, part);
+            return part.SubTriangles.Count > 0 ? part : null;
+        }
+
+        static void CollectSubMeshes(Mesh mesh, Material[] sharedMats, Func<Material, int> registerMat, RigPart part)
+        {
+            for (int sub = 0; sub < mesh.subMeshCount; sub++)
+            {
+                var tris = mesh.GetTriangles(sub);
+                if (tris == null || tris.Length < 3) continue;
+                var flipped = new int[tris.Length];
+                for (int t = 0; t + 2 < tris.Length; t += 3)
+                {
+                    flipped[t] = tris[t];
+                    flipped[t + 1] = tris[t + 2];
+                    flipped[t + 2] = tris[t + 1];
+                }
+                Material mat = (sharedMats != null && sub < sharedMats.Length) ? sharedMats[sub] : null;
+                part.SubTriangles.Add(flipped);
+                part.SubMaterials.Add(registerMat(mat));
+            }
+        }
+
+        static void WriteMergedBoneWeights(
+            ushort[] joints, float[] weights, int off,
+            int j0, float w0, int j1, float w1, int j2, float w2, int j3, float w3)
+        {
+            int count = 0;
+            int[] mj = new int[4];
+            float[] mw = new float[4];
+
+            void Add(int j, float w)
+            {
+                if (w <= 0f) return;
+                for (int k = 0; k < count; k++)
+                {
+                    if (mj[k] == j) { mw[k] += w; return; }
+                }
+                if (count < 4) { mj[count] = j; mw[count] = w; count++; }
+            }
+
+            Add(j0, w0); Add(j1, w1); Add(j2, w2); Add(j3, w3);
+            if (count == 0)
+            {
+                joints[off] = 0; weights[off] = 1f;
+                return;
+            }
+
+            float sum = 0f;
+            for (int k = 0; k < count; k++) sum += mw[k];
+            float inv = sum > 1e-6f ? 1f / sum : 1f;
+            for (int k = 0; k < count; k++)
+            {
+                joints[off + k] = (ushort)mj[k];
+                weights[off + k] = mw[k] * inv;
+            }
+        }
+
+        // ====================================================================
+        // glTF 2.0 & GLB Exporter (Single Unified Armature & Skin)
+        // ====================================================================
+
         static bool ExportGltfInternal(GameObject root, string outDir, string stem, bool binaryGlb,
                                        out string outPath, out string error)
         {
             outPath = null;
             error = null;
-            string stage = "start";
+            string stage = "rig";
             try
             {
-                if (root == null) { error = "no model loaded"; return false; }
-
+                var rig = BuildExportRig(root, out error);
+                if (rig == null) return false;
                 Directory.CreateDirectory(outDir);
-
-                var skinned = root.GetComponentsInChildren<SkinnedMeshRenderer>(false)
-                    .Where(r => r != null && r.enabled && r.gameObject.activeInHierarchy &&
-                                r.sharedMesh != null && r.sharedMesh.vertexCount > 0)
-                    // Put the primary body mesh (most bones) first so skins[0] is the main rig.
-                    .OrderByDescending(r => r.bones != null ? r.bones.Length : 0)
-                    .ThenByDescending(r => r.sharedMesh.vertexCount)
-                    .ToList();
-
-                var statics = root.GetComponentsInChildren<MeshRenderer>(false)
-                    .Where(r => r != null && r.enabled && r.gameObject.activeInHierarchy)
-                    .Select(r => (Renderer: r, Filter: r.GetComponent<MeshFilter>()))
-                    .Where(x => x.Filter != null && x.Filter.sharedMesh != null && x.Filter.sharedMesh.vertexCount > 0)
-                    .ToList();
-
-                if (skinned.Count == 0 && statics.Count == 0)
-                {
-                    error = "no visible mesh renderers on root";
-                    return false;
-                }
-
-                // Collect transform hierarchy (index 0 == root)
-                var allTransforms = root.GetComponentsInChildren<Transform>(true);
-                var nodeIndex = new Dictionary<Transform, int>(allTransforms.Length);
-                for (int i = 0; i < allTransforms.Length; i++)
-                    nodeIndex[allTransforms[i]] = i;
 
                 var bin = new MemoryStream();
                 var bufferViews = new List<string>();
                 var accessors = new List<string>();
+                var nodesJson = new List<string>();
                 var meshesJson = new List<string>();
-                var skinsJson = new List<string>();
                 var materialsJson = new List<string>();
                 var texturesJson = new List<string>();
                 var imagesJson = new List<string>();
-                var nodesJson = new List<string>();
-                var sceneRootNodes = new List<int> { 0 };
 
-                // ----------------------------------------------------------------
-                // 1. Export materials & textures (RenderTexture-safe PNG encoding)
-                // ----------------------------------------------------------------
+                // 1. Images & Materials
                 stage = "materials";
-                var matToIndex = new Dictionary<Material, int>();
-                var texToImageIdx = new Dictionary<Texture, int>();
-                var usedTexNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-                var usedMatNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-                void RegisterMaterial(Material mat)
+                foreach (var img in rig.Images)
                 {
-                    if (mat == null || matToIndex.ContainsKey(mat)) return;
-                    int matIdx = materialsJson.Count;
-                    matToIndex[mat] = matIdx;
-
-                    string shLow = (mat.shader != null ? mat.shader.name : "").ToLowerInvariant();
-                    bool isBlend = shLow.Contains("transparent") || shLow.Contains("cheek") ||
-                                   shLow.Contains("splitalpha") || shLow.Contains("additive");
-                    string alphaExtra = isBlend ? ",\"alphaMode\":\"BLEND\",\"doubleSided\":true" : "";
-
-                    Texture tex = mat.mainTexture;
-                    string uniqueName = UniqueMatName(mat.name, tex != null ? tex.name : null, matIdx, usedMatNames);
-                    if (tex != null)
+                    if (binaryGlb)
                     {
-                        if (!texToImageIdx.TryGetValue(tex, out int imgIdx))
-                        {
-                            byte[] png = EncodeTextureToPng(tex);
-                            if (png != null && png.Length > 0)
-                            {
-                                imgIdx = imagesJson.Count;
-                                if (binaryGlb)
-                                {
-                                    int imgBv = AddBufferView(bin, bufferViews, png, 0);
-                                    imagesJson.Add($"{{\"bufferView\":{imgBv},\"mimeType\":\"image/png\"}}");
-                                }
-                                else
-                                {
-                                    string texFile = UniquePngName(tex.name, imagesJson.Count, usedTexNames);
-                                    File.WriteAllBytes(Path.Combine(outDir, texFile), png);
-                                    imagesJson.Add($"{{\"uri\":\"{Escape(texFile)}\"}}");
-                                }
-                                texToImageIdx[tex] = imgIdx;
-                            }
-                            else
-                            {
-                                imgIdx = -1;
-                            }
-                        }
-
-                        if (imgIdx >= 0)
-                        {
-                            int texIdx = texturesJson.Count;
-                            texturesJson.Add($"{{\"sampler\":0,\"source\":{imgIdx}}}");
-                            materialsJson.Add(
-                                $"{{\"name\":\"{Escape(uniqueName)}\",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{texIdx}}},\"metallicFactor\":0,\"roughnessFactor\":0.9}}{alphaExtra}}}");
-                            return;
-                        }
-                    }
-
-                    materialsJson.Add(
-                        $"{{\"name\":\"{Escape(uniqueName)}\",\"pbrMetallicRoughness\":{{\"metallicFactor\":0,\"roughnessFactor\":0.9}}{alphaExtra}}}");
-                }
-
-                foreach (var smr in skinned)
-                    foreach (var mat in smr.sharedMaterials)
-                        RegisterMaterial(mat);
-                foreach (var st in statics)
-                    foreach (var mat in st.Renderer.sharedMaterials)
-                        RegisterMaterial(mat);
-
-                if (materialsJson.Count == 0)
-                    materialsJson.Add("{\"name\":\"default\",\"pbrMetallicRoughness\":{\"metallicFactor\":0,\"roughnessFactor\":0.9}}");
-
-                // ----------------------------------------------------------------
-                // 2. Build base transform hierarchy nodes (Right-Handed glTF TRS)
-                // ----------------------------------------------------------------
-                stage = "nodes";
-                var childrenOf = new List<int>[allTransforms.Length];
-                for (int i = 0; i < allTransforms.Length; i++) childrenOf[i] = new List<int>();
-                for (int i = 1; i < allTransforms.Length; i++)
-                {
-                    if (allTransforms[i].parent != null && nodeIndex.TryGetValue(allTransforms[i].parent, out int pIdx))
-                        childrenOf[pIdx].Add(i);
-                }
-
-                // Static meshes attach directly to their Transform node.
-                var staticMeshForNode = new Dictionary<int, int>();
-                stage = "static-meshes";
-                foreach (var st in statics)
-                {
-                    int meshIdx = AppendGltfMesh(
-                        st.Filter.sharedMesh, st.Renderer.sharedMaterials, null, null,
-                        bin, bufferViews, accessors, meshesJson, matToIndex);
-                    if (meshIdx >= 0 && nodeIndex.TryGetValue(st.Renderer.transform, out int nIdx))
-                        staticMeshForNode[nIdx] = meshIdx;
-                }
-
-                for (int i = 0; i < allTransforms.Length; i++)
-                {
-                    var t = allTransforms[i];
-                    var parts = new List<string> { $"\"name\":\"{Escape(t.name)}\"" };
-                    if (childrenOf[i].Count > 0) parts.Add($"\"children\":[{string.Join(",", childrenOf[i])}]");
-                    if (staticMeshForNode.TryGetValue(i, out int smIdx)) parts.Add($"\"mesh\":{smIdx}");
-
-                    // Center exported root at origin (keep height scale, reset stage world offset/yaw).
-                    Vector3 lp = i == 0 ? Vector3.zero : ConvertPos(t.localPosition);
-                    Quaternion lr = i == 0 ? Quaternion.identity : ConvertRot(t.localRotation);
-                    Vector3 ls = t.localScale;
-                    if (lp.sqrMagnitude > 1e-12f)
-                        parts.Add($"\"translation\":[{F(lp.x)},{F(lp.y)},{F(lp.z)}]");
-                    if (Mathf.Abs(lr.x) > 1e-6f || Mathf.Abs(lr.y) > 1e-6f || Mathf.Abs(lr.z) > 1e-6f || Mathf.Abs(lr.w - 1f) > 1e-6f)
-                        parts.Add($"\"rotation\":[{F(lr.x)},{F(lr.y)},{F(lr.z)},{F(lr.w)}]");
-                    if (Mathf.Abs(ls.x - 1f) > 1e-6f || Mathf.Abs(ls.y - 1f) > 1e-6f || Mathf.Abs(ls.z - 1f) > 1e-6f)
-                        parts.Add($"\"scale\":[{F(ls.x)},{F(ls.y)},{F(ls.z)}]");
-                    nodesJson.Add("{" + string.Join(",", parts) + "}");
-                }
-
-                // ----------------------------------------------------------------
-                // 3. Export each SkinnedMeshRenderer with its own glTF skin
-                //    attached to a scene-root node (glTF 2.0 §5.22 compliant)
-                // ----------------------------------------------------------------
-                stage = "skinned-meshes";
-                foreach (var smr in skinned)
-                {
-                    var mesh = smr.sharedMesh;
-                    var bones = smr.bones;
-                    var binds = mesh.bindposes ?? Array.Empty<Matrix4x4>();
-
-                    var joints = new List<int>();
-                    var ibms = new List<Matrix4x4>();
-                    int[] localToSkin = null;
-
-                    if (bones != null && bones.Length > 0)
-                    {
-                        localToSkin = new int[bones.Length];
-                        for (int b = 0; b < bones.Length; b++)
-                        {
-                            var bone = bones[b];
-                            int jNode = (bone != null && nodeIndex.TryGetValue(bone, out int found)) ? found : 0;
-                            localToSkin[b] = joints.Count;
-                            joints.Add(jNode);
-                            Matrix4x4 bp = b < binds.Length ? binds[b] : Matrix4x4.identity;
-                            ibms.Add(ConvertMatrix(bp));
-                        }
-                    }
-
-                    int meshIdx = -1;
-                    bool usedBakedFallback = false;
-                    if (mesh.isReadable)
-                    {
-                        meshIdx = AppendGltfMesh(
-                            mesh, smr.sharedMaterials, bones, localToSkin,
-                            bin, bufferViews, accessors, meshesJson, matToIndex);
+                        int bv = AddBufferView(bin, bufferViews, img.PngBytes, 0);
+                        imagesJson.Add($"{{\"bufferView\":{bv},\"mimeType\":\"image/png\"}}");
                     }
                     else
                     {
-                        // Fallback for non-readable GPU-only meshes: bake in smr local space and attach
-                        // to smr's transform node so geometry is still exported accurately.
-                        var baked = new Mesh { name = mesh.name };
-                        try
-                        {
-                            smr.BakeMesh(baked, true);
-                            meshIdx = AppendGltfMesh(
-                                baked, smr.sharedMaterials, null, null,
-                                bin, bufferViews, accessors, meshesJson, matToIndex);
-                            usedBakedFallback = meshIdx >= 0;
-                        }
-                        finally
-                        {
-                            UnityEngine.Object.DestroyImmediate(baked);
-                        }
+                        File.WriteAllBytes(Path.Combine(outDir, img.FileName), img.PngBytes);
+                        imagesJson.Add($"{{\"uri\":\"{Escape(img.FileName)}\"}}");
                     }
-                    if (meshIdx < 0) continue;
-
-                    if (usedBakedFallback && nodeIndex.TryGetValue(smr.transform, out int smrNodeIdx))
-                    {
-                        int bakedNodeIdx = nodesJson.Count;
-                        nodesJson.Add($"{{\"name\":\"{Escape(smr.name)}_baked\",\"mesh\":{meshIdx}}}");
-                        string parentJson = nodesJson[smrNodeIdx];
-                        int cAt = parentJson.IndexOf("\"children\":[", StringComparison.Ordinal);
-                        if (cAt >= 0)
-                        {
-                            int endBracket = parentJson.IndexOf(']', cAt);
-                            nodesJson[smrNodeIdx] = parentJson.Insert(endBracket, "," + bakedNodeIdx);
-                        }
-                        else
-                        {
-                            nodesJson[smrNodeIdx] = parentJson.Insert(parentJson.Length - 1, $",\"children\":[{bakedNodeIdx}]");
-                        }
-                        continue;
-                    }
-
-                    int skinIdx = -1;
-                    if (joints.Count > 0)
-                    {
-                        int ibmBv = AddBufferView(bin, bufferViews, WriteMatrices(ibms), 0);
-                        int ibmAcc = AddAccessor(accessors, ibmBv, 5126, joints.Count, "MAT4");
-                        skinIdx = skinsJson.Count;
-                        skinsJson.Add($"{{\"name\":\"{Escape(smr.name)}_skin\",\"joints\":[{string.Join(",", joints)}],\"inverseBindMatrices\":{ibmAcc}}}");
-                    }
-
-                    // glTF 2.0 §5.22: skinned mesh nodes must sit at scene root with identity transform.
-                    int meshNodeIdx = nodesJson.Count;
-                    string skinField = skinIdx >= 0 ? $",\"skin\":{skinIdx}" : "";
-                    nodesJson.Add($"{{\"name\":\"{Escape(smr.name)}_mesh\",\"mesh\":{meshIdx}{skinField}}}");
-                    sceneRootNodes.Add(meshNodeIdx);
                 }
 
-                // Pad BIN payload to 4-byte boundary (required for both .bin and GLB chunk)
+                var imgToTex = new Dictionary<int, int>();
+                foreach (var mat in rig.Materials)
+                {
+                    string alphaExtra = mat.IsBlend ? ",\"alphaMode\":\"BLEND\",\"doubleSided\":true" : "";
+                    if (mat.ImageIndex >= 0)
+                    {
+                        if (!imgToTex.TryGetValue(mat.ImageIndex, out int texIdx))
+                        {
+                            texIdx = texturesJson.Count;
+                            texturesJson.Add($"{{\"sampler\":0,\"source\":{mat.ImageIndex}}}");
+                            imgToTex[mat.ImageIndex] = texIdx;
+                        }
+                        materialsJson.Add(
+                            $"{{\"name\":\"{Escape(mat.Name)}\",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{texIdx}}},\"metallicFactor\":0,\"roughnessFactor\":0.9}}{alphaExtra}}}");
+                    }
+                    else
+                    {
+                        materialsJson.Add(
+                            $"{{\"name\":\"{Escape(mat.Name)}\",\"pbrMetallicRoughness\":{{\"metallicFactor\":0,\"roughnessFactor\":0.9}}{alphaExtra}}}");
+                    }
+                }
+
+                // 2. Unified Bone Nodes (indices 0 .. rig.Bones.Count - 1)
+                stage = "skeleton";
+                int boneCount = rig.Bones.Count;
+                var childrenOf = new List<int>[boneCount];
+                for (int i = 0; i < boneCount; i++) childrenOf[i] = new List<int>();
+                for (int i = 1; i < boneCount; i++)
+                {
+                    int p = rig.Bones[i].Parent;
+                    if (p >= 0 && p < boneCount) childrenOf[p].Add(i);
+                }
+
+                var jointIndices = new int[boneCount];
+                var ibms = new List<Matrix4x4>(boneCount);
+                for (int i = 0; i < boneCount; i++)
+                {
+                    var b = rig.Bones[i];
+                    jointIndices[i] = i;
+                    ibms.Add(b.Ibm);
+
+                    var fields = new List<string> { $"\"name\":\"{Escape(b.Name)}\"" };
+                    if (childrenOf[i].Count > 0)
+                        fields.Add($"\"children\":[{string.Join(",", childrenOf[i])}]");
+                    if (b.LocalPos.sqrMagnitude > 1e-12f)
+                        fields.Add($"\"translation\":[{F(b.LocalPos.x)},{F(b.LocalPos.y)},{F(b.LocalPos.z)}]");
+                    if (Mathf.Abs(b.LocalRot.x) > 1e-6f || Mathf.Abs(b.LocalRot.y) > 1e-6f ||
+                        Mathf.Abs(b.LocalRot.z) > 1e-6f || Mathf.Abs(b.LocalRot.w - 1f) > 1e-6f)
+                        fields.Add($"\"rotation\":[{F(b.LocalRot.x)},{F(b.LocalRot.y)},{F(b.LocalRot.z)},{F(b.LocalRot.w)}]");
+                    nodesJson.Add("{" + string.Join(",", fields) + "}");
+                }
+
+                int ibmBv = AddBufferView(bin, bufferViews, WriteMatrices(ibms), 0);
+                int ibmAcc = AddAccessor(accessors, ibmBv, 5126, boneCount, "MAT4");
+                string skinJson = $"{{\"name\":\"{Escape(Sanitize(stem))}_Armature\",\"skeleton\":0,\"joints\":[{string.Join(",", jointIndices)}],\"inverseBindMatrices\":{ibmAcc}}}";
+
+                // 3. Skinned Mesh Nodes (glTF 2.0 §5.22: scene-root identity nodes bound to skin 0)
+                stage = "meshes";
+                var sceneRoots = new List<int> { 0 };
+                foreach (var part in rig.Parts)
+                {
+                    int vc = part.Positions.Length;
+                    Vector3 min = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+                    Vector3 max = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+                    for (int i = 0; i < vc; i++)
+                    {
+                        min = Vector3.Min(min, part.Positions[i]);
+                        max = Vector3.Max(max, part.Positions[i]);
+                    }
+
+                    int posAcc = AddAccessor(accessors, AddBufferView(bin, bufferViews, WriteVec3(part.Positions), 34962), 5126, vc, "VEC3", min, max);
+                    int nrmAcc = AddAccessor(accessors, AddBufferView(bin, bufferViews, WriteVec3(part.Normals), 34962), 5126, vc, "VEC3");
+
+                    var gltfUvs = new Vector2[vc];
+                    for (int i = 0; i < vc; i++)
+                        gltfUvs[i] = new Vector2(part.Uvs[i].x, 1f - part.Uvs[i].y);
+                    int uvAcc = AddAccessor(accessors, AddBufferView(bin, bufferViews, WriteVec2(gltfUvs), 34962), 5126, vc, "VEC2");
+
+                    var jBytes = new byte[vc * 8];
+                    var wBytes = new byte[vc * 16];
+                    for (int i = 0; i < vc * 4; i++)
+                    {
+                        WriteU16(jBytes, i * 2, part.Joints[i]);
+                        WriteF32(wBytes, i * 4, part.Weights[i]);
+                    }
+                    int jntAcc = AddAccessor(accessors, AddBufferView(bin, bufferViews, jBytes, 34962), 5123, vc, "VEC4");
+                    int wtAcc = AddAccessor(accessors, AddBufferView(bin, bufferViews, wBytes, 34962), 5126, vc, "VEC4");
+
+                    var prims = new List<string>();
+                    for (int s = 0; s < part.SubTriangles.Count; s++)
+                    {
+                        int idxAcc = AddAccessor(accessors, AddBufferView(bin, bufferViews, WriteU32(part.SubTriangles[s]), 34963), 5125, part.SubTriangles[s].Length, "SCALAR");
+                        prims.Add(
+                            $"{{\"attributes\":{{\"POSITION\":{posAcc},\"NORMAL\":{nrmAcc},\"TEXCOORD_0\":{uvAcc},\"JOINTS_0\":{jntAcc},\"WEIGHTS_0\":{wtAcc}}},\"indices\":{idxAcc},\"material\":{part.SubMaterials[s]}}}");
+                    }
+
+                    int meshIdx = meshesJson.Count;
+                    meshesJson.Add($"{{\"name\":\"{Escape(part.Name)}\",\"primitives\":[{string.Join(",", prims)}]}}");
+
+                    int meshNodeIdx = nodesJson.Count;
+                    nodesJson.Add($"{{\"name\":\"{Escape(part.Name)}\",\"mesh\":{meshIdx},\"skin\":0}}");
+                    sceneRoots.Add(meshNodeIdx);
+                }
+
                 while ((bin.Length & 3) != 0) bin.WriteByte(0);
                 byte[] binBytes = bin.ToArray();
 
-                // ----------------------------------------------------------------
-                // 4. Assemble JSON document (and GLB binary envelope when requested)
-                // ----------------------------------------------------------------
+                // 4. Write GLB or glTF + .bin
                 stage = "write";
                 string safeStem = Sanitize(stem);
                 var gltf = new StringBuilder();
                 gltf.Append("{\n  \"asset\": {\"version\": \"2.0\", \"generator\": \"CGSSViewer\"},\n");
-                gltf.Append($"  \"scene\": 0,\n  \"scenes\": [{{\"nodes\": [{string.Join(",", sceneRootNodes)}]}}],\n");
+                gltf.Append($"  \"scene\": 0,\n  \"scenes\": [{{\"nodes\": [{string.Join(",", sceneRoots)}]}}],\n");
                 gltf.Append($"  \"nodes\": [{string.Join(",", nodesJson)}],\n");
-                if (skinsJson.Count > 0)
-                    gltf.Append($"  \"skins\": [{string.Join(",", skinsJson)}],\n");
+                gltf.Append($"  \"skins\": [{skinJson}],\n");
                 gltf.Append($"  \"meshes\": [{string.Join(",", meshesJson)}],\n");
-                if (materialsJson.Count > 0)
-                    gltf.Append($"  \"materials\": [{string.Join(",", materialsJson)}],\n");
+                gltf.Append($"  \"materials\": [{string.Join(",", materialsJson)}],\n");
                 if (texturesJson.Count > 0)
                 {
                     gltf.Append("  \"samplers\": [{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":10497,\"wrapT\":10497}],\n");
@@ -313,6 +832,7 @@ namespace CGSSViewer.App
                 }
                 if (imagesJson.Count > 0)
                     gltf.Append($"  \"images\": [{string.Join(",", imagesJson)}],\n");
+
                 if (binaryGlb)
                 {
                     gltf.Append($"  \"buffers\": [{{\"byteLength\": {binBytes.Length}}}],\n");
@@ -331,8 +851,7 @@ namespace CGSSViewer.App
                     byte[] jsonBytes = Encoding.UTF8.GetBytes(gltf.ToString());
                     int jsonPad = (4 - (jsonBytes.Length & 3)) & 3;
                     int jsonChunkLen = jsonBytes.Length + jsonPad;
-                    int binChunkLen = binBytes.Length;
-                    uint totalLen = (uint)(12 + 8 + jsonChunkLen + 8 + binChunkLen);
+                    uint totalLen = (uint)(12 + 8 + jsonChunkLen + 8 + binBytes.Length);
 
                     outPath = Path.Combine(outDir, safeStem + ".glb");
                     using (var fs = File.Create(outPath))
@@ -345,9 +864,9 @@ namespace CGSSViewer.App
                         bw.Write((uint)jsonChunkLen);
                         bw.Write(GlbChunkJson);
                         bw.Write(jsonBytes);
-                        for (int p = 0; p < jsonPad; p++) bw.Write((byte)0x20); // space padding per glTF 2.0 spec
+                        for (int p = 0; p < jsonPad; p++) bw.Write((byte)0x20);
 
-                        bw.Write((uint)binChunkLen);
+                        bw.Write((uint)binBytes.Length);
                         bw.Write(GlbChunkBin);
                         bw.Write(binBytes);
                     }
@@ -358,7 +877,7 @@ namespace CGSSViewer.App
                     File.WriteAllText(outPath, gltf.ToString(), new UTF8Encoding(false));
                 }
 
-                Debug.Log($"[export] wrote {outPath} ({meshesJson.Count} meshes, {skinsJson.Count} skins, {imagesJson.Count} textures)");
+                Debug.Log($"[export] wrote {outPath} ({rig.Parts.Count} meshes, {rig.Bones.Count} bones, {rig.Images.Count} textures)");
                 return true;
             }
             catch (Exception e)
@@ -369,410 +888,328 @@ namespace CGSSViewer.App
             }
         }
 
-        static int AppendGltfMesh(Mesh mesh, Material[] sharedMaterials, Transform[] bones, int[] localToSkin,
-                                  MemoryStream bin, List<string> bufferViews, List<string> accessors,
-                                  List<string> meshesJson, Dictionary<Material, int> matToIndex)
-        {
-            if (mesh == null || mesh.vertexCount == 0) return -1;
-            var verts = mesh.vertices;
-            if (verts == null || verts.Length == 0) return -1;
-
-            int vc = verts.Length;
-            var norms = mesh.normals;
-            var uvs = mesh.uv;
-            var weights = mesh.boneWeights;
-
-            // Convert positions to right-handed (-x, y, z) and compute exact min/max
-            var convVerts = new Vector3[vc];
-            Vector3 min = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
-            Vector3 max = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
-            for (int i = 0; i < vc; i++)
-            {
-                Vector3 p = ConvertPos(SanitizeVec3(verts[i]));
-                convVerts[i] = p;
-                min = Vector3.Min(min, p);
-                max = Vector3.Max(max, p);
-            }
-
-            int posBv = AddBufferView(bin, bufferViews, WriteVec3(convVerts), 34962);
-            int posAcc = AddAccessor(accessors, posBv, 5126, vc, "VEC3", min, max);
-
-            int normAcc = -1;
-            if (norms != null && norms.Length == vc)
-            {
-                var convNorms = new Vector3[vc];
-                for (int i = 0; i < vc; i++)
-                    convNorms[i] = ConvertNormal(norms[i]);
-                int nbv = AddBufferView(bin, bufferViews, WriteVec3(convNorms), 34962);
-                normAcc = AddAccessor(accessors, nbv, 5126, vc, "VEC3");
-            }
-
-            int uvAcc = -1;
-            if (uvs != null && uvs.Length == vc)
-            {
-                var convUvs = new Vector2[vc];
-                for (int i = 0; i < vc; i++)
-                {
-                    Vector2 uv = uvs[i];
-                    float u = float.IsNaN(uv.x) || float.IsInfinity(uv.x) ? 0f : uv.x;
-                    float v = float.IsNaN(uv.y) || float.IsInfinity(uv.y) ? 0f : uv.y;
-                    convUvs[i] = new Vector2(u, 1f - v); // Unity bottom-left -> glTF top-left
-                }
-                int ubv = AddBufferView(bin, bufferViews, WriteVec2(convUvs), 34962);
-                uvAcc = AddAccessor(accessors, ubv, 5126, vc, "VEC2");
-            }
-
-            int jntAcc = -1, wtAcc = -1;
-            if (weights != null && weights.Length == vc && bones != null && bones.Length > 0 && localToSkin != null)
-            {
-                var jBytes = new byte[vc * 8];
-                var wBytes = new byte[vc * 16];
-                for (int i = 0; i < vc; i++)
-                {
-                    var bw = weights[i];
-                    float w0 = Mathf.Max(0f, bw.weight0);
-                    float w1 = Mathf.Max(0f, bw.weight1);
-                    float w2 = Mathf.Max(0f, bw.weight2);
-                    float w3 = Mathf.Max(0f, bw.weight3);
-                    ushort j0 = w0 > 0f ? MapLocalBone(bw.boneIndex0, localToSkin) : (ushort)0;
-                    ushort j1 = w1 > 0f ? MapLocalBone(bw.boneIndex1, localToSkin) : (ushort)0;
-                    ushort j2 = w2 > 0f ? MapLocalBone(bw.boneIndex2, localToSkin) : (ushort)0;
-                    ushort j3 = w3 > 0f ? MapLocalBone(bw.boneIndex3, localToSkin) : (ushort)0;
-
-                    float sum = w0 + w1 + w2 + w3;
-                    if (sum > 1e-6f)
-                    {
-                        float inv = 1f / sum;
-                        w0 *= inv; w1 *= inv; w2 *= inv; w3 *= inv;
-                    }
-                    else
-                    {
-                        w0 = 1f; w1 = w2 = w3 = 0f;
-                        j0 = j1 = j2 = j3 = 0;
-                    }
-
-                    WriteU16(jBytes, i * 8 + 0, j0);
-                    WriteU16(jBytes, i * 8 + 2, j1);
-                    WriteU16(jBytes, i * 8 + 4, j2);
-                    WriteU16(jBytes, i * 8 + 6, j3);
-                    WriteF32(wBytes, i * 16 + 0, w0);
-                    WriteF32(wBytes, i * 16 + 4, w1);
-                    WriteF32(wBytes, i * 16 + 8, w2);
-                    WriteF32(wBytes, i * 16 + 12, w3);
-                }
-                jntAcc = AddAccessor(accessors, AddBufferView(bin, bufferViews, jBytes, 34962), 5123, vc, "VEC4");
-                wtAcc = AddAccessor(accessors, AddBufferView(bin, bufferViews, wBytes, 34962), 5126, vc, "VEC4");
-            }
-
-            var prims = new List<string>();
-            for (int sub = 0; sub < mesh.subMeshCount; sub++)
-            {
-                var tris = mesh.GetTriangles(sub);
-                if (tris == null || tris.Length < 3) continue;
-
-                // Flip winding (i0, i1, i2) -> (i0, i2, i1) to match X-reflection
-                var flipped = new int[tris.Length];
-                for (int t = 0; t + 2 < tris.Length; t += 3)
-                {
-                    flipped[t] = tris[t];
-                    flipped[t + 1] = tris[t + 2];
-                    flipped[t + 2] = tris[t + 1];
-                }
-
-                int idxBv = AddBufferView(bin, bufferViews, WriteU32(flipped), 34963);
-                int idxAcc = AddAccessor(accessors, idxBv, 5125, flipped.Length, "SCALAR");
-                var attrs = new List<string> { $"\"POSITION\":{posAcc}" };
-                if (normAcc >= 0) attrs.Add($"\"NORMAL\":{normAcc}");
-                if (uvAcc >= 0) attrs.Add($"\"TEXCOORD_0\":{uvAcc}");
-                if (jntAcc >= 0) attrs.Add($"\"JOINTS_0\":{jntAcc}");
-                if (wtAcc >= 0) attrs.Add($"\"WEIGHTS_0\":{wtAcc}");
-
-                int matIdx = (sharedMaterials != null && sub < sharedMaterials.Length && sharedMaterials[sub] != null &&
-                              matToIndex.TryGetValue(sharedMaterials[sub], out int mi)) ? mi : 0;
-                prims.Add($"{{\"attributes\":{{{string.Join(",", attrs)}}},\"indices\":{idxAcc},\"material\":{matIdx}}}");
-            }
-
-            if (prims.Count == 0) return -1;
-            int meshIdx = meshesJson.Count;
-            meshesJson.Add($"{{\"name\":\"{Escape(mesh.name)}\",\"primitives\":[{string.Join(",", prims)}]}}");
-            return meshIdx;
-        }
-
         // ====================================================================
-        // Posed / World-Aligned Baked Mesh Collector (used by FBX 7.4 & OBJ)
+        // Rigged Binary FBX 7.4 Exporter (LimbNode + Skin + Cluster + BindPose)
         // ====================================================================
 
-        sealed class BakedPart
+        static readonly byte[] FbxBinaryHeader =
         {
-            public string Name;
-            public Vector3[] Vertices;
-            public Vector3[] Normals;
-            public Vector2[] Uvs;
-            public List<int[]> SubTriangles;
-            public List<int> SubMaterials;
+            (byte)'K', (byte)'a', (byte)'y', (byte)'d', (byte)'a', (byte)'r', (byte)'a', (byte)' ',
+            (byte)'F', (byte)'B', (byte)'X', (byte)' ', (byte)'B', (byte)'i', (byte)'n', (byte)'a',
+            (byte)'r', (byte)'y', (byte)' ', (byte)' ', 0x00, 0x1A, 0x00,
+        };
+
+        static readonly byte[] FbxFileIdBytes =
+        {
+            0x28, 0xB3, 0x2A, 0xEB, 0xB6, 0x24, 0xCC, 0xC2,
+            0xBF, 0xC8, 0xB0, 0x2A, 0xA9, 0x2B, 0xFC, 0xF1,
+        };
+
+        static readonly byte[] FbxFooterId =
+        {
+            0xFA, 0xBC, 0xAB, 0x09, 0xD0, 0xC8, 0xD4, 0x66,
+            0xB1, 0x76, 0xFB, 0x83, 0x1C, 0xF7, 0x26, 0x7E,
+        };
+
+        static readonly byte[] FbxFooterTail =
+        {
+            0xF8, 0x5A, 0x8C, 0x6A, 0xDE, 0xF5, 0xD9, 0x7E,
+            0xEC, 0xE9, 0x0C, 0xE3, 0x75, 0x8F, 0x29, 0x0B,
+        };
+
+        static readonly byte[] FbxNullRecord = new byte[13];
+
+        sealed class FbxNode
+        {
+            public readonly string Name;
+            public readonly List<object> Props = new List<object>();
+            public readonly List<FbxNode> Children = new List<FbxNode>();
+            public bool ForceBlock;
+
+            public FbxNode(string name, params object[] props)
+            {
+                Name = name;
+                if (props != null) Props.AddRange(props);
+            }
+
+            public FbxNode Add(string name, params object[] props)
+            {
+                var child = new FbxNode(name, props);
+                Children.Add(child);
+                return child;
+            }
+
+            public FbxNode AddBlock(string name, params object[] props)
+            {
+                var child = new FbxNode(name, props) { ForceBlock = true };
+                Children.Add(child);
+                return child;
+            }
         }
 
-        sealed class ExportedMaterial
-        {
-            public string Name;
-            public string TextureFile;
-        }
-
-        static List<BakedPart> CollectBakedParts(GameObject root, string outDir, out List<ExportedMaterial> materials)
-        {
-            var matList = new List<ExportedMaterial>();
-            materials = matList;
-            var parts = new List<BakedPart>();
-            var matToIdx = new Dictionary<Material, int>();
-            var texToFile = new Dictionary<Texture, string>();
-            var usedTexNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var usedMatNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            int RegisterMat(Material mat)
-            {
-                if (mat == null)
-                {
-                    if (matList.Count == 0)
-                        matList.Add(new ExportedMaterial { Name = "default" });
-                    return 0;
-                }
-                if (matToIdx.TryGetValue(mat, out int existing)) return existing;
-
-                string texFile = null;
-                if (mat.mainTexture != null)
-                {
-                    if (!texToFile.TryGetValue(mat.mainTexture, out texFile))
-                    {
-                        byte[] png = EncodeTextureToPng(mat.mainTexture);
-                        if (png != null && png.Length > 0)
-                        {
-                            texFile = UniquePngName(mat.mainTexture.name, texToFile.Count, usedTexNames);
-                            File.WriteAllBytes(Path.Combine(outDir, texFile), png);
-                            texToFile[mat.mainTexture] = texFile;
-                        }
-                    }
-                }
-
-                int idx = matList.Count;
-                string texHint = !string.IsNullOrEmpty(texFile) ? Path.GetFileNameWithoutExtension(texFile) : null;
-                matList.Add(new ExportedMaterial
-                {
-                    Name = UniqueMatName(mat.name, texHint, idx, usedMatNames),
-                    TextureFile = texFile,
-                });
-                matToIdx[mat] = idx;
-                return idx;
-            }
-
-            // World-to-centered-root frame (removes stage offset/yaw while preserving height scale!)
-            Matrix4x4 invRootNoScale = Matrix4x4.TRS(root.transform.position, root.transform.rotation, Vector3.one).inverse;
-
-            var skinned = root.GetComponentsInChildren<SkinnedMeshRenderer>(false)
-                .Where(r => r != null && r.enabled && r.gameObject.activeInHierarchy &&
-                            r.sharedMesh != null && r.sharedMesh.vertexCount > 0)
-                .ToList();
-
-            foreach (var smr in skinned)
-            {
-                var baked = new Mesh();
-                try
-                {
-                    smr.BakeMesh(baked, true);
-                    // BakeMesh(baked, true) outputs vertices in smr.transform's local space (with
-                    // lossyScale divided out), so localToWorldMatrix restores true scaled world pose.
-                    Matrix4x4 toRoot = invRootNoScale * smr.transform.localToWorldMatrix;
-                    var part = BuildBakedPart(smr.name, baked, smr.sharedMaterials, toRoot, RegisterMat);
-                    if (part != null) parts.Add(part);
-                }
-                finally
-                {
-                    UnityEngine.Object.DestroyImmediate(baked);
-                }
-            }
-
-            var statics = root.GetComponentsInChildren<MeshRenderer>(false)
-                .Where(r => r != null && r.enabled && r.gameObject.activeInHierarchy)
-                .ToList();
-
-            foreach (var mr in statics)
-            {
-                var mf = mr.GetComponent<MeshFilter>();
-                if (mf == null || mf.sharedMesh == null || mf.sharedMesh.vertexCount == 0) continue;
-                Matrix4x4 toRoot = invRootNoScale * mr.transform.localToWorldMatrix;
-                var part = BuildBakedPart(mr.name, mf.sharedMesh, mr.sharedMaterials, toRoot, RegisterMat);
-                if (part != null) parts.Add(part);
-            }
-
-            if (materials.Count == 0)
-                materials.Add(new ExportedMaterial { Name = "default", TextureFile = null });
-
-            return parts;
-        }
-
-        static BakedPart BuildBakedPart(string name, Mesh mesh, Material[] sharedMats, Matrix4x4 toRoot,
-                                        Func<Material, int> registerMat)
-        {
-            var rawVerts = mesh.vertices;
-            if (rawVerts == null || rawVerts.Length == 0) return null;
-
-            int vc = rawVerts.Length;
-            var rawNorms = mesh.normals;
-            var rawUvs = mesh.uv;
-            var verts = new Vector3[vc];
-            var norms = new Vector3[vc];
-            var uvs = new Vector2[vc];
-
-            Matrix4x4 normalMat = toRoot.inverse.transpose;
-            for (int i = 0; i < vc; i++)
-            {
-                verts[i] = ConvertPos(toRoot.MultiplyPoint3x4(SanitizeVec3(rawVerts[i])));
-                Vector3 n = (rawNorms != null && rawNorms.Length == vc) ? rawNorms[i] : Vector3.up;
-                norms[i] = ConvertNormal(normalMat.MultiplyVector(n));
-                if (rawUvs != null && rawUvs.Length == vc)
-                {
-                    Vector2 uv = rawUvs[i];
-                    uvs[i] = new Vector2(
-                        float.IsNaN(uv.x) || float.IsInfinity(uv.x) ? 0f : uv.x,
-                        float.IsNaN(uv.y) || float.IsInfinity(uv.y) ? 0f : uv.y);
-                }
-            }
-
-            var subTris = new List<int[]>();
-            var subMats = new List<int>();
-            for (int sub = 0; sub < mesh.subMeshCount; sub++)
-            {
-                var tris = mesh.GetTriangles(sub);
-                if (tris == null || tris.Length < 3) continue;
-                var flipped = new int[tris.Length];
-                for (int t = 0; t + 2 < tris.Length; t += 3)
-                {
-                    flipped[t] = tris[t];
-                    flipped[t + 1] = tris[t + 2];
-                    flipped[t + 2] = tris[t + 1];
-                }
-                subTris.Add(flipped);
-                Material mat = sharedMats != null && sub < sharedMats.Length ? sharedMats[sub] : null;
-                subMats.Add(registerMat(mat));
-            }
-
-            if (subTris.Count == 0) return null;
-            return new BakedPart
-            {
-                Name = string.IsNullOrEmpty(name) ? "mesh" : name,
-                Vertices = verts,
-                Normals = norms,
-                Uvs = uvs,
-                SubTriangles = subTris,
-                SubMaterials = subMats,
-            };
-        }
-
-        // ====================================================================
-        // Complete ASCII FBX 7.4 Exporter (Vertices, Normals, UVs, Materials, Textures)
-        // ====================================================================
-
-        public static bool ExportFbxAscii(GameObject root, string outDir, string stem, out string outPath, out string error)
+        static bool ExportFbxBinaryInternal(GameObject root, string outDir, string stem, out string outPath, out string error)
         {
             outPath = null;
             error = null;
             try
             {
-                if (root == null) { error = "no model loaded"; return false; }
+                var rig = BuildExportRig(root, out error);
+                if (rig == null) return false;
                 Directory.CreateDirectory(outDir);
 
-                var parts = CollectBakedParts(root, outDir, out var materials);
-                if (parts.Count == 0) { error = "no visible mesh renderers on root"; return false; }
+                // Write PNG textures beside .fbx AND embed them inside Video.Content
+                foreach (var img in rig.Images)
+                    File.WriteAllBytes(Path.Combine(outDir, img.FileName), img.PngBytes);
 
-                int texCount = materials.Count(m => !string.IsNullOrEmpty(m.TextureFile));
-                var sb = new StringBuilder(1 << 18);
-                sb.AppendLine("; FBX 7.4.0 project file");
-                sb.AppendLine("; Exported by CGSSViewer (Right-Handed Y-Up, meters)");
-                sb.AppendLine("FBXHeaderExtension:  {");
-                sb.AppendLine("\tFBXHeaderVersion: 1003");
-                sb.AppendLine("\tFBXVersion: 7400");
-                sb.AppendLine("\tCreator: \"CGSSViewer\"");
-                sb.AppendLine("}");
-                sb.AppendLine("GlobalSettings:  {");
-                sb.AppendLine("\tVersion: 1000");
-                sb.AppendLine("\tProperties70:  {");
-                sb.AppendLine("\t\tP: \"UpAxis\", \"int\", \"Integer\", \"\",1");
-                sb.AppendLine("\t\tP: \"UpAxisSign\", \"int\", \"Integer\", \"\",1");
-                sb.AppendLine("\t\tP: \"FrontAxis\", \"int\", \"Integer\", \"\",2");
-                sb.AppendLine("\t\tP: \"FrontAxisSign\", \"int\", \"Integer\", \"\",1");
-                sb.AppendLine("\t\tP: \"CoordAxis\", \"int\", \"Integer\", \"\",0");
-                sb.AppendLine("\t\tP: \"CoordAxisSign\", \"int\", \"Integer\", \"\",1");
-                sb.AppendLine("\t\tP: \"UnitScaleFactor\", \"double\", \"Number\", \"\",100");
-                sb.AppendLine("\t}");
-                sb.AppendLine("}");
+                long nextId = 1000000L;
+                long docId = nextId++;
 
-                sb.AppendLine("Definitions:  {");
-                sb.AppendLine("\tVersion: 100");
-                sb.AppendLine($"\tCount: {1 + parts.Count * 2 + materials.Count + texCount * 2}");
-                sb.AppendLine("\tObjectType: \"GlobalSettings\" { Count: 1 }");
-                sb.AppendLine($"\tObjectType: \"Geometry\" {{ Count: {parts.Count} }}");
-                sb.AppendLine($"\tObjectType: \"Model\" {{ Count: {parts.Count} }}");
-                sb.AppendLine($"\tObjectType: \"Material\" {{ Count: {materials.Count} }}");
-                if (texCount > 0)
+                // Allocate deterministic IDs for bones, materials, textures, meshes, skins, clusters
+                int boneCount = rig.Bones.Count;
+                var boneAttrIds = new long[boneCount];
+                var boneModelIds = new long[boneCount];
+                for (int i = 0; i < boneCount; i++)
                 {
-                    sb.AppendLine($"\tObjectType: \"Texture\" {{ Count: {texCount} }}");
-                    sb.AppendLine($"\tObjectType: \"Video\" {{ Count: {texCount} }}");
+                    boneAttrIds[i] = nextId++;
+                    boneModelIds[i] = nextId++;
                 }
-                sb.AppendLine("}");
 
-                sb.AppendLine("Objects:  {");
-                long nextId = 100000;
-                var connections = new List<string>();
-                var matIds = new long[materials.Count];
-
-                for (int m = 0; m < materials.Count; m++)
+                var matIds = new long[rig.Materials.Count];
+                var vidIds = new long[rig.Images.Count];
+                var texIds = new long[rig.Images.Count];
+                for (int i = 0; i < rig.Images.Count; i++)
                 {
-                    var mat = materials[m];
-                    long matId = nextId++;
-                    matIds[m] = matId;
-                    sb.AppendLine($"\tMaterial: {matId}, \"Material::{Escape(mat.Name)}\", \"\" {{");
-                    sb.AppendLine("\t\tVersion: 102");
-                    sb.AppendLine("\t\tShadingModel: \"phong\"");
-                    sb.AppendLine("\t\tProperties70:  {");
-                    sb.AppendLine("\t\t\tP: \"DiffuseColor\", \"Color\", \"\", \"A\",1,1,1");
-                    sb.AppendLine("\t\t\tP: \"SpecularFactor\", \"Number\", \"\", \"A\",0.1");
-                    sb.AppendLine("\t\t}");
-                    sb.AppendLine("\t}");
+                    vidIds[i] = nextId++;
+                    texIds[i] = nextId++;
+                }
+                for (int i = 0; i < rig.Materials.Count; i++)
+                    matIds[i] = nextId++;
 
-                    if (!string.IsNullOrEmpty(mat.TextureFile))
+                // Pre-group per-bone clusters for every mesh part
+                var partClusters = new List<Dictionary<int, (List<int> Indices, List<double> Weights)>>(rig.Parts.Count);
+                int totalDeformers = 0;
+                foreach (var part in rig.Parts)
+                {
+                    var clusters = new Dictionary<int, (List<int>, List<double>)>();
+                    if (part.HasSkinning)
                     {
-                        long texId = nextId++;
-                        long vidId = nextId++;
-                        string escTex = Escape(mat.TextureFile);
-                        sb.AppendLine($"\tVideo: {vidId}, \"Video::{escTex}\", \"Clip\" {{");
-                        sb.AppendLine("\t\tType: \"Clip\"");
-                        sb.AppendLine($"\t\tFileName: \"{escTex}\"");
-                        sb.AppendLine($"\t\tRelativeFilename: \"{escTex}\"");
-                        sb.AppendLine("\t}");
-                        sb.AppendLine($"\tTexture: {texId}, \"Texture::{escTex}\", \"\" {{");
-                        sb.AppendLine("\t\tType: \"TextureVideoClip\"");
-                        sb.AppendLine("\t\tVersion: 202");
-                        sb.AppendLine($"\t\tTextureName: \"Texture::{escTex}\"");
-                        sb.AppendLine($"\t\tFileName: \"{escTex}\"");
-                        sb.AppendLine($"\t\tRelativeFilename: \"{escTex}\"");
-                        sb.AppendLine("\t}");
-                        connections.Add($"\tC: \"OO\",{vidId},{texId}");
-                        connections.Add($"\tC: \"OP\",{texId},{matId}, \"DiffuseColor\"");
+                        int vc = part.Positions.Length;
+                        for (int v = 0; v < vc; v++)
+                        {
+                            for (int k = 0; k < 4; k++)
+                            {
+                                float w = part.Weights[v * 4 + k];
+                                if (w <= 1e-6f) continue;
+                                int b = part.Joints[v * 4 + k];
+                                if (!clusters.TryGetValue(b, out var list))
+                                {
+                                    list = (new List<int>(), new List<double>());
+                                    clusters[b] = list;
+                                }
+                                list.Item1.Add(v);
+                                list.Item2.Add(w);
+                            }
+                        }
                     }
+                    partClusters.Add(clusters);
+                    if (clusters.Count > 0)
+                        totalDeformers += 1 + clusters.Count; // 1 Skin + N Clusters
                 }
 
-                foreach (var part in parts)
+                int totalModels = boneCount + rig.Parts.Count;
+                int totalObjects = 1 + totalModels + boneCount + rig.Parts.Count +
+                                   rig.Materials.Count + rig.Images.Count * 2 + totalDeformers + 1;
+
+                var rootNodes = new List<FbxNode>();
+
+                // 1. FBXHeaderExtension (fixed CreationTime matching Autodesk FileId/FooterId checksum pair)
+                var hdr = new FbxNode("FBXHeaderExtension");
+                hdr.Add("FBXHeaderVersion", 1003);
+                hdr.Add("FBXVersion", 7400);
+                hdr.Add("EncryptionType", 0);
+                var ts = hdr.Add("CreationTimeStamp");
+                ts.Add("Version", 1000);
+                ts.Add("Year", 1970);
+                ts.Add("Month", 1);
+                ts.Add("Day", 1);
+                ts.Add("Hour", 10);
+                ts.Add("Minute", 0);
+                ts.Add("Second", 0);
+                ts.Add("Millisecond", 0);
+                hdr.Add("Creator", "CGSSViewer");
+                rootNodes.Add(hdr);
+
+                rootNodes.Add(new FbxNode("FileId", FbxFileIdBytes));
+                rootNodes.Add(new FbxNode("CreationTime", "1970-01-01 10:00:00:000"));
+                rootNodes.Add(new FbxNode("Creator", "CGSSViewer"));
+
+                // 2. GlobalSettings (Right-Handed Y-Up, 1 unit = 1 meter -> UnitScaleFactor = 100 cm)
+                var gs = new FbxNode("GlobalSettings");
+                gs.Add("Version", 1000);
+                var gsP = gs.AddBlock("Properties70");
+                gsP.Add("P", "UpAxis", "int", "Integer", "", 1);
+                gsP.Add("P", "UpAxisSign", "int", "Integer", "", 1);
+                gsP.Add("P", "FrontAxis", "int", "Integer", "", 2);
+                gsP.Add("P", "FrontAxisSign", "int", "Integer", "", 1);
+                gsP.Add("P", "CoordAxis", "int", "Integer", "", 0);
+                gsP.Add("P", "CoordAxisSign", "int", "Integer", "", 1);
+                gsP.Add("P", "OriginalUpAxis", "int", "Integer", "", 1);
+                gsP.Add("P", "OriginalUpAxisSign", "int", "Integer", "", 1);
+                gsP.Add("P", "UnitScaleFactor", "double", "Number", "", 100.0);
+                gsP.Add("P", "OriginalUnitScaleFactor", "double", "Number", "", 100.0);
+                gsP.Add("P", "TimeMode", "enum", "", "", 6);
+                rootNodes.Add(gs);
+
+                // 3. Documents & References
+                var docs = new FbxNode("Documents");
+                docs.Add("Count", 1);
+                var docNode = docs.Add("Document", docId, "", "Scene");
+                var docP = docNode.AddBlock("Properties70");
+                docP.Add("P", "SourceObject", "object", "", "");
+                docP.Add("P", "ActiveAnimStackName", "KString", "", "", "");
+                docNode.Add("RootNode", 0L);
+                rootNodes.Add(docs);
+
+                rootNodes.Add(new FbxNode("References") { ForceBlock = true });
+
+                // 4. Definitions
+                var defs = new FbxNode("Definitions");
+                defs.Add("Version", 100);
+                defs.Add("Count", totalObjects);
+                defs.Add("ObjectType", "GlobalSettings").Add("Count", 1);
+                defs.Add("ObjectType", "Model").Add("Count", totalModels);
+                defs.Add("ObjectType", "NodeAttribute").Add("Count", boneCount);
+                defs.Add("ObjectType", "Geometry").Add("Count", rig.Parts.Count);
+                defs.Add("ObjectType", "Material").Add("Count", rig.Materials.Count);
+                if (rig.Images.Count > 0)
                 {
+                    defs.Add("ObjectType", "Texture").Add("Count", rig.Images.Count);
+                    defs.Add("ObjectType", "Video").Add("Count", rig.Images.Count);
+                }
+                if (totalDeformers > 0)
+                    defs.Add("ObjectType", "Deformer").Add("Count", totalDeformers);
+                defs.Add("ObjectType", "Pose").Add("Count", 1);
+                rootNodes.Add(defs);
+
+                // 5. Objects + Connections
+                var objs = new FbxNode("Objects") { ForceBlock = true };
+                var conns = new FbxNode("Connections") { ForceBlock = true };
+
+                // 5a. Skeleton Bones (NodeAttribute::LimbNode + Model::LimbNode)
+                for (int i = 0; i < boneCount; i++)
+                {
+                    var b = rig.Bones[i];
+                    var attr = objs.Add("NodeAttribute", boneAttrIds[i], FbxObjName(b.Name, "NodeAttribute"), "LimbNode");
+                    attr.AddBlock("Properties70").Add("P", "Size", "double", "Number", "", 0.05);
+                    attr.Add("TypeFlags", "Skeleton");
+
+                    var mdl = objs.Add("Model", boneModelIds[i], FbxObjName(b.Name, "Model"), "LimbNode");
+                    mdl.Add("Version", 232);
+                    var mp = mdl.AddBlock("Properties70");
+                    mp.Add("P", "RotationActive", "bool", "", "", 1);
+                    mp.Add("P", "InheritType", "enum", "", "", 1);
+                    mp.Add("P", "Lcl Translation", "Lcl Translation", "", "A",
+                           (double)b.LocalPos.x, (double)b.LocalPos.y, (double)b.LocalPos.z);
+                    mp.Add("P", "Lcl Rotation", "Lcl Rotation", "", "A",
+                           (double)b.LocalEulerFbxDeg.x, (double)b.LocalEulerFbxDeg.y, (double)b.LocalEulerFbxDeg.z);
+                    mp.Add("P", "Lcl Scaling", "Lcl Scaling", "", "A", 1.0, 1.0, 1.0);
+                    mdl.Add("Shading", true);
+                    mdl.Add("Culling", "CullingOff");
+
+                    conns.Add("C", "OO", boneAttrIds[i], boneModelIds[i]);
+                    long parentModelId = (b.Parent >= 0 && b.Parent < boneCount) ? boneModelIds[b.Parent] : 0L;
+                    conns.Add("C", "OO", boneModelIds[i], parentModelId);
+                }
+
+                // 5b. Videos & Textures (deduplicated per image, with embedded PNG Content)
+                for (int i = 0; i < rig.Images.Count; i++)
+                {
+                    var img = rig.Images[i];
+                    var vid = objs.Add("Video", vidIds[i], FbxObjName(img.FileName, "Video"), "Clip");
+                    vid.Add("Type", "Clip");
+                    vid.AddBlock("Properties70").Add("P", "Path", "KString", "XRefUrl", "", img.FileName);
+                    vid.Add("UseMipMap", 0);
+                    vid.Add("Filename", img.FileName);
+                    vid.Add("RelativeFilename", img.FileName);
+                    vid.Add("Content", img.PngBytes);
+
+                    var tex = objs.Add("Texture", texIds[i], FbxObjName(img.FileName, "Texture"), "");
+                    tex.Add("Type", "TextureVideoClip");
+                    tex.Add("Version", 202);
+                    tex.Add("TextureName", FbxObjName(img.FileName, "Texture"));
+                    var tp = tex.AddBlock("Properties70");
+                    tp.Add("P", "CurrentTextureBlendMode", "enum", "", "", 0);
+                    tp.Add("P", "UVSet", "KString", "", "", "UVMap");
+                    tp.Add("P", "UseMaterial", "bool", "", "", 1);
+                    tex.Add("Media", FbxObjName(img.FileName, "Video"));
+                    tex.Add("FileName", img.FileName);
+                    tex.Add("RelativeFilename", img.FileName);
+                    tex.Add("ModelUVTranslation", 0.0, 0.0);
+                    tex.Add("ModelUVScaling", 1.0, 1.0);
+                    tex.Add("Texture_Alpha_Source", "None");
+
+                    conns.Add("C", "OO", vidIds[i], texIds[i]);
+                }
+
+                // 5c. Materials
+                for (int i = 0; i < rig.Materials.Count; i++)
+                {
+                    var m = rig.Materials[i];
+                    var mat = objs.Add("Material", matIds[i], FbxObjName(m.Name, "Material"), "");
+                    mat.Add("Version", 102);
+                    mat.Add("ShadingModel", "phong");
+                    mat.Add("MultiLayer", 0);
+                    var mp = mat.AddBlock("Properties70");
+                    mp.Add("P", "DiffuseColor", "Color", "", "A", 1.0, 1.0, 1.0);
+                    mp.Add("P", "DiffuseFactor", "Number", "", "A", 1.0);
+                    mp.Add("P", "AmbientColor", "Color", "", "A", 0.2, 0.2, 0.2);
+                    mp.Add("P", "SpecularColor", "Color", "", "A", 0.05, 0.05, 0.05);
+                    mp.Add("P", "SpecularFactor", "Number", "", "A", 0.05);
+                    mp.Add("P", "Shininess", "Number", "", "A", 8.0);
+                    mp.Add("P", "Opacity", "Number", "", "A", 1.0);
+
+                    if (m.ImageIndex >= 0 && m.ImageIndex < texIds.Length)
+                        conns.Add("C", "OP", texIds[m.ImageIndex], matIds[i], "DiffuseColor");
+                }
+
+                // 5d. Geometries, Mesh Models & Skinning Deformers
+                var meshModelIds = new long[rig.Parts.Count];
+                double[] identityMat16 = MatrixToFbxDouble16(Matrix4x4.identity);
+
+                for (int pIdx = 0; pIdx < rig.Parts.Count; pIdx++)
+                {
+                    var part = rig.Parts[pIdx];
                     long geoId = nextId++;
-                    long modelId = nextId++;
-                    var verts = part.Vertices;
-                    var norms = part.Normals;
-                    var uvs = part.Uvs;
+                    long meshModelId = nextId++;
+                    meshModelIds[pIdx] = meshModelId;
+
+                    int vc = part.Positions.Length;
+                    var vArr = new double[vc * 3];
+                    var nArr = new double[vc * 3];
+                    var uvArr = new double[vc * 2];
+                    for (int i = 0; i < vc; i++)
+                    {
+                        vArr[i * 3 + 0] = part.Positions[i].x;
+                        vArr[i * 3 + 1] = part.Positions[i].y;
+                        vArr[i * 3 + 2] = part.Positions[i].z;
+                        nArr[i * 3 + 0] = part.Normals[i].x;
+                        nArr[i * 3 + 1] = part.Normals[i].y;
+                        nArr[i * 3 + 2] = part.Normals[i].z;
+                        uvArr[i * 2 + 0] = part.Uvs[i].x;
+                        uvArr[i * 2 + 1] = part.Uvs[i].y;
+                    }
 
                     int totalTriIndices = 0;
-                    var polyMatLocal = new List<int>();
+                    foreach (var tris in part.SubTriangles) totalTriIndices += (tris.Length / 3) * 3;
+
+                    var polyIdx = new int[totalTriIndices];
+                    var uvIdx = new int[totalTriIndices];
+                    var polyMatLocal = new int[totalTriIndices / 3];
                     var usedLocalMats = new List<int>();
                     var globalToLocalMat = new Dictionary<int, int>();
 
+                    int writePos = 0;
+                    int polyPos = 0;
                     for (int s = 0; s < part.SubTriangles.Count; s++)
                     {
                         int gm = part.SubMaterials[s];
@@ -782,112 +1219,149 @@ namespace CGSSViewer.App
                             usedLocalMats.Add(gm);
                             globalToLocalMat[gm] = lm;
                         }
-                        int triCount = part.SubTriangles[s].Length / 3;
-                        totalTriIndices += triCount * 3;
-                        for (int k = 0; k < triCount; k++) polyMatLocal.Add(lm);
-                    }
-
-                    sb.AppendLine($"\tGeometry: {geoId}, \"Geometry::{Escape(part.Name)}\", \"Mesh\" {{");
-                    sb.AppendLine("\t\tGeometryVersion: 124");
-
-                    // Vertices
-                    sb.Append($"\t\tVertices: *{verts.Length * 3} {{\n\t\t\ta: ");
-                    for (int i = 0; i < verts.Length; i++)
-                    {
-                        if (i > 0) sb.Append(',');
-                        sb.Append($"{F(verts[i].x)},{F(verts[i].y)},{F(verts[i].z)}");
-                    }
-                    sb.AppendLine("\n\t\t}");
-
-                    // PolygonVertexIndex
-                    sb.Append($"\t\tPolygonVertexIndex: *{totalTriIndices} {{\n\t\t\ta: ");
-                    bool firstTri = true;
-                    for (int s = 0; s < part.SubTriangles.Count; s++)
-                    {
                         var tris = part.SubTriangles[s];
-                        for (int i = 0; i + 2 < tris.Length; i += 3)
+                        for (int t = 0; t + 2 < tris.Length; t += 3)
                         {
-                            if (!firstTri) sb.Append(',');
-                            firstTri = false;
-                            sb.Append($"{tris[i]},{tris[i + 1]},{-tris[i + 2] - 1}");
+                            int a = tris[t], b = tris[t + 1], c = tris[t + 2];
+                            polyIdx[writePos] = a;
+                            polyIdx[writePos + 1] = b;
+                            polyIdx[writePos + 2] = -c - 1;
+                            uvIdx[writePos] = a;
+                            uvIdx[writePos + 1] = b;
+                            uvIdx[writePos + 2] = c;
+                            writePos += 3;
+                            polyMatLocal[polyPos++] = lm;
                         }
                     }
-                    sb.AppendLine("\n\t\t}");
 
-                    // LayerElementNormal
-                    sb.AppendLine("\t\tLayerElementNormal: 0 {");
-                    sb.AppendLine("\t\t\tVersion: 101");
-                    sb.AppendLine("\t\t\tName: \"\"");
-                    sb.AppendLine("\t\t\tMappingInformationType: \"ByVertice\"");
-                    sb.AppendLine("\t\t\tReferenceInformationType: \"Direct\"");
-                    sb.Append($"\t\t\tNormals: *{norms.Length * 3} {{\n\t\t\t\ta: ");
-                    for (int i = 0; i < norms.Length; i++)
-                    {
-                        if (i > 0) sb.Append(',');
-                        sb.Append($"{F(norms[i].x)},{F(norms[i].y)},{F(norms[i].z)}");
-                    }
-                    sb.AppendLine("\n\t\t\t}");
-                    sb.AppendLine("\t\t}");
+                    var geo = objs.Add("Geometry", geoId, FbxObjName(part.Name, "Geometry"), "Mesh");
+                    geo.AddBlock("Properties70");
+                    geo.Add("GeometryVersion", 124);
+                    geo.Add("Vertices", vArr);
+                    geo.Add("PolygonVertexIndex", polyIdx);
 
-                    // LayerElementUV
-                    sb.AppendLine("\t\tLayerElementUV: 0 {");
-                    sb.AppendLine("\t\t\tVersion: 101");
-                    sb.AppendLine("\t\t\tName: \"UVMap\"");
-                    sb.AppendLine("\t\t\tMappingInformationType: \"ByVertice\"");
-                    sb.AppendLine("\t\t\tReferenceInformationType: \"Direct\"");
-                    sb.Append($"\t\t\tUV: *{uvs.Length * 2} {{\n\t\t\t\ta: ");
-                    for (int i = 0; i < uvs.Length; i++)
-                    {
-                        if (i > 0) sb.Append(',');
-                        sb.Append($"{F(uvs[i].x)},{F(uvs[i].y)}");
-                    }
-                    sb.AppendLine("\n\t\t\t}");
-                    sb.AppendLine("\t\t}");
+                    var ln = geo.Add("LayerElementNormal", 0);
+                    ln.Add("Version", 101);
+                    ln.Add("Name", "");
+                    ln.Add("MappingInformationType", "ByVertice");
+                    ln.Add("ReferenceInformationType", "Direct");
+                    ln.Add("Normals", nArr);
 
-                    // LayerElementMaterial
-                    sb.AppendLine("\t\tLayerElementMaterial: 0 {");
-                    sb.AppendLine("\t\t\tVersion: 101");
-                    sb.AppendLine("\t\t\tName: \"\"");
-                    sb.AppendLine("\t\t\tMappingInformationType: \"ByPolygon\"");
-                    sb.AppendLine("\t\t\tReferenceInformationType: \"IndexToDirect\"");
-                    sb.Append($"\t\t\tMaterials: *{polyMatLocal.Count} {{\n\t\t\t\ta: ");
-                    for (int i = 0; i < polyMatLocal.Count; i++)
-                    {
-                        if (i > 0) sb.Append(',');
-                        sb.Append(polyMatLocal[i]);
-                    }
-                    sb.AppendLine("\n\t\t\t}");
-                    sb.AppendLine("\t\t}");
+                    var luv = geo.Add("LayerElementUV", 0);
+                    luv.Add("Version", 101);
+                    luv.Add("Name", "UVMap");
+                    luv.Add("MappingInformationType", "ByPolygonVertex");
+                    luv.Add("ReferenceInformationType", "IndexToDirect");
+                    luv.Add("UV", uvArr);
+                    luv.Add("UVIndex", uvIdx);
 
-                    // Layer 0 binds Normal, UV, Material
-                    sb.AppendLine("\t\tLayer: 0 {");
-                    sb.AppendLine("\t\t\tVersion: 100");
-                    sb.AppendLine("\t\t\tLayerElement:  { Type: \"LayerElementNormal\" TypedIndex: 0 }");
-                    sb.AppendLine("\t\t\tLayerElement:  { Type: \"LayerElementUV\" TypedIndex: 0 }");
-                    sb.AppendLine("\t\t\tLayerElement:  { Type: \"LayerElementMaterial\" TypedIndex: 0 }");
-                    sb.AppendLine("\t\t}");
-                    sb.AppendLine("\t}");
+                    var lmat = geo.Add("LayerElementMaterial", 0);
+                    lmat.Add("Version", 101);
+                    lmat.Add("Name", "");
+                    lmat.Add("MappingInformationType", "ByPolygon");
+                    lmat.Add("ReferenceInformationType", "IndexToDirect");
+                    lmat.Add("Materials", polyMatLocal);
 
-                    sb.AppendLine($"\tModel: {modelId}, \"Model::{Escape(part.Name)}\", \"Mesh\" {{");
-                    sb.AppendLine("\t\tVersion: 232");
-                    sb.AppendLine("\t\tShading: T");
-                    sb.AppendLine("\t\tCulling: \"CullingOff\"");
-                    sb.AppendLine("\t}");
+                    var layer = geo.Add("Layer", 0);
+                    layer.Add("Version", 100);
+                    var leN = layer.Add("LayerElement"); leN.Add("Type", "LayerElementNormal"); leN.Add("TypedIndex", 0);
+                    var leU = layer.Add("LayerElement"); leU.Add("Type", "LayerElementUV"); leU.Add("TypedIndex", 0);
+                    var leM = layer.Add("LayerElement"); leM.Add("Type", "LayerElementMaterial"); leM.Add("TypedIndex", 0);
 
-                    connections.Add($"\tC: \"OO\",{geoId},{modelId}");
-                    connections.Add($"\tC: \"OO\",{modelId},0");
+                    var mdl = objs.Add("Model", meshModelId, FbxObjName(part.Name, "Model"), "Mesh");
+                    mdl.Add("Version", 232);
+                    var mp = mdl.AddBlock("Properties70");
+                    mp.Add("P", "Lcl Translation", "Lcl Translation", "", "A", 0.0, 0.0, 0.0);
+                    mp.Add("P", "Lcl Rotation", "Lcl Rotation", "", "A", 0.0, 0.0, 0.0);
+                    mp.Add("P", "Lcl Scaling", "Lcl Scaling", "", "A", 1.0, 1.0, 1.0);
+                    mdl.Add("Shading", true);
+                    mdl.Add("Culling", "CullingOff");
+
+                    conns.Add("C", "OO", geoId, meshModelId);
+                    conns.Add("C", "OO", meshModelId, 0L);
                     foreach (int gm in usedLocalMats)
-                        connections.Add($"\tC: \"OO\",{matIds[gm]},{modelId}");
+                        conns.Add("C", "OO", matIds[gm], meshModelId);
+
+                    // Deformer::Skin + Deformer::Cluster per influencing bone
+                    var clusters = partClusters[pIdx];
+                    if (clusters.Count > 0)
+                    {
+                        long skinId = nextId++;
+                        var skin = objs.Add("Deformer", skinId, FbxObjName(part.Name + "_Skin", "Deformer"), "Skin");
+                        skin.Add("Version", 101);
+                        skin.Add("Link_DeformAcuracy", 50.0);
+                        conns.Add("C", "OO", skinId, geoId);
+
+                        foreach (var kv in clusters.OrderBy(k => k.Key))
+                        {
+                            int boneIdx = kv.Key;
+                            if (boneIdx < 0 || boneIdx >= boneCount) continue;
+                            long clId = nextId++;
+                            var cl = objs.Add("Deformer", clId, FbxObjName(rig.Bones[boneIdx].Name + "_Cluster", "SubDeformer"), "Cluster");
+                            cl.Add("Version", 100);
+                            cl.Add("UserData", "", "");
+                            cl.Add("Indexes", kv.Value.Indices.ToArray());
+                            cl.Add("Weights", kv.Value.Weights.ToArray());
+                            // Per Autodesk FBX 7.4 on-disk format: Transform is stored in bone space
+                            // (boneWorld^-1 * meshWorld), while TransformLink is boneWorld.
+                            cl.Add("Transform", MatrixToFbxDouble16(rig.Bones[boneIdx].Ibm));
+                            cl.Add("TransformLink", MatrixToFbxDouble16(rig.Bones[boneIdx].WorldMat));
+                            cl.Add("TransformAssociateModel", identityMat16);
+
+                            conns.Add("C", "OO", clId, skinId);
+                            conns.Add("C", "OO", boneModelIds[boneIdx], clId);
+                        }
+                    }
                 }
 
-                sb.AppendLine("}");
-                sb.AppendLine("Connections:  {");
-                foreach (var c in connections) sb.AppendLine(c);
-                sb.AppendLine("}");
+                // 5e. BindPose (every bone + every mesh)
+                long poseId = nextId++;
+                var pose = objs.Add("Pose", poseId, FbxObjName("BindPose", "Pose"), "BindPose");
+                pose.Add("Type", "BindPose");
+                pose.Add("Version", 100);
+                pose.Add("NbPoseNodes", boneCount + rig.Parts.Count);
+                for (int i = 0; i < boneCount; i++)
+                {
+                    var pn = pose.Add("PoseNode");
+                    pn.Add("Node", boneModelIds[i]);
+                    pn.Add("Matrix", MatrixToFbxDouble16(rig.Bones[i].WorldMat));
+                }
+                for (int i = 0; i < rig.Parts.Count; i++)
+                {
+                    var pn = pose.Add("PoseNode");
+                    pn.Add("Node", meshModelIds[i]);
+                    pn.Add("Matrix", identityMat16);
+                }
 
+                rootNodes.Add(objs);
+                rootNodes.Add(conns);
+
+                // 6. Serialize Binary FBX 7.4 stream
                 outPath = Path.Combine(outDir, Sanitize(stem) + ".fbx");
-                File.WriteAllText(outPath, sb.ToString(), new UTF8Encoding(false));
-                Debug.Log($"[export] wrote {outPath} ({parts.Count} meshes, {materials.Count} materials)");
+                using (var fs = File.Create(outPath))
+                using (var bw = new BinaryWriter(fs))
+                {
+                    bw.Write(FbxBinaryHeader);
+                    bw.Write((uint)7400);
+
+                    foreach (var n in rootNodes)
+                        WriteFbxNode(bw, n);
+
+                    // Top-level null sentinel
+                    bw.Write(FbxNullRecord);
+
+                    // Standard Autodesk FBX 7.4 footer: FooterId + 4 zeros + 16-byte align + 7400 + 120 zeros + tail
+                    bw.Write(FbxFooterId);
+                    bw.Write((uint)0);
+                    long pos = fs.Position;
+                    int pad = (int)((16 - (pos & 15)) & 15);
+                    for (int i = 0; i < pad; i++) bw.Write((byte)0);
+                    bw.Write((uint)7400);
+                    for (int i = 0; i < 120; i++) bw.Write((byte)0);
+                    bw.Write(FbxFooterTail);
+                }
+
+                Debug.Log($"[export] wrote {outPath} (Binary FBX 7.4: {rig.Parts.Count} meshes, {boneCount} bones, {totalDeformers} deformers, {rig.Images.Count} textures)");
                 return true;
             }
             catch (Exception e)
@@ -898,27 +1372,171 @@ namespace CGSSViewer.App
             }
         }
 
+        static string FbxObjName(string name, string fbxClass) => name + "\0\x01" + fbxClass;
+
+        static void WriteFbxNode(BinaryWriter bw, FbxNode node)
+        {
+            long headerPos = bw.BaseStream.Position;
+            bw.Write((uint)0); // endOffset placeholder
+            bw.Write((uint)node.Props.Count);
+            bw.Write((uint)0); // propertyListLen placeholder
+
+            byte[] nameBytes = Encoding.ASCII.GetBytes(node.Name);
+            bw.Write((byte)nameBytes.Length);
+            bw.Write(nameBytes);
+
+            long propsStart = bw.BaseStream.Position;
+            foreach (object prop in node.Props)
+                WriteFbxProp(bw, prop);
+            long propsEnd = bw.BaseStream.Position;
+
+            bool hasBlock = node.Children.Count > 0 || node.ForceBlock || node.Props.Count == 0;
+            foreach (var child in node.Children)
+                WriteFbxNode(bw, child);
+            if (hasBlock)
+                bw.Write(FbxNullRecord);
+
+            long endPos = bw.BaseStream.Position;
+            bw.BaseStream.Position = headerPos;
+            bw.Write((uint)endPos);
+            bw.Write((uint)node.Props.Count);
+            bw.Write((uint)(propsEnd - propsStart));
+            bw.BaseStream.Position = endPos;
+        }
+
+        static void WriteFbxProp(BinaryWriter bw, object prop)
+        {
+            switch (prop)
+            {
+                case bool b:
+                    bw.Write((byte)'C');
+                    bw.Write((byte)(b ? 1 : 0));
+                    break;
+                case short s:
+                    bw.Write((byte)'Y');
+                    bw.Write(s);
+                    break;
+                case int i:
+                    bw.Write((byte)'I');
+                    bw.Write(i);
+                    break;
+                case long l:
+                    bw.Write((byte)'L');
+                    bw.Write(l);
+                    break;
+                case float f:
+                    bw.Write((byte)'F');
+                    bw.Write(f);
+                    break;
+                case double d:
+                    bw.Write((byte)'D');
+                    bw.Write(d);
+                    break;
+                case string str:
+                {
+                    byte[] bytes = Encoding.UTF8.GetBytes(str);
+                    bw.Write((byte)'S');
+                    bw.Write((uint)bytes.Length);
+                    bw.Write(bytes);
+                    break;
+                }
+                case byte[] raw:
+                    bw.Write((byte)'R');
+                    bw.Write((uint)raw.Length);
+                    bw.Write(raw);
+                    break;
+                case int[] iarr:
+                {
+                    var bytes = new byte[iarr.Length * 4];
+                    Buffer.BlockCopy(iarr, 0, bytes, 0, bytes.Length);
+                    bw.Write((byte)'i');
+                    bw.Write((uint)iarr.Length);
+                    bw.Write((uint)0); // encoding = uncompressed
+                    bw.Write((uint)bytes.Length);
+                    bw.Write(bytes);
+                    break;
+                }
+                case double[] darr:
+                {
+                    var bytes = new byte[darr.Length * 8];
+                    Buffer.BlockCopy(darr, 0, bytes, 0, bytes.Length);
+                    bw.Write((byte)'d');
+                    bw.Write((uint)darr.Length);
+                    bw.Write((uint)0); // encoding = uncompressed
+                    bw.Write((uint)bytes.Length);
+                    bw.Write(bytes);
+                    break;
+                }
+                case float[] farr:
+                {
+                    var bytes = new byte[farr.Length * 4];
+                    Buffer.BlockCopy(farr, 0, bytes, 0, bytes.Length);
+                    bw.Write((byte)'f');
+                    bw.Write((uint)farr.Length);
+                    bw.Write((uint)0);
+                    bw.Write((uint)bytes.Length);
+                    bw.Write(bytes);
+                    break;
+                }
+                default:
+                    throw new NotSupportedException($"Unsupported FBX property type: {prop?.GetType().Name ?? "null"}");
+            }
+        }
+
+        static double[] MatrixToFbxDouble16(Matrix4x4 m)
+        {
+            // Column-major 4x4 (translation sits at indices 12, 13, 14)
+            var d = new double[16];
+            for (int col = 0; col < 4; col++)
+                for (int row = 0; row < 4; row++)
+                    d[col * 4 + row] = m[row, col];
+            return d;
+        }
+
+        /// <summary>
+        /// Decomposes a right-handed rotation matrix into FBX eEulerXYZ degrees
+        /// satisfying <c>Rz(z) * Ry(y) * Rx(x) == M</c>.
+        /// </summary>
+        static Vector3 MatrixToFbxEulerXYZDeg(Matrix4x4 m)
+        {
+            float sy = Mathf.Clamp(-m.m20, -1f, 1f);
+            float ry = Mathf.Asin(sy);
+            float rx, rz;
+            if (Mathf.Abs(Mathf.Cos(ry)) > 1e-5f)
+            {
+                rx = Mathf.Atan2(m.m21, m.m22);
+                rz = Mathf.Atan2(m.m10, m.m00);
+            }
+            else
+            {
+                rx = Mathf.Atan2(-m.m12, m.m11);
+                rz = 0f;
+            }
+            return new Vector3(rx * Mathf.Rad2Deg, ry * Mathf.Rad2Deg, rz * Mathf.Rad2Deg);
+        }
+
         // ====================================================================
-        // Wavefront OBJ + MTL Exporter (Universal Posed Mesh + Textures)
+        // Wavefront OBJ + MTL Exporter (Universal Static Mesh + Textures)
         // ====================================================================
 
-        public static bool ExportObj(GameObject root, string outDir, string stem, out string outPath, out string error)
+        static bool ExportObjInternal(GameObject root, string outDir, string stem, out string outPath, out string error)
         {
             outPath = null;
             error = null;
             try
             {
-                if (root == null) { error = "no model loaded"; return false; }
+                var rig = BuildExportRig(root, out error);
+                if (rig == null) return false;
                 Directory.CreateDirectory(outDir);
 
-                var parts = CollectBakedParts(root, outDir, out var materials);
-                if (parts.Count == 0) { error = "no visible mesh renderers on root"; return false; }
+                foreach (var img in rig.Images)
+                    File.WriteAllBytes(Path.Combine(outDir, img.FileName), img.PngBytes);
 
                 string safeStem = Sanitize(stem);
                 string mtlFile = safeStem + ".mtl";
                 var mtl = new StringBuilder();
                 mtl.AppendLine("# Exported by CGSSViewer");
-                foreach (var m in materials)
+                foreach (var m in rig.Materials)
                 {
                     mtl.AppendLine($"newmtl {SanitizeObjToken(m.Name)}");
                     mtl.AppendLine("Ka 0.2 0.2 0.2");
@@ -936,12 +1554,12 @@ namespace CGSSViewer.App
                 obj.AppendLine($"mtllib {mtlFile}");
 
                 int baseIndex = 1;
-                foreach (var part in parts)
+                foreach (var part in rig.Parts)
                 {
                     obj.AppendLine($"o {SanitizeObjToken(part.Name)}");
-                    for (int i = 0; i < part.Vertices.Length; i++)
+                    for (int i = 0; i < part.Positions.Length; i++)
                     {
-                        var v = part.Vertices[i];
+                        var v = part.Positions[i];
                         obj.AppendLine($"v {F(v.x)} {F(v.y)} {F(v.z)}");
                     }
                     for (int i = 0; i < part.Uvs.Length; i++)
@@ -957,7 +1575,7 @@ namespace CGSSViewer.App
 
                     for (int s = 0; s < part.SubTriangles.Count; s++)
                     {
-                        var mat = materials[part.SubMaterials[s]];
+                        var mat = rig.Materials[part.SubMaterials[s]];
                         obj.AppendLine($"usemtl {SanitizeObjToken(mat.Name)}");
                         var tris = part.SubTriangles[s];
                         for (int i = 0; i + 2 < tris.Length; i += 3)
@@ -968,12 +1586,12 @@ namespace CGSSViewer.App
                             obj.AppendLine($"f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}");
                         }
                     }
-                    baseIndex += part.Vertices.Length;
+                    baseIndex += part.Positions.Length;
                 }
 
                 outPath = Path.Combine(outDir, safeStem + ".obj");
                 File.WriteAllText(outPath, obj.ToString(), new UTF8Encoding(false));
-                Debug.Log($"[export] wrote {outPath} ({parts.Count} meshes, {materials.Count} materials)");
+                Debug.Log($"[export] wrote {outPath} ({rig.Parts.Count} meshes, {rig.Materials.Count} materials)");
                 return true;
             }
             catch (Exception e)
@@ -985,8 +1603,42 @@ namespace CGSSViewer.App
         }
 
         // ====================================================================
-        // Helpers: Coordinate Conversion, Safe Texture Readback, Binary Packing
+        // Helpers: Transform Search, Coordinate Conversion, PNG Readback, Binary
         // ====================================================================
+
+        static Transform FindDirectChild(Transform parent, string name)
+        {
+            if (parent == null) return null;
+            for (int i = 0; i < parent.childCount; i++)
+                if (parent.GetChild(i).name == name) return parent.GetChild(i);
+            return null;
+        }
+
+        static Transform FindDirectOrNearChild(Transform parent, string name)
+        {
+            var direct = FindDirectChild(parent, name);
+            if (direct != null) return direct;
+            foreach (var t in parent.GetComponentsInChildren<Transform>(true))
+                if (t != parent && t.name == name) return t;
+            return null;
+        }
+
+        static Transform FindFirstNamed(Transform root, string name)
+        {
+            foreach (var t in root.GetComponentsInChildren<Transform>(true))
+                if (t.name == name) return t;
+            return null;
+        }
+
+        static bool IsDescendantOf(Transform t, Transform ancestor)
+        {
+            while (t != null)
+            {
+                if (t == ancestor) return true;
+                t = t.parent;
+            }
+            return false;
+        }
 
         static Vector3 ConvertPos(Vector3 p) => new Vector3(-p.x, p.y, p.z);
 
@@ -998,33 +1650,21 @@ namespace CGSSViewer.App
             return sq > 1e-10f ? r / Mathf.Sqrt(sq) : Vector3.up;
         }
 
-        static Quaternion ConvertRot(Quaternion q)
+        static Quaternion ConvertRot(Quaternion q) => NormalizeQuat(new Quaternion(q.x, -q.y, -q.z, q.w));
+
+        static Quaternion NormalizeQuat(Quaternion q)
         {
-            var r = new Quaternion(q.x, -q.y, -q.z, q.w);
-            float mag = Mathf.Sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
+            float mag = Mathf.Sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
             if (mag < 1e-8f || float.IsNaN(mag)) return Quaternion.identity;
             float inv = 1f / mag;
-            return new Quaternion(r.x * inv, r.y * inv, r.z * inv, r.w * inv);
-        }
-
-        /// <summary>Applies S * m * S where S = diag(-1, 1, 1).</summary>
-        static Matrix4x4 ConvertMatrix(Matrix4x4 m)
-        {
-            m.m01 = -m.m01; m.m02 = -m.m02; m.m03 = -m.m03;
-            m.m10 = -m.m10; m.m20 = -m.m20; m.m30 = -m.m30;
-            return m;
+            if (q.w < 0f) inv = -inv;
+            return new Quaternion(q.x * inv, q.y * inv, q.z * inv, q.w * inv);
         }
 
         static Vector3 SanitizeVec3(Vector3 v) => new Vector3(
             float.IsNaN(v.x) || float.IsInfinity(v.x) ? 0f : v.x,
             float.IsNaN(v.y) || float.IsInfinity(v.y) ? 0f : v.y,
             float.IsNaN(v.z) || float.IsInfinity(v.z) ? 0f : v.z);
-
-        static ushort MapLocalBone(int localIdx, int[] localToSkin)
-        {
-            if (localToSkin == null || localIdx < 0 || localIdx >= localToSkin.Length) return 0;
-            return (ushort)localToSkin[localIdx];
-        }
 
         static byte[] EncodeTextureToPng(Texture source)
         {
@@ -1061,6 +1701,16 @@ namespace CGSSViewer.App
                 if (rt != null) RenderTexture.ReleaseTemporary(rt);
                 if (copy != null) UnityEngine.Object.DestroyImmediate(copy);
             }
+        }
+
+        static string UniqueToken(string raw, string fallback, HashSet<string> used)
+        {
+            string baseName = SanitizeObjToken(string.IsNullOrWhiteSpace(raw) ? fallback : raw);
+            string cand = baseName;
+            int n = 1;
+            while (!used.Add(cand))
+                cand = $"{baseName}_{n++}";
+            return cand;
         }
 
         static string UniquePngName(string rawName, int index, HashSet<string> used)

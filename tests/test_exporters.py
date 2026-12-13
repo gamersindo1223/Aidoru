@@ -1,12 +1,12 @@
-"""Exporter re-import and geometry verification tests (PLAN.md §6 & §8).
+"""Exporter re-import, skeleton, and skinning verification tests (PLAN.md §6 & §8).
 
-Verifies that exported GLB, glTF 2.0, ASCII FBX 7.4, and OBJ + MTL files pass
-strict structural, texture, skinning round-trip, and bounding-box validation.
+Verifies that exported GLB, glTF 2.0, Binary FBX 7.4, and OBJ + MTL files pass
+strict structural, texture, unified-bone-tree, skinning round-trip, posed
+deformation, and bounding-box validation.
 """
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
 import tempfile
@@ -63,7 +63,6 @@ class TestExporters(unittest.TestCase):
             for p in (glb_path, gltf_path, fbx_path, obj_path):
                 self.assertTrue(p.is_file(), f"missing exported file {p.name}")
 
-            # Strict schema + FK skinning + texture + geometry validation across all 4 formats
             reports = {fmt: validate_model(p) for fmt, p in [
                 ("glb", glb_path), ("gltf", gltf_path), ("fbx", fbx_path), ("obj", obj_path)
             ]}
@@ -72,23 +71,28 @@ class TestExporters(unittest.TestCase):
                 self.assertGreater(rep.stats["vertices"], 1000)
                 self.assertGreater(rep.stats["triangles"], 1000)
 
-            # Verify glTF / GLB skin joints and external files
+            # Single unified skeleton across GLB, glTF, and Binary FBX 7.4
             doc = json.loads(gltf_path.read_text(encoding="utf-8"))
             self.assertEqual(doc["asset"]["version"], "2.0")
-            self.assertGreater(len(doc["skins"][0]["joints"]), 50)
+            self.assertEqual(len(doc["skins"]), 1)
+            self.assertEqual(doc["skins"][0]["skeleton"], 0)
+            self.assertGreater(len(doc["skins"][0]["joints"]), 100)
             bin_path = gltf_dir / doc["buffers"][0]["uri"]
             self.assertTrue(bin_path.is_file())
             self.assertEqual(bin_path.stat().st_size, doc["buffers"][0]["byteLength"])
             with Image.open(gltf_dir / doc["images"][0]["uri"]) as img:
                 self.assertGreater(img.width, 0)
 
-            # Verify FBX 7.4 ASCII structure
-            fbx_text = fbx_path.read_text(encoding="utf-8")
-            self.assertIn("FBXVersion: 7400", fbx_text)
-            fbx_verts = sum(int(m.group(1)) // 3 for m in re.finditer(r"Vertices:\s*\*(\d+)", fbx_text))
-            self.assertGreater(fbx_verts, 1000)
+            # Binary FBX 7.4 must match bone count, have Skin+Cluster deformers, and deform Head on pose
+            fbx_stats = reports["fbx"].stats
+            self.assertEqual(fbx_stats["fbx_format"], "binary_7400")
+            self.assertEqual(fbx_stats["bones"], reports["glb"].stats["bones"])
+            self.assertGreater(fbx_stats["bones"], 100)
+            self.assertGreater(fbx_stats["clusters"], 50)
+            self.assertGreater(fbx_stats["head_pose_disp_m"], 0.02)
+            self.assertGreater(reports["glb"].stats["head_pose_disp_m"], 0.02)
 
-            # All 4 formats must produce identical world bounding height (head-on-neck alignment)
+            # All 4 formats must produce identical world bounding height
             heights = [rep.stats["height_m"] for rep in reports.values()]
             self.assertLess(max(heights) - min(heights), 0.01, f"height mismatch across formats: {heights}")
 
