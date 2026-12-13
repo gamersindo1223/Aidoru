@@ -101,6 +101,7 @@ formats:
     afs2_magic: "AFS2"
     hca_magic: "HCA"
     default_subkey: 0
+    hca_key: 59751358413602
 
 skeleton:
   neck_bone: "Neck"

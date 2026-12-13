@@ -132,10 +132,24 @@ namespace CGSSViewer.App
         string _comicsDir;
 
         readonly List<string> _stories = new List<string>();
+        StoryCatalog _storyCatalog;
+        readonly List<StoryCatalog.Entry> _filteredStories = new List<StoryCatalog.Entry>();
+        StoryCatalog.CategoryKind _storyCat = StoryCatalog.CategoryKind.All;
+        string _storySearch = "";
+        bool _storyVoicedOnly;
+        bool _storyBrowserOpen = true;
+        bool _storyLogOpen;
+        bool _storyAuto;
+        float _storyAutoWait;
+        Vector2 _storyBrowserScroll;
+        Vector2 _storyLogScroll;
+        readonly List<int> _storyHistory = new List<int>();
         StoryScript _story;
         int _storyAt;
         bool _storyMode;
         string _wantStory;
+        int _wantStoryLine = -1;
+        bool _wantStoryHideBrowser;
         bool _wantStories;
 
         readonly List<string> _accessories = new List<string>();
@@ -314,7 +328,11 @@ namespace CGSSViewer.App
             if (!string.IsNullOrEmpty(_wantStory))
             {
                 string wanted = StoryName(_wantStory);
-                if (wanted != null && LoadStory(wanted)) EnterStory();
+                if (wanted != null && LoadStory(wanted))
+                {
+                    if (_wantStoryHideBrowser) _storyBrowserOpen = false;
+                    EnterStory(_wantStoryLine >= 0 ? _wantStoryLine : 0);
+                }
                 else Debug.Log($"[story] no script like {_wantStory}");
             }
 
@@ -485,6 +503,21 @@ namespace CGSSViewer.App
             }
         }
 
+        StoryCatalog EnsureStoryCatalog()
+        {
+            if (_storyCatalog != null) return _storyCatalog;
+            _storyCatalog = Safe(() => StoryCatalog.Load(
+                _stories, _host, Path.Combine(ViewerPaths.Data, "master")), "story-catalog");
+            RebuildStoryFilter();
+            return _storyCatalog;
+        }
+
+        void RebuildStoryFilter()
+        {
+            if (_storyCatalog == null) return;
+            _storyCatalog.Filter(_storyCat, _storySearch, _storyVoicedOnly, _filteredStories);
+        }
+
         string StoryName(string want)
         {
             if (string.IsNullOrEmpty(want)) return _stories.FirstOrDefault();
@@ -512,6 +545,7 @@ namespace CGSSViewer.App
                 _story = script;
                 _storyName = name;
                 _storyAt = 0;
+                _storyHistory.Clear();
                 _status = $"{name}  ·  {script.Rows.Count} commands  ·  {script.Lines.Count} lines";
                 return true;
             }
@@ -522,35 +556,133 @@ namespace CGSSViewer.App
             }
         }
 
-        void EnterStory()
+        void OpenStoryByBundle(string bundleName, int startLine = 0)
         {
+            if (string.IsNullOrEmpty(bundleName)) return;
+            if (LoadStory(bundleName))
+                EnterStory(startLine);
+        }
+
+        void EnterStory(int startLine = 0)
+        {
+            EnsureStoryCatalog();
+            if (_story == null && _stories.Count > 0)
+            {
+                string first = _filteredStories.Count > 0 ? _filteredStories[0].BundleName : _stories[0];
+                LoadStory(first);
+            }
             if (_story == null) return;
+
             CloseOverlays();
+            if (_live?.Current != null)
+            {
+                _live.Pause();
+                _audio?.Stop();
+            }
+
             _storyMode = true;
             _comicMode = false;
+            _storyLogOpen = false;
+            _storyAuto = false;
+            _storyAutoWait = 0f;
+            _storyHistory.Clear();
 
             int storyId = StoryId(_storyName);
-            _storyAudio?.LoadStory(storyId);
+            _storyAudio?.LoadStory(storyId, _story.VoiceBankId);
             EnsureStoryVisuals()?.SetStory(storyId, _story);
 
-            var bgm = _story.Lines.FirstOrDefault(l => !string.IsNullOrEmpty(l.Bgm));
-            if (bgm != null) _storyAudio?.PlayBgm(bgm.Bgm);
-
-            ShowStoryLine(0);
+            ShowStoryLine(startLine, pushHistory: true);
         }
 
         void ExitStory()
         {
             _storyMode = false;
+            _storyLogOpen = false;
+            _storyAuto = false;
             _storyAudio?.Stop();
             RefreshStatus();
         }
 
-        void ShowStoryLine(int at)
+        void ShowStoryLine(int at, bool pushHistory = true)
         {
             if (_story == null || _story.Lines.Count == 0) return;
             _storyAt = Mathf.Clamp(at, 0, _story.Lines.Count - 1);
-            _storyAudio?.PlayLine(_story.Lines[_storyAt]);
+            _storyAutoWait = 0f;
+
+            if (pushHistory && (_storyHistory.Count == 0 || _storyHistory[_storyHistory.Count - 1] != _storyAt))
+                _storyHistory.Add(_storyAt);
+
+            StoryScript.Line line = _story.Lines[_storyAt];
+            _storyVisuals?.SetLine(line);
+            _storyAudio?.PlayLine(line);
+            RefreshStoryStatus();
+        }
+
+        void AdvanceStoryLine()
+        {
+            if (_story == null || _story.Lines.Count == 0) return;
+            StoryScript.Line cur = _story.Lines[_storyAt];
+
+            if (cur.Choices != null && cur.Choices.Count > 0)
+                return;
+
+            if (!string.IsNullOrEmpty(cur.JumpTargetLabel) &&
+                _story.LabelToLine.TryGetValue(cur.JumpTargetLabel, out int jumpIdx))
+            {
+                if (jumpIdx >= 0 && jumpIdx < _story.Lines.Count)
+                {
+                    ShowStoryLine(jumpIdx, pushHistory: true);
+                    return;
+                }
+                _storyAuto = false;
+                return;
+            }
+
+            if (_storyAt + 1 < _story.Lines.Count)
+                ShowStoryLine(_storyAt + 1, pushHistory: true);
+            else
+                _storyAuto = false;
+        }
+
+        void SelectStoryChoice(StoryScript.ChoiceOption choice)
+        {
+            if (_story == null || _story.Lines.Count == 0) return;
+            if (choice != null && !string.IsNullOrEmpty(choice.TargetLabel) &&
+                _story.LabelToLine.TryGetValue(choice.TargetLabel, out int jumpIdx) &&
+                jumpIdx >= 0 && jumpIdx < _story.Lines.Count)
+            {
+                ShowStoryLine(jumpIdx, pushHistory: true);
+                return;
+            }
+            if (_storyAt + 1 < _story.Lines.Count)
+                ShowStoryLine(_storyAt + 1, pushHistory: true);
+        }
+
+        void PreviousStoryLine()
+        {
+            if (_story == null || _story.Lines.Count == 0) return;
+            if (_storyHistory.Count >= 2)
+            {
+                _storyHistory.RemoveAt(_storyHistory.Count - 1);
+                ShowStoryLine(_storyHistory[_storyHistory.Count - 1], pushHistory: false);
+                return;
+            }
+            if (_storyAt > 0)
+                ShowStoryLine(_storyAt - 1, pushHistory: false);
+        }
+
+        void RefreshStoryStatus()
+        {
+            if (_story == null) return;
+            int id = StoryId(_storyName);
+            var entry = _storyCatalog?.FindById(id);
+            string title = entry != null
+                ? $"[{entry.CategoryTag}] {entry.DisplayTitle}"
+                : (!string.IsNullOrEmpty(_story.Title) ? _story.Title : _storyName);
+            string voiceInfo = _storyAudio != null && _storyAudio.HasVoiceBank
+                ? $"{_storyAudio.VoiceCueCount} voices"
+                : "text only";
+            _status = $"Story  ·  {title}  ·  {_storyAt + 1}/{_story.Lines.Count}  ·  {voiceInfo}";
         }
 
         static int StoryId(string name)
@@ -802,6 +934,8 @@ namespace CGSSViewer.App
                     case "--comic": _wantComic = Next(args, ref i); break;
                     case "--comics": _comicsDir = Next(args, ref i); break;
                     case "--story": _wantStory = Next(args, ref i); break;
+                    case "--story-line": _wantStoryLine = Int(Next(args, ref i)); break;
+                    case "--story-hide-browser": _wantStoryHideBrowser = true; break;
                     case "--stories": _wantStories = true; break;
                     case "--cards": _wantCards = true; break;
                     case "--card": _wantCards = true; _wantCardAt = Int(Next(args, ref i)); break;
@@ -1413,16 +1547,68 @@ namespace CGSSViewer.App
             if (_room != null && _room.Visible) { _room.Tick(); return; }
             if (_browser != null && _browser.Visible) { _browser.Tick(); return; }
 
-            // Story reader: Esc returns to 3D viewport (NEVER quits the app!)
-            if (_storyMode && _story != null)
+            // Story reader & browser: Esc closes log or returns to 3D viewport (NEVER quits!)
+            if (_storyMode)
             {
-                _storyVisuals?.Tick();
-                if (Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.RightArrow) || Input.GetKeyDown(KeyCode.Return))
-                    ShowStoryLine(_storyAt + 1);
-                if (Input.GetKeyDown(KeyCode.LeftArrow) || Input.GetKeyDown(KeyCode.Backspace))
-                    ShowStoryLine(_storyAt - 1);
-                if (Input.GetKeyDown(KeyCode.Y) || Input.GetKeyDown(KeyCode.Escape))
-                    ExitStory();
+                bool typingStory = GUIUtility.keyboardControl != 0;
+                if (Input.GetKeyDown(KeyCode.Escape))
+                {
+                    if (_hideUi) SetHideUi(false);
+                    else if (_storyLogOpen) _storyLogOpen = false;
+                    else if (typingStory) GUIUtility.keyboardControl = 0;
+                    else ExitStory();
+                    return;
+                }
+
+                if (!typingStory && _story != null)
+                {
+                    if (Input.GetKeyDown(KeyCode.H))
+                    {
+                        SetHideUi(!_hideUi);
+                        return;
+                    }
+                    if (_storyLogOpen)
+                    {
+                        if (Input.GetKeyDown(KeyCode.L)) _storyLogOpen = false;
+                        return;
+                    }
+
+                    if (Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.RightArrow) || Input.GetKeyDown(KeyCode.Return))
+                        AdvanceStoryLine();
+                    if (Input.GetKeyDown(KeyCode.LeftArrow) || Input.GetKeyDown(KeyCode.Backspace))
+                        PreviousStoryLine();
+                    if (Input.GetKeyDown(KeyCode.R))
+                        _storyAudio?.ReplayVoice();
+                    if (Input.GetKeyDown(KeyCode.A))
+                    {
+                        _storyAuto = !_storyAuto;
+                        _storyAutoWait = 0f;
+                    }
+                    if (Input.GetKeyDown(KeyCode.L))
+                        _storyLogOpen = true;
+                    if (Input.GetKeyDown(KeyCode.B))
+                        _storyVisuals?.CycleBackdrop(1);
+                    if (Input.GetKeyDown(KeyCode.M) && _storyAudio != null)
+                        _storyAudio.Muted = !_storyAudio.Muted;
+                    if (Input.GetKeyDown(KeyCode.Tab))
+                        _storyBrowserOpen = !_storyBrowserOpen;
+                }
+
+                if (_storyAuto && !_storyLogOpen && _story != null && _storyAt < _story.Lines.Count)
+                {
+                    var curLine = _story.Lines[_storyAt];
+                    bool waitingChoice = curLine.Choices != null && curLine.Choices.Count > 0;
+                    bool voiceBusy = _storyAudio != null && _storyAudio.IsVoicePlaying;
+                    if (!waitingChoice && !voiceBusy)
+                    {
+                        _storyAutoWait += Time.deltaTime;
+                        if (_storyAutoWait >= 1.25f)
+                        {
+                            _storyAutoWait = 0f;
+                            AdvanceStoryLine();
+                        }
+                    }
+                }
                 return;
             }
 
@@ -2027,10 +2213,26 @@ namespace CGSSViewer.App
                 return;
             }
 
-            if (_storyMode && _story != null && _story.Lines.Count > 0)
+            if (_storyMode)
             {
-                DrawTopHeader();
+                if (_hideUi)
+                {
+                    if (_story != null && _story.Lines.Count > 0)
+                        _storyVisuals?.DrawStage(new Rect(0f, 0f, Screen.width, Screen.height),
+                                                 _story.Lines[_storyAt], 0f);
+                    bool hoverCorner = Input.mousePosition.x >= Screen.width - 200f &&
+                                       Input.mousePosition.y >= Screen.height - 56f;
+                    if (hoverCorner || Time.unscaledTime < _hideUiHintUntil)
+                    {
+                        var pill = new Rect(Screen.width - 148f, 10f, 138f, 26f);
+                        UiTheme.RegisterRect(pill);
+                        if (GUI.Button(pill, "Show UI (H)", UiTheme.Button))
+                            SetHideUi(false);
+                    }
+                    return;
+                }
                 DrawStoryOverlay();
+                DrawTopHeader();
                 return;
             }
 
@@ -2179,7 +2381,17 @@ namespace CGSSViewer.App
                     break;
 
                 case 2: // Story
-                    if (_story == null && _stories.Count > 0) LoadStory(_stories[0]);
+                    if (_storyMode)
+                    {
+                        _storyBrowserOpen = true;
+                        break;
+                    }
+                    if (_story == null && _stories.Count > 0)
+                    {
+                        EnsureStoryCatalog();
+                        string pick = _filteredStories.Count > 0 ? _filteredStories[0].BundleName : _stories[0];
+                        LoadStory(pick);
+                    }
                     EnterStory();
                     break;
 
@@ -2187,6 +2399,8 @@ namespace CGSSViewer.App
                     if (EnsureCards() != null)
                     {
                         CloseOverlays();
+                        if (_storyMode) ExitStory();
+                        if (_comicMode) ExitComic();
                         _cards.Visible = true;
                         if (_cards.Count > 0) _cards.Open(0);
                     }
@@ -2196,6 +2410,8 @@ namespace CGSSViewer.App
                     if (EnsureSprites() != null)
                     {
                         CloseOverlays();
+                        if (_storyMode) ExitStory();
+                        if (_comicMode) ExitComic();
                         _sprites.Visible = true;
                         _sprites.Open(_idolAt >= 0 && _idolAt < _idols.Count ? _idols[_idolAt] : _wantChara);
                     }
@@ -2205,6 +2421,8 @@ namespace CGSSViewer.App
                     if (EnsureRoom() != null)
                     {
                         CloseOverlays();
+                        if (_storyMode) ExitStory();
+                        if (_comicMode) ExitComic();
                         _room.Visible = true;
                         _room.Open(0);
                     }
@@ -2224,6 +2442,8 @@ namespace CGSSViewer.App
                     if (EnsureBrowser() != null)
                     {
                         CloseOverlays();
+                        if (_storyMode) ExitStory();
+                        if (_comicMode) ExitComic();
                         _browser.Visible = true;
                     }
                     break;
@@ -2728,27 +2948,362 @@ namespace CGSSViewer.App
 
         void DrawStoryOverlay()
         {
-            _storyVisuals?.DrawBackdrop();
-            if (GUI.Button(new Rect(Screen.width - 116f, 66f, 104f, 26f), "← Back (Esc)", UiTheme.Button))
+            EnsureStoryCatalog();
+
+            const float headerH = 58f;
+            float panelW = _storyBrowserOpen ? Mathf.Clamp(Screen.width * 0.25f, 280f, 340f) : 0f;
+            var stageRect = new Rect(panelW, headerH, Screen.width - panelW, Screen.height - headerH);
+
+            if (_storyBrowserOpen)
+                DrawStoryBrowserPanel(new Rect(0f, headerH, panelW, Screen.height - headerH));
+
+            if (_story == null || _story.Lines.Count == 0)
+            {
+                GUI.color = new Color(0.06f, 0.08f, 0.12f, 1f);
+                GUI.DrawTexture(stageRect, Texture2D.whiteTexture);
+                GUI.color = Color.white;
+                GUI.Label(new Rect(stageRect.x + 28f, stageRect.y + 32f, stageRect.width - 56f, 32f),
+                          "Select a story from the left panel to begin.", UiTheme.Title);
+                return;
+            }
+
+            StoryScript.Line line = _story.Lines[_storyAt];
+            const float boxH = 166f;
+            const float boxMarginBottom = 14f;
+
+            // 1. Background + 2D character cast (strictly clipped to stageRect)
+            _storyVisuals?.DrawStage(stageRect, line, boxH + boxMarginBottom);
+
+            // 2. Top Stage HUD bar (left: browser toggle + location/title, right: reader tools)
+            float hudY = stageRect.y + 8f;
+            float leftX = stageRect.x + 12f;
+            if (!_storyBrowserOpen)
+            {
+                var openBtn = new Rect(leftX, hudY, 96f, 26f);
+                UiTheme.RegisterRect(openBtn);
+                if (GUI.Button(openBtn, "☰ Stories", UiTheme.ButtonActive))
+                    _storyBrowserOpen = true;
+                leftX += 104f;
+            }
+
+            int storyId = StoryId(_storyName);
+            var curEntry = _storyCatalog?.FindById(storyId);
+            string loc = !string.IsNullOrEmpty(line.Location) ? line.Location : _storyVisuals?.Location;
+            string epTitle = curEntry != null
+                ? curEntry.DisplayTitle
+                : (!string.IsNullOrEmpty(_story.Title) ? _story.Title : $"Story #{storyId}");
+            string chipText = !string.IsNullOrEmpty(loc) ? $"[{loc}]  {epTitle}" : epTitle;
+
+            float rightStripW = 368f;
+            float chipW = Mathf.Max(140f, stageRect.xMax - 12f - rightStripW - leftX - 8f);
+            var chipRect = new Rect(leftX, hudY, chipW, 26f);
+            UiTheme.DrawStoryBox(chipRect);
+            GUI.Label(new Rect(chipRect.x + 10f, chipRect.y, chipRect.width - 20f, chipRect.height),
+                      chipText, UiTheme.StoryMeta);
+
+            float rx = stageRect.xMax - 12f;
+            rx -= 76f;
+            if (GUI.Button(new Rect(rx, hudY, 76f, 26f), "← Back", UiTheme.Button))
             {
                 ExitStory();
                 return;
             }
+            rx -= 60f;
+            if (GUI.Button(new Rect(rx, hudY, 56f, 26f), "BG", UiTheme.Button))
+                _storyVisuals?.CycleBackdrop(1);
+            rx -= 68f;
+            bool muted = _storyAudio != null && _storyAudio.Muted;
+            if (GUI.Button(new Rect(rx, hudY, 64f, 26f), muted ? "Muted" : "Audio",
+                           muted ? UiTheme.ButtonPink : UiTheme.Button))
+            {
+                if (_storyAudio != null) _storyAudio.Muted = !muted;
+            }
+            rx -= 64f;
+            if (GUI.Button(new Rect(rx, hudY, 60f, 26f), _storyAuto ? "Auto ●" : "Auto",
+                           _storyAuto ? UiTheme.ButtonActive : UiTheme.Button))
+            {
+                _storyAuto = !_storyAuto;
+                _storyAutoWait = 0f;
+            }
+            rx -= 60f;
+            if (GUI.Button(new Rect(rx, hudY, 56f, 26f), "Log",
+                           _storyLogOpen ? UiTheme.ButtonActive : UiTheme.Button))
+            {
+                _storyLogOpen = !_storyLogOpen;
+            }
 
-            float width = Mathf.Min(Screen.width - 48f, 900f);
-            var area = new Rect((Screen.width - width) * 0.5f, Screen.height - 214f, width, 174f);
-            UiTheme.DrawBox(area, true);
+            // Optional Backlog modal overlay
+            if (_storyLogOpen)
+            {
+                DrawStoryBacklog(stageRect);
+                return;
+            }
 
-            var line = _story.Lines[_storyAt];
-            GUI.Label(new Rect(area.x + 16f, area.y + 10f, area.width - 32f, 22f),
-                      $"[{_storyAt + 1}/{_story.Lines.Count}]" +
-                      (line.Speaker != null ? "   " + line.Speaker : ""),
-                      UiTheme.Title);
-            GUI.Label(new Rect(area.x + 16f, area.y + 38f, area.width - 32f, area.height - 68f),
-                      line.Text, UiTheme.Body);
-            GUI.Label(new Rect(area.x + 16f, area.yMax - 24f, area.width - 32f, 18f),
-                      "Space / →: Next Line  ·  ←: Previous  ·  Esc / Y: Return to 3D Viewer",
-                      UiTheme.Hint);
+            // 3. Dialogue Box anchored at bottom-center of stageRect
+            float boxW = Mathf.Min(stageRect.width - 36f, 920f);
+            var boxRect = new Rect(stageRect.x + (stageRect.width - boxW) * 0.5f,
+                                   stageRect.yMax - boxH - boxMarginBottom,
+                                   boxW, boxH);
+
+            // 4. Interactive Choices (when present on this line)
+            bool hasChoices = line.Choices != null && line.Choices.Count > 0;
+            if (hasChoices)
+            {
+                float choiceW = Mathf.Min(boxW * 0.72f, 520f);
+                const float choiceH = 40f;
+                const float choiceGap = 10f;
+                float totalH = line.Choices.Count * choiceH + (line.Choices.Count - 1) * choiceGap;
+                float cy = boxRect.y - totalH - 42f;
+                float cx = stageRect.x + (stageRect.width - choiceW) * 0.5f;
+
+                for (int i = 0; i < line.Choices.Count; i++)
+                {
+                    var ch = line.Choices[i];
+                    var cr = new Rect(cx, cy + i * (choiceH + choiceGap), choiceW, choiceH);
+                    UiTheme.RegisterRect(cr);
+                    if (GUI.Button(cr, ch.Text, UiTheme.StoryChoice))
+                    {
+                        SelectStoryChoice(ch);
+                        return;
+                    }
+                }
+            }
+
+            // 5. Speaker Nameplate above the dialogue box
+            if (!string.IsNullOrEmpty(line.Speaker))
+            {
+                var content = new GUIContent(line.Speaker);
+                Vector2 sz = UiTheme.StorySpeaker.CalcSize(content);
+                float nameW = Mathf.Clamp(sz.x + 12f, 110f, boxRect.width * 0.5f);
+                var nameRect = new Rect(boxRect.x + 14f, boxRect.y - 31f, nameW, 30f);
+                UiTheme.RegisterRect(nameRect);
+                GUI.Label(nameRect, content, UiTheme.StorySpeaker);
+                UiTheme.DrawBorder(nameRect);
+            }
+
+            // 6. Dialogue Box Body + Click-to-advance area
+            UiTheme.DrawStoryBox(boxRect);
+
+            var textArea = new Rect(boxRect.x + 20f, boxRect.y + 14f, boxRect.width - 40f, boxRect.height - 56f);
+            GUI.Label(textArea, line.Text, UiTheme.StoryBody);
+            if (!hasChoices && GUI.Button(textArea, GUIContent.none, GUIStyle.none))
+            {
+                AdvanceStoryLine();
+                return;
+            }
+
+            // 7. Bottom Controls Strip inside Dialogue Box
+            float ctrlY = boxRect.yMax - 34f;
+            bool isLast = _storyAt >= _story.Lines.Count - 1;
+            string bgmLabel = _storyAudio != null && !string.IsNullOrEmpty(_storyAudio.CurrentBgmName)
+                ? Path.GetFileNameWithoutExtension(_storyAudio.CurrentBgmName)
+                : "";
+            string cueLabel = line.VoiceCue >= 0 ? $"♪ voice_{line.VoiceCue}" : "no voice";
+            string infoLeft = $"[{_storyAt + 1} / {_story.Lines.Count}]   {cueLabel}" +
+                              (bgmLabel.Length > 0 ? $"   ·   ♫ {bgmLabel}" : "") +
+                              (isLast ? "   ·   End" : "");
+
+            float btnStripW = 292f;
+            GUI.Label(new Rect(boxRect.x + 20f, ctrlY + 3f, Mathf.Max(80f, boxRect.width - 40f - btnStripW), 22f),
+                      infoLeft, UiTheme.Hint);
+
+            float bx = boxRect.xMax - 16f;
+            bx -= 92f;
+            if (GUI.Button(new Rect(bx, ctrlY, 92f, 26f),
+                           hasChoices ? "Choose ↑" : (isLast ? "Restart" : "Next ▶"),
+                           hasChoices ? UiTheme.ButtonPink : UiTheme.ButtonActive))
+            {
+                if (isLast && !hasChoices) ShowStoryLine(0, pushHistory: true);
+                else AdvanceStoryLine();
+                return;
+            }
+
+            bx -= 104f;
+            bool canReplay = _storyAudio != null && _storyAudio.HasCurrentVoice;
+            if (GUI.Button(new Rect(bx, ctrlY, 100f, 26f),
+                           canReplay ? "♪ Replay (R)" : "♪ No Voice",
+                           canReplay ? UiTheme.Button : UiTheme.Tab))
+            {
+                if (canReplay) _storyAudio.ReplayVoice();
+            }
+
+            bx -= 86f;
+            if (GUI.Button(new Rect(bx, ctrlY, 82f, 26f), "◀ Prev", UiTheme.Button))
+            {
+                PreviousStoryLine();
+                return;
+            }
+        }
+
+        void DrawStoryBrowserPanel(Rect panel)
+        {
+            UiTheme.DrawBox(panel, false);
+
+            float x = panel.x + 8f;
+            float w = panel.width - 16f;
+            float y = panel.y + 8f;
+
+            // Header row
+            string countText = _storyCatalog != null
+                ? $"Stories ({_filteredStories.Count} / {_storyCatalog.Entries.Count})"
+                : "Stories";
+            GUI.Label(new Rect(x, y, w - 58f, 22f), countText, UiTheme.Title);
+            if (GUI.Button(new Rect(panel.xMax - 62f, y, 54f, 22f), "◀ Hide", UiTheme.Button))
+            {
+                _storyBrowserOpen = false;
+                return;
+            }
+            y += 28f;
+
+            // Search + Clear + Voiced-only toggle
+            float clearW = string.IsNullOrEmpty(_storySearch) ? 0f : 24f;
+            float voiceBtnW = 62f;
+            float searchW = w - voiceBtnW - clearW - (clearW > 0f ? 8f : 4f);
+            var searchRect = new Rect(x, y, searchW, 24f);
+            string nextSearch = GUI.TextField(searchRect, _storySearch, UiTheme.SearchField);
+            if (string.IsNullOrEmpty(nextSearch))
+            {
+                GUI.Label(new Rect(searchRect.x + 8f, searchRect.y + 1f, searchRect.width - 12f, searchRect.height - 2f),
+                          "Search title, idol, or ID...", UiTheme.Hint);
+            }
+            if (nextSearch != _storySearch)
+            {
+                _storySearch = nextSearch;
+                _storyBrowserScroll.y = 0f;
+                RebuildStoryFilter();
+            }
+            float sx = x + searchW + 4f;
+            if (clearW > 0f)
+            {
+                if (GUI.Button(new Rect(sx, y, clearW, 24f), "×", UiTheme.Button))
+                {
+                    _storySearch = "";
+                    _storyBrowserScroll.y = 0f;
+                    RebuildStoryFilter();
+                }
+                sx += clearW + 4f;
+            }
+            if (GUI.Button(new Rect(sx, y, voiceBtnW, 24f), _storyVoicedOnly ? "♪ Only" : "♪ All",
+                           _storyVoicedOnly ? UiTheme.ButtonActive : UiTheme.Button))
+            {
+                _storyVoicedOnly = !_storyVoicedOnly;
+                _storyBrowserScroll.y = 0f;
+                RebuildStoryFilter();
+            }
+            y += 30f;
+
+            // Category filter tabs (All / Main / Event / Idol / Mem / Extra)
+            int catCount = StoryCatalog.CategoryLabels.Length;
+            float catGap = 3f;
+            float catW = (w - catGap * (catCount - 1)) / catCount;
+            for (int i = 0; i < catCount; i++)
+            {
+                var kind = (StoryCatalog.CategoryKind)i;
+                bool active = _storyCat == kind;
+                if (GUI.Button(new Rect(x + i * (catW + catGap), y, catW, 24f),
+                               StoryCatalog.CategoryLabels[i],
+                               active ? UiTheme.TabActive : UiTheme.Tab))
+                {
+                    _storyCat = kind;
+                    _storyBrowserScroll.y = 0f;
+                    RebuildStoryFilter();
+                }
+            }
+            y += 30f;
+
+            // Virtualized story list
+            var listRect = new Rect(x, y, w, panel.yMax - y - 24f);
+            const float rowH = 44f;
+            float totalH = Mathf.Max(1f, _filteredStories.Count * rowH);
+            var contentRect = new Rect(0f, 0f, listRect.width - 16f, totalH);
+
+            _storyBrowserScroll = GUI.BeginScrollView(listRect, _storyBrowserScroll, contentRect);
+            int firstIdx = Mathf.Max(0, Mathf.FloorToInt(_storyBrowserScroll.y / rowH) - 1);
+            int lastIdx = Mathf.Min(_filteredStories.Count - 1,
+                                    Mathf.CeilToInt((_storyBrowserScroll.y + listRect.height) / rowH) + 1);
+            int activeStoryId = StoryId(_storyName);
+
+            for (int i = firstIdx; i <= lastIdx; i++)
+            {
+                StoryCatalog.Entry e = _filteredStories[i];
+                var rowRect = new Rect(0f, i * rowH, contentRect.width, rowH - 2f);
+                bool selected = e.StoryId == activeStoryId;
+
+                if (!selected && (i & 1) == 1)
+                    UiTheme.DrawRowStripe(rowRect);
+
+                if (GUI.Button(rowRect, GUIContent.none, selected ? UiTheme.ListRowSelected : UiTheme.ListRow))
+                {
+                    GUIUtility.keyboardControl = 0;
+                    OpenStoryByBundle(e.BundleName, 0);
+                }
+
+                string titleRow = $"[{e.CategoryTag}] {e.DisplayTitle}";
+                GUI.Label(new Rect(rowRect.x + 6f, rowRect.y + 3f, rowRect.width - (e.HasVoice ? 26f : 12f), 20f),
+                          titleRow, selected ? UiTheme.Title : UiTheme.StoryMeta);
+
+                if (e.HasVoice)
+                {
+                    GUI.Label(new Rect(rowRect.xMax - 22f, rowRect.y + 4f, 18f, 18f), "♪", UiTheme.Section);
+                }
+
+                GUI.Label(new Rect(rowRect.x + 2f, rowRect.y + 22f, rowRect.width - 10f, 18f),
+                          e.DisplaySub, UiTheme.StoryListSub);
+            }
+            GUI.EndScrollView();
+
+            GUI.Label(new Rect(x, panel.yMax - 21f, w, 18f),
+                      "Space/Click: Next · R: Replay · L: Log · Tab: Panel", UiTheme.Hint);
+        }
+
+        void DrawStoryBacklog(Rect stageRect)
+        {
+            float pad = 28f;
+            var modal = new Rect(stageRect.x + pad, stageRect.y + 44f,
+                                 stageRect.width - pad * 2f, stageRect.height - 64f);
+            UiTheme.DrawBox(modal, true);
+
+            GUI.Label(new Rect(modal.x + 14f, modal.y + 10f, modal.width - 120f, 24f),
+                      $"Dialogue Backlog  ·  {_storyAt + 1} / {_story.Lines.Count}", UiTheme.Title);
+            if (GUI.Button(new Rect(modal.xMax - 96f, modal.y + 8f, 84f, 24f), "Close (Esc)", UiTheme.ButtonActive))
+            {
+                _storyLogOpen = false;
+                return;
+            }
+
+            var view = new Rect(modal.x + 12f, modal.y + 42f, modal.width - 24f, modal.height - 54f);
+            float rowW = view.width - 18f;
+            int count = _story.Lines.Count;
+            const float entryH = 64f;
+            var content = new Rect(0f, 0f, rowW, Mathf.Max(1f, count * entryH));
+
+            _storyLogScroll = GUI.BeginScrollView(view, _storyLogScroll, content);
+            int first = Mathf.Max(0, Mathf.FloorToInt(_storyLogScroll.y / entryH) - 1);
+            int last = Mathf.Min(count - 1, Mathf.CeilToInt((_storyLogScroll.y + view.height) / entryH) + 1);
+
+            for (int i = first; i <= last; i++)
+            {
+                var l = _story.Lines[i];
+                var r = new Rect(0f, i * entryH, rowW, entryH - 4f);
+                if (i == _storyAt)
+                    UiTheme.DrawBox(r, false);
+                else if ((i & 1) == 1)
+                    UiTheme.DrawRowStripe(r);
+
+                string head = $"#{i + 1}  " + (!string.IsNullOrEmpty(l.Speaker) ? l.Speaker : "(Narration)");
+                GUI.Label(new Rect(r.x + 8f, r.y + 4f, r.width - 140f, 18f), head, UiTheme.Section);
+                GUI.Label(new Rect(r.x + 8f, r.y + 22f, r.width - 140f, 36f), l.Text.Replace("\n", " "), UiTheme.Body);
+
+                if (l.VoiceCue >= 0 && GUI.Button(new Rect(r.xMax - 128f, r.y + 16f, 58f, 24f), "♪ Play", UiTheme.Button))
+                    _storyAudio?.PlayVoice(l.VoiceCue);
+
+                if (GUI.Button(new Rect(r.xMax - 64f, r.y + 16f, 56f, 24f), "Go", UiTheme.ButtonActive))
+                {
+                    _storyLogOpen = false;
+                    ShowStoryLine(i, pushHistory: true);
+                }
+            }
+            GUI.EndScrollView();
         }
 
         void DrawFooterBar()

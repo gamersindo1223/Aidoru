@@ -307,6 +307,7 @@ def render_csharp_module(meta: Dict[str, Any], cfg: Dict[str, Any], schema: Dict
         f'        public const string CriAfs2Magic = "{_cs_escape(fmt["cri_audio"]["afs2_magic"])}";',
         f'        public const string CriHcaMagic = "{_cs_escape(fmt["cri_audio"]["hca_magic"])}";',
         f'        public const ushort CriDefaultSubkey = {int(fmt["cri_audio"]["default_subkey"])};',
+        f'        public const ulong CriHcaKey = {int(fmt["cri_audio"].get("hca_key", 0))}UL;',
         "    }",
         "",
         "    public static class CgssSkeleton",

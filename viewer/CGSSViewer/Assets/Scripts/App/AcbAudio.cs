@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Threading;
+using CGSSViewer.Generated;
 using ClHcaSharp;
 using CriWareFormats;
 using UnityEngine;
@@ -18,8 +21,13 @@ namespace CGSSViewer.App
     /// </summary>
     public sealed class AcbAudio : IDisposable
     {
-        /// <summary>CGSS ACBs embed their HCA streams unencrypted (cipher 56 with key 0).</summary>
-        const ulong HcaKey = 0;
+        /// <summary>
+        /// CRI HCA cipher-56 decryption key extracted from pinned client assets
+        /// (<c>assets/bin/Data/level0 :: CriWareInitializer.decrypterConfig.key</c>),
+        /// generated into <see cref="CgssFormat.CriHcaKey"/> with optional
+        /// <c>CGSS_HCA_KEY</c> environment override.
+        /// </summary>
+        static readonly ulong HcaKey = ResolveHcaKey();
 
         readonly string _label;
         readonly Stream _stream;
@@ -30,8 +38,24 @@ namespace CGSSViewer.App
         readonly bool[] _infoTried;
         readonly int _threadId;
 
+        Dictionary<string, int> _nameIndex;
         bool _namesUnavailable;
         bool _disposed;
+
+        static ulong ResolveHcaKey()
+        {
+            string env = Environment.GetEnvironmentVariable("CGSS_HCA_KEY");
+            if (!string.IsNullOrWhiteSpace(env))
+            {
+                string trimmed = env.Trim();
+                if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
+                    ulong.TryParse(trimmed.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong hexKey))
+                    return hexKey;
+                if (ulong.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong decKey))
+                    return decKey;
+            }
+            return CgssFormat.CriHcaKey;
+        }
 
         AcbAudio(string label, Stream stream, AcbReader acb, AwbReader awb)
         {
@@ -133,13 +157,23 @@ namespace CGSSViewer.App
             var pcm = new float[sampleCount * channels];
             DecodePcm(index, info, pcm);
 
+            float peak = 0f;
+            double sumSq = 0.0;
+            for (int i = 0; i < pcm.Length; i++)
+            {
+                float a = Mathf.Abs(pcm[i]);
+                if (a > peak) peak = a;
+                sumSq += (double)pcm[i] * pcm[i];
+            }
+            float rms = pcm.Length > 0 ? Mathf.Sqrt((float)(sumSq / pcm.Length)) : 0f;
+
             string clipName = NameOf(index);
             AudioClip clip = AudioClip.Create(clipName, sampleCount, channels, sampleRate, false);
             clip.SetData(pcm, 0);
 
             Debug.Log($"[acb] {_label}: {clipName} {sampleCount} samples " +
                       $"{sampleRate} Hz {(channels == 1 ? "mono" : channels + "ch")} " +
-                      $"{sampleCount / (float)sampleRate:F3}s");
+                      $"{sampleCount / (float)sampleRate:F3}s peak={peak:F3} rms={rms:F3}");
             return clip;
         }
 
@@ -148,11 +182,19 @@ namespace CGSSViewer.App
         {
             if (string.IsNullOrEmpty(name)) throw new ArgumentException("Stream name is required.", nameof(name));
 
-            for (int i = 0; i < Count; i++)
+            if (_nameIndex == null)
             {
-                if (string.Equals(NameOf(i), name, StringComparison.OrdinalIgnoreCase))
-                    return Decode(i);
+                _nameIndex = new Dictionary<string, int>(Count, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < Count; i++)
+                {
+                    string n = NameOf(i);
+                    if (!string.IsNullOrEmpty(n) && !_nameIndex.ContainsKey(n))
+                        _nameIndex[n] = i;
+                }
             }
+
+            if (_nameIndex.TryGetValue(name, out int idx))
+                return Decode(idx);
 
             Debug.Log($"[acb] {_label}: no stream named '{name}'");
             return null;

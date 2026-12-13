@@ -22,6 +22,10 @@ namespace CGSSViewer.App
         static Texture2D _texInput;
         static Texture2D _texRowHover;
         static Texture2D _texRowAlt;
+        static Texture2D _texStoryPanel;
+        static Texture2D _texStoryName;
+        static Texture2D _texStoryChoice;
+        static Texture2D _texStoryChoiceHover;
 
         public static GUIStyle Title { get; private set; }
         public static GUIStyle Subtitle { get; private set; }
@@ -38,6 +42,11 @@ namespace CGSSViewer.App
         public static GUIStyle ListRowSelected { get; private set; }
         public static GUIStyle SearchField { get; private set; }
         public static GUIStyle Badge { get; private set; }
+        public static GUIStyle StorySpeaker { get; private set; }
+        public static GUIStyle StoryBody { get; private set; }
+        public static GUIStyle StoryChoice { get; private set; }
+        public static GUIStyle StoryMeta { get; private set; }
+        public static GUIStyle StoryListSub { get; private set; }
 
         static readonly List<Rect> _frameRects = new List<Rect>(16);
 
@@ -76,6 +85,10 @@ namespace CGSSViewer.App
             _texInput = Solid(new Color(0.04f, 0.05f, 0.08f, 0.96f));
             _texRowHover = Solid(new Color(0.18f, 0.24f, 0.35f, 0.80f));
             _texRowAlt = Solid(new Color(1f, 1f, 1f, 0.025f));
+            _texStoryPanel = Solid(new Color(0.05f, 0.07f, 0.12f, 0.90f));
+            _texStoryName = Solid(new Color(0.16f, 0.32f, 0.62f, 0.96f));
+            _texStoryChoice = Solid(new Color(0.10f, 0.15f, 0.26f, 0.94f));
+            _texStoryChoiceHover = Solid(new Color(0.22f, 0.46f, 0.86f, 0.98f));
 
             Title = new GUIStyle(GUI.skin.label)
             {
@@ -176,6 +189,48 @@ namespace CGSSViewer.App
             Badge.normal.background = _texBtn;
             Badge.normal.textColor = new Color(0.76f, 0.86f, 1.0f);
 
+            StorySpeaker = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 15,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleLeft,
+                padding = new RectOffset(14, 14, 3, 3),
+                wordWrap = false,
+                clipping = TextClipping.Clip,
+            };
+            StorySpeaker.normal.background = _texStoryName;
+            StorySpeaker.normal.textColor = Color.white;
+
+            StoryBody = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 17,
+                wordWrap = true,
+                alignment = TextAnchor.UpperLeft,
+                richText = false,
+            };
+            StoryBody.normal.textColor = new Color(0.97f, 0.98f, 1.0f);
+
+            StoryChoice = MakeBtnStyle(_texStoryChoice, _texStoryChoiceHover, Color.white, 14, FontStyle.Bold);
+            StoryChoice.padding = new RectOffset(16, 16, 6, 6);
+
+            StoryMeta = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 12,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleLeft,
+                clipping = TextClipping.Clip,
+            };
+            StoryMeta.normal.textColor = new Color(0.92f, 0.96f, 1.0f);
+
+            StoryListSub = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 10,
+                alignment = TextAnchor.MiddleLeft,
+                clipping = TextClipping.Clip,
+                padding = new RectOffset(8, 6, 0, 0),
+            };
+            StoryListSub.normal.textColor = new Color(0.64f, 0.72f, 0.84f);
+
             _ready = true;
         }
 
@@ -218,6 +273,14 @@ namespace CGSSViewer.App
             Ensure();
             RegisterRect(r);
             GUI.DrawTexture(r, header ? _texHeader : _texPanel);
+            DrawBorder(r);
+        }
+
+        public static void DrawStoryBox(Rect r)
+        {
+            Ensure();
+            RegisterRect(r);
+            GUI.DrawTexture(r, _texStoryPanel);
             DrawBorder(r);
         }
 

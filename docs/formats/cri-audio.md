@@ -14,7 +14,7 @@
    0x06  u16le   id_align         usually 2
    0x08  i32le   subsong_count    N (e.g. 138 cues in story_1000001.acb)
    0x0C  u16le   offset_align     usually 32 (0x20)
-   0x0E  u16le   subkey           0 in CGSS (unencrypted HCA)
+   0x0E  u16le   subkey           0 in CGSS (AWB subkey unused; HCA uses global key)
    0x10  u16le[N] wave_ids
    ...   u{16|32}le[N+1] raw_offsets (aligned up to offset_align to locate each HCA stream)
    ```
@@ -22,7 +22,8 @@
 ## 2. HCA v2.0 Stream Format
 Big-endian chunked header (`"HCA\0"` masked with `0x7F` per byte when tag bits are set), terminated by CRC-16 (`poly 0x8005`):
 - Mandatory chunks: `fmt\0` (`channelCount`, `sampleRate` u24be, `blockCount`, `encoderDelay`, `encoderPadding`), `comp` or `dec\0` (`blockSize`, quantization/band counts).
-- Optional chunks: `vbr\0`, `ath\0`, `loop`, `ciph` (`cipherType = 0` on CGSS), `rva\0`, `comm`, `pad\0`.
+- Optional chunks: `vbr\0`, `ath\0`, `loop`, `ciph` (`cipherType = 56` on CGSS, encrypted with `CriWareInitializer.decrypterConfig.key = 59751358413602` / `0x00003657F27E3B22` from `assets/bin/Data/level0`, exposed via `CgssFormat.CriHcaKey`), `rva\0`, `comm`, `pad\0`.
+- Passing key `0` to `ClHcaSharp` bypasses cipher 56 decryption and decodes encrypted bitstream bytes as full-scale noise; passing `CgssFormat.CriHcaKey` matches `vgmstream-cli` r2168 sample-for-sample (`8,000 / 8,000` identical samples on `c/story_1000001.acb`).
 - Each fixed-size `blockSize` frame begins with sync word `0xFFFF` and ends with CRC-16, holding 8 subframes of 128 MDCT samples per channel (`1,024` samples/block).
 
 ### Critical BitReader Quirk (Fixed)
