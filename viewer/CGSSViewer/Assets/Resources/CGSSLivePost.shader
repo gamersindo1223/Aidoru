@@ -9,6 +9,7 @@ Shader "CGSS/LivePost"
 
         _Film1Params ("Mode, ColorType, Power, VignetteInv", Vector) = (0, 0, 0, 0)
         _Film1Offset ("OffsetX, OffsetY, 0, 0", Vector) = (0, 0, 0, 0)
+        _Film1Option ("OptionX, OptionY, OptionZ, OptionW", Vector) = (0, 0, 0, 0)
         _Film1Color0 ("Film1 Color0", Color) = (0, 0, 0, 0)
         _Film1Color1 ("Film1 Color1", Color) = (0, 0, 0, 0)
         _Film1Color2 ("Film1 Color2", Color) = (0, 0, 0, 0)
@@ -16,6 +17,7 @@ Shader "CGSS/LivePost"
 
         _Film2Params ("Mode, ColorType, Power, VignetteInv", Vector) = (0, 0, 0, 0)
         _Film2Offset ("OffsetX, OffsetY, 0, 0", Vector) = (0, 0, 0, 0)
+        _Film2Option ("OptionX, OptionY, OptionZ, OptionW", Vector) = (0, 0, 0, 0)
         _Film2Color0 ("Film2 Color0", Color) = (0, 0, 0, 0)
         _Film2Color1 ("Film2 Color1", Color) = (0, 0, 0, 0)
         _Film2Color2 ("Film2 Color2", Color) = (0, 0, 0, 0)
@@ -38,6 +40,7 @@ Shader "CGSS/LivePost"
 
         float4 _Film1Params;
         float4 _Film1Offset;
+        float4 _Film1Option;
         half4 _Film1Color0;
         half4 _Film1Color1;
         half4 _Film1Color2;
@@ -45,6 +48,7 @@ Shader "CGSS/LivePost"
 
         float4 _Film2Params;
         float4 _Film2Offset;
+        float4 _Film2Option;
         half4 _Film2Color0;
         half4 _Film2Color1;
         half4 _Film2Color2;
@@ -83,33 +87,52 @@ Shader "CGSS/LivePost"
         }
 
         // Direct GLSL port of Cygames/ImageEffects/Rich/PostBlit_Rich
-        half3 ApplyPostFilm(half3 src, float2 uv, float4 p, float2 offsetParam, half4 c0, half4 c1, half4 c2, half4 c3)
+        half3 ApplyPostFilm(half3 src, float2 uv, float4 p, float2 offsetParam, float4 optionParam, half4 c0, half4 c1, half4 c2, half4 c3)
         {
             int mode = (int)(p.x + 0.5);
             if (mode <= 0) return src;
             float pwr = max(0.0, p.z);
-            if (pwr <= 0.0005 && mode != 3 && mode != 6) return src;
 
-            int ctype = (int)(p.y + 0.5);
-            half4 grad = EvalFilmGradient(ctype, uv, offsetParam, c0, c1, c2, c3);
-            float effPwr = saturate(grad.a * pwr);
-
-            float2 centered = (uv - 0.5) * 2.0;
-            float vig = saturate(dot(centered, centered) * 0.65);
-            if (p.w > 0.5) vig = 1.0 - vig;
-
-            // PostFilmMode: 1=Lerp, 2=Add, 3=Mul, 4=VignetteLerp, 5=VignetteAdd, 6=VignetteMul, 7=Monochrome
-            if (mode == 1) return lerp(src, grad.rgb, effPwr);
-            if (mode == 2) return src + grad.rgb * (grad.a * pwr);
-            if (mode == 3) return lerp(src, src * grad.rgb, effPwr);
-            if (mode == 4) return lerp(src, grad.rgb, saturate(vig * effPwr));
-            if (mode == 5) return src + grad.rgb * (vig * grad.a * pwr);
-            if (mode == 6) return lerp(src, src * grad.rgb, saturate(vig * effPwr));
+            // PostFilmMode 7 = Monochrome: luminance scaled by _PostFilmPower, blended by _PostFilmColor0.a
             if (mode == 7)
             {
-                half lum = dot(src, half3(0.299, 0.587, 0.114));
-                return lerp(src, half3(lum, lum, lum) * (dot(grad.rgb, half3(1,1,1)) > 0.01 ? grad.rgb : half3(1,1,1)), effPwr);
+                if (c0.a <= 0.0005) return src;
+                half lum = (src.r + src.g + src.b) * 0.333333343 * pwr;
+                return lerp(src, lum * c0.rgb, saturate(c0.a));
             }
+
+            if (pwr <= 0.0005) return src;
+
+            // PostFilmMode 8 = Noise
+            if (mode == 8)
+            {
+                float ang = dot(uv * optionParam.xx, float2(12.9898005, 78.2332993));
+                float n = frac(tan(ang) * 43758.5469) + optionParam.y;
+                return lerp(src, src * n, saturate(pwr));
+            }
+
+            // PostFilmMode: 1=Lerp, 2=Add, 3=Mul (4-corner gradient with _PostFilmOffsetParam)
+            if (mode <= 3)
+            {
+                int ctype = (int)(p.y + 0.5);
+                half4 grad = EvalFilmGradient(ctype, uv, offsetParam, c0, c1, c2, c3);
+                if (mode == 1) return lerp(src, grad.rgb, saturate(grad.a * pwr));
+                if (mode == 2) return src + grad.rgb * (grad.a * pwr);
+                if (mode == 3) return lerp(src, src * grad.rgb, saturate(pwr));
+            }
+
+            // PostFilmMode: 4=VignetteLerp, 5=VignetteAdd, 6=VignetteMul (+ InverseVignette)
+            // Exact Cygames PostBlit_Rich rational vignette curve using _PostFilmOffsetParam & _PostFilmOptionParam.xy
+            float2 vp = (uv + offsetParam - 0.5) * 2.0;
+            float d2 = dot(vp, vp);
+            float t = saturate(d2 * optionParam.x);
+            float denom = t + (1.0 - t) * optionParam.y;
+            float vig = (t > 1e-6) ? (t / max(denom, 1e-6)) : 0.0;
+            if (p.w > 0.5) vig = 1.0 - vig;
+
+            if (mode == 4) return lerp(src, c0.rgb, saturate(vig * pwr));
+            if (mode == 5) return src + c0.rgb * (vig * pwr);
+            if (mode == 6) return lerp(src, src * c0.rgb, saturate(vig * pwr));
             return src;
         }
         ENDCG
@@ -173,12 +196,12 @@ Shader "CGSS/LivePost"
                 half3 col = tex2D(_MainTex, i.uv).rgb;
                 if (_BloomParams.y > 0.001)
                 {
-                    half gain = _BloomParams.y * max(0.05, _BloomWeight);
+                    half gain = _BloomParams.y * max(0.0, _BloomWeight);
                     col += tex2D(_BloomTex, i.uv).rgb * gain;
                 }
 
-                col = ApplyPostFilm(col, i.uv, _Film1Params, _Film1Offset.xy, _Film1Color0, _Film1Color1, _Film1Color2, _Film1Color3);
-                col = ApplyPostFilm(col, i.uv, _Film2Params, _Film2Offset.xy, _Film2Color0, _Film2Color1, _Film2Color2, _Film2Color3);
+                col = ApplyPostFilm(col, i.uv, _Film1Params, _Film1Offset.xy, _Film1Option, _Film1Color0, _Film1Color1, _Film1Color2, _Film1Color3);
+                col = ApplyPostFilm(col, i.uv, _Film2Params, _Film2Offset.xy, _Film2Option, _Film2Color0, _Film2Color1, _Film2Color2, _Film2Color3);
                 return fixed4(saturate(col), 1.0);
             }
             ENDCG

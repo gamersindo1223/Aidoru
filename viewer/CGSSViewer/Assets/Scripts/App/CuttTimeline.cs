@@ -236,6 +236,7 @@ namespace CGSSViewer.App
             public int ColorType;
             public float FilmPower;
             public Vector2 FilmOffset;
+            public Vector4 FilmOption;
             public Color Color0;
             public Color Color1;
             public Color Color2;
@@ -1010,6 +1011,7 @@ namespace CGSSViewer.App
             result = a;
             result.FilmPower = Mathf.LerpUnclamped(a.FilmPower, b.FilmPower, t);
             result.FilmOffset = Vector2.LerpUnclamped(a.FilmOffset, b.FilmOffset, t);
+            result.FilmOption = Vector4.LerpUnclamped(a.FilmOption, b.FilmOption, t);
             result.Color0 = Color.LerpUnclamped(a.Color0, b.Color0, t);
             result.Color1 = Color.LerpUnclamped(a.Color1, b.Color1, t);
             result.Color2 = Color.LerpUnclamped(a.Color2, b.Color2, t);
@@ -2676,6 +2678,7 @@ namespace CGSSViewer.App
                     ColorType = GetInt(kd, "colorType", 0),
                     FilmPower = GetFloat(kd, "filmPower", 0f),
                     FilmOffset = GetVec2(kd, "filmOffsetParam", Vector2.zero),
+                    FilmOption = GetVec4(kd, "filmOptionParam", Vector4.zero),
                     Color0 = GetColorField(kd, "color0", Color.black),
                     Color1 = GetColorField(kd, "color1", Color.black),
                     Color2 = GetColorField(kd, "color2", Color.black),
@@ -2718,6 +2721,17 @@ namespace CGSSViewer.App
             if (!d.TryGetValue(name, out object vo) || !(vo is Dictionary<string, object> vd))
                 return def;
             return new Vector2(GetFloat(vd, "x", def.x), GetFloat(vd, "y", def.y));
+        }
+
+        static Vector4 GetVec4(Dictionary<string, object> d, string name, Vector4 def)
+        {
+            if (!d.TryGetValue(name, out object vo) || !(vo is Dictionary<string, object> vd))
+                return def;
+            return new Vector4(
+                GetFloat(vd, "x", def.x),
+                GetFloat(vd, "y", def.y),
+                GetFloat(vd, "z", def.z),
+                GetFloat(vd, "w", def.w));
         }
 
         static List<Dictionary<string, object>> GetThisList(Dictionary<string, object> root, string keyName)

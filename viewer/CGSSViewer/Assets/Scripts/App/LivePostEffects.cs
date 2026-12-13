@@ -56,9 +56,9 @@ namespace CGSSViewer.App
             }
 
             EnsureMaterial();
-            bool hasBloom = BloomIntensity > 0.001f;
-            bool hasFilm1 = Film1.FilmMode > 0 && (Film1.FilmPower > 0.0005f || Film1.FilmMode == 3 || Film1.FilmMode == 6);
-            bool hasFilm2 = Film2.FilmMode > 0 && (Film2.FilmPower > 0.0005f || Film2.FilmMode == 3 || Film2.FilmMode == 6);
+            bool hasBloom = BloomIntensity > 0.001f && BloomWeight > 0.0005f;
+            bool hasFilm1 = IsFilmActive(Film1);
+            bool hasFilm2 = IsFilmActive(Film2);
 
             if (_mat == null || (!hasBloom && !hasFilm1 && !hasFilm2))
             {
@@ -93,7 +93,7 @@ namespace CGSSViewer.App
                 Graphics.Blit(blurTmp, bloomRt, _mat, 1);
                 RenderTexture.ReleaseTemporary(blurTmp);
 
-                _mat.SetFloat("_BloomWeight", Mathf.Max(0.05f, BloomWeight));
+                _mat.SetFloat("_BloomWeight", Mathf.Max(0f, BloomWeight));
                 _mat.SetTexture("_BloomTex", bloomRt);
             }
             else
@@ -111,6 +111,13 @@ namespace CGSSViewer.App
                 RenderTexture.ReleaseTemporary(bloomRt);
         }
 
+        static bool IsFilmActive(CuttTimeline.PostFilmKey k)
+        {
+            if (k.FilmMode <= 0) return false;
+            if (k.FilmMode == 7) return k.Color0.a > 0.0005f;
+            return k.FilmPower > 0.0005f;
+        }
+
         void SetFilmUniforms(string prefix, CuttTimeline.PostFilmKey k)
         {
             _mat.SetVector(prefix + "Params", new Vector4(
@@ -119,6 +126,7 @@ namespace CGSSViewer.App
                 Mathf.Max(0f, k.FilmPower),
                 k.InverseVignette ? 1f : 0f));
             _mat.SetVector(prefix + "Offset", new Vector4(k.FilmOffset.x, k.FilmOffset.y, 0f, 0f));
+            _mat.SetVector(prefix + "Option", k.FilmOption);
             _mat.SetColor(prefix + "Color0", k.Color0);
             _mat.SetColor(prefix + "Color1", k.Color1);
             _mat.SetColor(prefix + "Color2", k.Color2);
