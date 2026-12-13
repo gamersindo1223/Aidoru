@@ -139,5 +139,35 @@ Shader "CGSS/StageOpaque"
             }
             ENDCG
         }
+
+        // Depth-only pass for Camera DepthTextureMode.Depth (DoF)
+        Pass
+        {
+            Name "ShadowCaster"
+            Tags { "LightMode" = "ShadowCaster" }
+            Cull Back
+            ZWrite On
+            ZTest LEqual
+
+            CGPROGRAM
+            #pragma vertex vertDepth
+            #pragma fragment fragDepth
+            #include "UnityCG.cginc"
+
+            struct v2f_d { V2F_SHADOW_CASTER; };
+
+            v2f_d vertDepth(appdata_base v)
+            {
+                v2f_d o;
+                TRANSFER_SHADOW_CASTER_NORMALOFFSET(o)
+                return o;
+            }
+
+            float4 fragDepth(v2f_d i) : SV_Target
+            {
+                SHADOW_CASTER_FRAGMENT(i)
+            }
+            ENDCG
+        }
     }
 }

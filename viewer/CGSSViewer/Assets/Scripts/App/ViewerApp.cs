@@ -1630,6 +1630,7 @@ namespace CGSSViewer.App
             // 4. Apply Cutt GlobalLight rim/toon direction & per-slot CharaColor + FollowSpotColor
             _live.ApplyGlobalCharaLight(_cam.transform.rotation);
             SyncLiveCharaLighting();
+            _liveEffects?.UpdateDancerFloorEffects(t, _live.DancerRoots);
 
             // 5. Render Jumbotron MonitorCamera (dispID == 0) & planar floor mirror reflection
             _liveEffects?.UpdateMonitorCamera(
@@ -1639,33 +1640,83 @@ namespace CGSSViewer.App
                 _cam.backgroundColor);
             _live.UpdatePlanarMirror(_cam);
 
-            // 6. Configure camera Bloom + PostFilm1 + PostFilm2 from Cutt timeline
+            // 6. Configure camera DoF (PostDofBloom_Rich) + FastBloom + PostFilm1 + PostFilm2 from Cutt timeline
             if (_livePost != null)
             {
                 var tl = _live.Timeline;
                 if (tl != null)
                 {
                     _livePost.Active = true;
-                    if (tl.EvaluatePostEffect(t, out float thresh, out float inten, out float bWeight))
+                    if (tl.EvaluatePostEffect(t, out CuttTimeline.PostEffectKey pe))
                     {
-                        _livePost.BloomThreshold = thresh;
-                        _livePost.BloomIntensity = Mathf.Max(0f, inten);
-                        _livePost.BloomWeight = bWeight;
+                        _livePost.BloomThreshold = pe.Threshold;
+                        _livePost.BloomIntensity = Mathf.Max(0f, pe.Intensity);
+                        _livePost.BloomWeight = pe.BloomWeight;
+                        _livePost.DofEnabled = !pe.DisableDofBlur && pe.BlurSpread > 0.01f;
+                        _livePost.DofFocalSize = pe.FocalSize;
+                        _livePost.DofBlurSpread = pe.BlurSpread;
+                        _livePost.DofForegroundSize = pe.DofForegroundSize;
+                        _livePost.DofQuality = pe.DofQuality;
+                        _livePost.DofUseFocalPoint = pe.UseFocalPoint;
+                        _livePost.DofFocalPoint = pe.DofFocalPoint;
+                        _livePost.DofFocusWorldPos = ResolveDofFocusPosition(pe.CharacterMask);
                     }
                     else
                     {
                         _livePost.BloomThreshold = 0.8f;
                         _livePost.BloomIntensity = 0f;
                         _livePost.BloomWeight = 0.2f;
+                        _livePost.DofEnabled = false;
                     }
                     _livePost.Film1 = tl.EvaluatePostFilm(false, t, out var f1) ? f1 : default;
                     _livePost.Film2 = tl.EvaluatePostFilm(true, t, out var f2) ? f2 : default;
+                    _livePost.SyncDepthTextureMode();
                 }
                 else
                 {
                     _livePost.ResetState();
                 }
             }
+        }
+
+        Vector3 ResolveDofFocusPosition(int charaMask)
+        {
+            var roots = _live?.DancerRoots;
+            if (roots != null && roots.Count > 0)
+            {
+                int slot = 0;
+                if (charaMask > 0)
+                {
+                    for (int i = 0; i < 5 && i < roots.Count; i++)
+                    {
+                        if ((charaMask & (1 << i)) != 0 && roots[i] != null && roots[i].gameObject.activeInHierarchy)
+                        {
+                            slot = i;
+                            break;
+                        }
+                    }
+                }
+                Transform target = slot < roots.Count ? roots[slot] : roots[0];
+                if (target != null)
+                {
+                    Transform chest = FindBoneQuick(target, "Chest") ?? FindBoneQuick(target, "Head") ?? FindBoneQuick(target, "Waist");
+                    if (chest != null) return chest.position;
+                    return target.position + Vector3.up * 1.15f;
+                }
+            }
+            return _cam != null ? _cam.transform.position + _cam.transform.forward * 4f : Vector3.zero;
+        }
+
+        static Transform FindBoneQuick(Transform root, string boneName)
+        {
+            if (root == null) return null;
+            if (string.Equals(root.name, boneName, StringComparison.OrdinalIgnoreCase)) return root;
+            for (int i = 0; i < root.childCount; i++)
+            {
+                var hit = FindBoneQuick(root.GetChild(i), boneName);
+                if (hit != null) return hit;
+            }
+            return null;
         }
 
         void SyncLiveCharaLighting()

@@ -44,6 +44,21 @@ Shader "CGSS/Opaque"
         _OutlineDarkness ("Outline Darkness", Float) = 0.65
         _outlineZOffset ("Outline Z Offset", Float) = 0.0015
         _CameraFov ("Camera FOV", Float) = 26.0
+
+        // CharaTexFlake (view-dependent micro-facet sequin glitter)
+        _IsFlake ("Is CharaTexFlake", Float) = 0
+        _FlakeDecrease ("Flake Threshold", Float) = 0.2
+        _FlakePower ("Flake Power", Float) = 2.0
+        _FlakeCalcedColor ("Flake Calced Color", Color) = (1, 1, 1, 1)
+
+        // CharaTexLuminous (animated emissive scanline / glow)
+        _IsLuminous ("Is CharaTexLuminous", Float) = 0
+        _LumBaseColor ("Luminous Base Color", Color) = (0, 0, 0, 1)
+        _LumChGColor ("Luminous ControlG Color", Color) = (1, 1, 1, 1)
+        _LumRange ("Luminous Range", Float) = 0.5
+        _LumHighLight ("Luminous Highlight Width", Float) = 0.0
+        _LumScrPos ("Luminous Scroll Position", Float) = 0.0
+        _LumScrollAxis ("Luminous Axis (0=Y, 1=X)", Float) = 0.0
     }
     SubShader
     {
@@ -58,6 +73,7 @@ Shader "CGSS/Opaque"
             ZWrite On
 
             CGPROGRAM
+            #pragma target 3.0
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_fog
@@ -119,6 +135,30 @@ Shader "CGSS/Opaque"
             float4 _CGSSGlobalLightDir;
             float4 _CGSSGlobalLightRates; // x=rimRate, y=rimShadowRate, z=rimSpecRate, w=activeFlag
 
+            half _IsFlake;
+            float _FlakeDecrease;
+            float _FlakePower;
+            half4 _FlakeCalcedColor;
+
+            half _IsLuminous;
+            half4 _LumBaseColor;
+            half4 _LumChGColor;
+            float _LumRange;
+            float _LumHighLight;
+            float _LumScrPos;
+            half _LumScrollAxis;
+
+            half3 ApplyCharaLuminous(half3 rgb, float2 uv, half ctrlG)
+            {
+                float coord = _LumScrollAxis > 0.5 ? uv.x : uv.y;
+                float dist = abs(_LumScrPos - coord) - _LumHighLight;
+                float t = 1.0 - saturate(dist * _LumRange);
+                float denom = t + (1.0 - t) * _LumRange;
+                float glow = (t / max(denom, 1e-5)) * step(1e-6, t);
+                half3 lumCol = lerp(_LumBaseColor.rgb, _LumChGColor.rgb, _HasControlMap > 0.5 ? ctrlG : 0.0);
+                return rgb + (glow * _IsLuminous) * lumCol;
+            }
+
             v2f vert(appdata v)
             {
                 v2f o;
@@ -155,10 +195,17 @@ Shader "CGSS/Opaque"
                     ? clamp(1.0 + (keyLum - 1.0) * 0.35, 0.55, 1.35)
                     : 1.0;
 
-                // CharaDefault (SD) / CharaMayuRich / CharaUnlit: pure unlit diffuse * _CharaColor
+                half3 ctrl = _HasControlMap > 0.5
+                    ? tex2D(_ControlMap, i.uv).rgb
+                    : half3(0.0, 0.0, _DefaultRimMask);
+
+                // CharaDefault (SD) / CharaMayuRich / CharaUnlit / SD CharaTexLuminous
                 if (_IsRich < 0.5)
                 {
-                    half4 sdCol = half4(saturate(mainSample.rgb * _CharaColor.rgb * userExposure), 1.0);
+                    half3 sdRgb = mainSample.rgb * _CharaColor.rgb * userExposure;
+                    if (_IsLuminous > 0.5)
+                        sdRgb = ApplyCharaLuminous(sdRgb, i.uv, ctrl.g);
+                    half4 sdCol = half4(saturate(sdRgb), 1.0);
                     UNITY_APPLY_FOG(i.fogCoord, sdCol);
                     return sdCol;
                 }
@@ -168,9 +215,6 @@ Shader "CGSS/Opaque"
                 float3 viewAxis = normalize(UNITY_MATRIX_V[2].xyz);
                 float ndv = saturate(dot(viewAxis, worldN));
 
-                half3 ctrl = _HasControlMap > 0.5
-                    ? tex2D(_ControlMap, i.uv).rgb
-                    : half3(0.0, 0.0, _DefaultRimMask);
                 half3 specTex = _HasSpecTex > 0.5
                     ? tex2D(_SpecTex, i.uv).rgb
                     : half3(1.0, 1.0, 1.0);
@@ -200,8 +244,9 @@ Shader "CGSS/Opaque"
                 half3 afterEnv = lerp(mainSample.rgb, envTex * mainSample.rgb * _EnvBias, envWeight);
 
                 // 4. Specular highlight (_SpecTex * _SpecColor, masked by _ControlMap.r)
+                //    Skipped for CharaTexFlake where _SpecTex stores micro-facet flake normals!
                 half effSpecRate = _CGSSGlobalLightRates.w > 0.5 ? _CGSSGlobalLightRates.z : _GlobalSpecRate;
-                float specWeight = (_bSpecular < 0.5 && _HasControlMap > 0.5)
+                float specWeight = (_IsFlake < 0.5 && _bSpecular < 0.5 && _HasControlMap > 0.5)
                     ? saturate(pow(max(ndl, 1e-5), max(1.0, _SpecPower)) * _SpecRate * ctrl.r * effSpecRate)
                     : 0.0;
                 half3 afterSpec = lerp(afterEnv, specTex * _SpecColor.rgb, specWeight);
@@ -212,6 +257,24 @@ Shader "CGSS/Opaque"
                 float rimShadow = saturate(ndl + _RimShadow + effRimShadow);
                 half3 finalRgb = afterSpec + rimTerm * rimShadow * _RimColorMulti.rgb * effRimRate;
                 finalRgb = finalRgb * _CharaColor.rgb * userExposure;
+
+                // 6. Exact Cygames/3DLive/Chara/CharaTexFlake sequin sparkle reflection
+                if (_IsFlake > 0.5 && _HasSpecTex > 0.5)
+                {
+                    float3 flakeN = specTex * 2.0 - 1.0;
+                    float3 refl = flakeN - worldN * (2.0 * dot(flakeN, worldN));
+                    float fd = dot(refl, viewAxis);
+                    float fDenom = fd + (1.0 - fd) * _FlakePower;
+                    float fVal = (abs(fDenom) > 1e-5) ? saturate(fd / fDenom) : 0.0;
+                    float flakeMask = (fVal >= _FlakeDecrease) ? (_HasControlMap > 0.5 ? ctrl.g : 1.0) : 0.0;
+                    finalRgb = lerp(finalRgb, _FlakeCalcedColor.rgb, flakeMask);
+                }
+
+                // 7. Exact Cygames/3DLive/Chara/CharaTexLuminous scanline / emissive glow
+                if (_IsLuminous > 0.5)
+                {
+                    finalRgb = ApplyCharaLuminous(finalRgb, i.uv, ctrl.g);
+                }
 
                 half4 outCol = half4(saturate(finalRgb), 1.0);
                 UNITY_APPLY_FOG(i.fogCoord, outCol);
@@ -312,6 +375,36 @@ Shader "CGSS/Opaque"
                 half4 outCol = half4(saturate(ink), 1.0);
                 UNITY_APPLY_FOG(i.fogCoord, outCol);
                 return outCol;
+            }
+            ENDCG
+        }
+
+        // Pass 3: Depth-only ShadowCaster for Camera DepthTextureMode.Depth (PostDofBloom_Rich DoF)
+        Pass
+        {
+            Name "ShadowCaster"
+            Tags { "LightMode" = "ShadowCaster" }
+            Cull Back
+            ZWrite On
+            ZTest LEqual
+
+            CGPROGRAM
+            #pragma vertex vertDepth
+            #pragma fragment fragDepth
+            #include "UnityCG.cginc"
+
+            struct v2f_d { V2F_SHADOW_CASTER; };
+
+            v2f_d vertDepth(appdata_base v)
+            {
+                v2f_d o;
+                TRANSFER_SHADOW_CASTER_NORMALOFFSET(o)
+                return o;
+            }
+
+            float4 fragDepth(v2f_d i) : SV_Target
+            {
+                SHADOW_CASTER_FRAGMENT(i)
             }
             ENDCG
         }

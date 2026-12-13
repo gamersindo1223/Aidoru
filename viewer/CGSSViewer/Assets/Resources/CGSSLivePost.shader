@@ -7,6 +7,11 @@ Shader "CGSS/LivePost"
         _BloomParams ("Threshold, Intensity, BlurStepX, BlurStepY", Vector) = (0.75, 0.25, 0.002, 0.002)
         _BloomWeight ("Bloom Dof Weight", Float) = 0.2
 
+        _DofTex ("DoF Blurred Background", 2D) = "black" {}
+        _DofEnable ("DoF Enable", Float) = 0
+        _DofCurveParams ("InvStartCurve, InvEndCurve, FocalZ, ForegroundSize", Vector) = (0, 0, 0, 0)
+        _DofBlurOffset ("BlurStepX, BlurStepY, 0, 0", Vector) = (0.002, 0, 0, 0)
+
         _Film1Params ("Mode, ColorType, Power, VignetteInv", Vector) = (0, 0, 0, 0)
         _Film1Offset ("OffsetX, OffsetY, 0, 0", Vector) = (0, 0, 0, 0)
         _Film1Option ("OptionX, OptionY, OptionZ, OptionW", Vector) = (0, 0, 0, 0)
@@ -38,6 +43,12 @@ Shader "CGSS/LivePost"
         float4 _BloomParams;
         float _BloomWeight;
 
+        sampler2D _CameraDepthTexture;
+        sampler2D _DofTex;
+        float _DofEnable;
+        float4 _DofCurveParams;
+        float4 _DofBlurOffset;
+
         float4 _Film1Params;
         float4 _Film1Offset;
         float4 _Film1Option;
@@ -66,6 +77,23 @@ Shader "CGSS/LivePost"
             o.pos = UnityObjectToClipPos(v.vertex);
             o.uv = v.texcoord;
             return o;
+        }
+
+        // Exact GLSL port of Cygames/ImageEffects/Rich/PostDofBloom_Rich Pass 7 & Pass 8 CoC
+        float EvalDofCoC(float2 uv)
+        {
+            float2 duv = uv;
+            #if UNITY_UV_STARTS_AT_TOP
+            if (_MainTex_TexelSize.y < 0.0)
+                duv.y = 1.0 - duv.y;
+            #endif
+            float rawDepth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, duv);
+            float d = Linear01Depth(rawDepth);
+            float bg = saturate((d - _DofCurveParams.z) * _DofCurveParams.y);
+            float fg = 0.0;
+            if (_DofCurveParams.w > 0.0005 && d < _DofCurveParams.z)
+                fg = saturate((_DofCurveParams.z - d) * _DofCurveParams.x) * _DofCurveParams.w;
+            return saturate(max(fg, bg));
         }
 
         // Exact PostBlit_Rich 4-corner gradient evaluation with _PostFilmOffsetParam
@@ -160,7 +188,7 @@ Shader "CGSS/LivePost"
             ENDCG
         }
 
-        // Pass 1: 9-tap Kawase / Tent Blur
+        // Pass 1: 9-tap Kawase / Tent Blur (Bloom)
         Pass
         {
             CGPROGRAM
@@ -184,7 +212,56 @@ Shader "CGSS/LivePost"
             ENDCG
         }
 
-        // Pass 2: Composite Scene + PostBloom_Rich (_bloomDofWeight) + PostFilm1 + PostFilm2
+        // Pass 2: DoF Half-Res Downsample + CoC into Alpha
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment fragDofDownsample
+
+            fixed4 fragDofDownsample(v2f i) : SV_Target
+            {
+                float2 d = abs(_MainTex_TexelSize.xy) * 0.5;
+                half3 c = tex2D(_MainTex, i.uv + float2(-d.x, -d.y)).rgb
+                        + tex2D(_MainTex, i.uv + float2( d.x, -d.y)).rgb
+                        + tex2D(_MainTex, i.uv + float2(-d.x,  d.y)).rgb
+                        + tex2D(_MainTex, i.uv + float2( d.x,  d.y)).rgb;
+                c *= 0.25;
+                float coc = EvalDofCoC(i.uv);
+                return fixed4(c, coc);
+            }
+            ENDCG
+        }
+
+        // Pass 3: CoC-Weighted Separable 7-tap Blur (Direct port of Cygames/ImageEffects/WeightedBlur)
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment fragDofWeightedBlur
+
+            fixed4 fragDofWeightedBlur(v2f i) : SV_Target
+            {
+                half4 center = tex2D(_MainTex, i.uv);
+                half3 accRgb = center.rgb * center.a;
+                half accW = center.a + 1e-5;
+
+                float2 stepOff = _DofBlurOffset.xy;
+                for (int k = 1; k <= 3; k++)
+                {
+                    float2 off = stepOff * (float)k;
+                    half4 sPos = tex2D(_MainTex, i.uv + off);
+                    half4 sNeg = tex2D(_MainTex, i.uv - off);
+                    accRgb += sPos.rgb * sPos.a + sNeg.rgb * sNeg.a;
+                    accW += sPos.a + sNeg.a;
+                }
+
+                return fixed4(accRgb / accW, center.a);
+            }
+            ENDCG
+        }
+
+        // Pass 4: Composite Scene + PostDofBloom_Rich (DoF + CoC-modulated Bloom) + PostFilm1 + PostFilm2
         Pass
         {
             CGPROGRAM
@@ -194,10 +271,21 @@ Shader "CGSS/LivePost"
             fixed4 fragComposite(v2f i) : SV_Target
             {
                 half3 col = tex2D(_MainTex, i.uv).rgb;
+                half coc = 0.0;
+                if (_DofEnable > 0.5)
+                {
+                    coc = EvalDofCoC(i.uv);
+                    half3 blurred = tex2D(_DofTex, i.uv).rgb;
+                    col = lerp(col, blurred, coc);
+                }
+
                 if (_BloomParams.y > 0.001)
                 {
-                    half gain = _BloomParams.y * max(0.0, _BloomWeight);
-                    col += tex2D(_BloomTex, i.uv).rgb * gain;
+                    // Exact PostDofBloom_Rich: in-focus uses _bloomDofWeight, out-of-focus ramps to 1.0
+                    half bWeight = _DofEnable > 0.5
+                        ? lerp(max(0.0, _BloomWeight), 1.0, coc)
+                        : max(0.0, _BloomWeight);
+                    col += tex2D(_BloomTex, i.uv).rgb * (_BloomParams.y * bWeight);
                 }
 
                 col = ApplyPostFilm(col, i.uv, _Film1Params, _Film1Offset.xy, _Film1Option, _Film1Color0, _Film1Color1, _Film1Color2, _Film1Color3);

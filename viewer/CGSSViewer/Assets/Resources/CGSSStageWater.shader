@@ -130,5 +130,36 @@ Shader "CGSS/StageWater"
             }
             ENDCG
         }
+
+        Pass
+        {
+            Name "ShadowCaster"
+            Tags { "LightMode" = "ShadowCaster" }
+            Cull Off
+            ZWrite [_ZWrite]
+            ZTest LEqual
+
+            CGPROGRAM
+            #pragma vertex vertDepth
+            #pragma fragment fragDepth
+            #include "UnityCG.cginc"
+
+            half _WaterMode;
+            struct v2f_d { V2F_SHADOW_CASTER; };
+
+            v2f_d vertDepth(appdata_base v)
+            {
+                v2f_d o;
+                TRANSFER_SHADOW_CASTER_NORMALOFFSET(o)
+                return o;
+            }
+
+            float4 fragDepth(v2f_d i) : SV_Target
+            {
+                if (_WaterMode > 0.5) discard;
+                SHADOW_CASTER_FRAGMENT(i)
+            }
+            ENDCG
+        }
     }
 }

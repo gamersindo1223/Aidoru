@@ -845,12 +845,47 @@ namespace CGSSViewer.App
             }
 
             bool isMayu = combinedLow.Contains("mayu") || shaderLow.Contains("mayu");
-            // CharaTexAnim, CharaTexColorBlend, CharaTexDistortion, CharaTexLuminous, CharaTexScroll have NO Outline pass in Cygames GLSL!
+            bool isFlake = shaderLow.Contains("charatexflake");
+            bool isLuminous = shaderLow.Contains("charatexluminous") &&
+                (info.LuminousEnabled > 0.5f || kwLow.Contains("enable_luminous") || info.HasLuminous);
+            // CharaTexAnim, CharaTexColorBlend, CharaTexDistortion, CharaTexFlake, CharaTexLuminous, CharaTexScroll have NO Outline pass in Cygames GLSL!
             bool isCharaTexSpecial = shaderLow.Contains("charatex");
             bool isExplicitSdOrUnlit = isMayu
                 || shaderLow.Contains("unlit")
                 || (!string.IsNullOrEmpty(shaderLow) && !shaderLow.Contains("rich") && shaderLow.Contains("charadefault"))
-                || (isCharaTexSpecial && !kwLow.Contains("enable_rich") && (!info.HasCharaIsRich || info.CharaIsRich < 0.5f) && !shaderLow.Contains("charatexdistortion"));
+                || (isCharaTexSpecial && !isFlake && !kwLow.Contains("enable_rich") && (!info.HasCharaIsRich || info.CharaIsRich < 0.5f) && !shaderLow.Contains("charatexdistortion"));
+
+            if (isFlake && material.HasProperty("_IsFlake"))
+            {
+                material.SetFloat("_IsFlake", 1f);
+                material.SetFloat("_FlakeDecrease", info.FlakeDecrease);
+                material.SetFloat("_FlakePower", Mathf.Max(0.01f, info.FlakePower));
+                Color calced = new Color(
+                    info.FlakeColor.r * info.FlakeIntensity,
+                    info.FlakeColor.g * info.FlakeIntensity,
+                    info.FlakeColor.b * info.FlakeIntensity,
+                    1f);
+                material.SetColor("_FlakeCalcedColor", calced);
+            }
+
+            if (isLuminous && material.HasProperty("_IsLuminous"))
+            {
+                material.SetFloat("_IsLuminous", 1f);
+                material.SetColor("_LumBaseColor", info.LumBaseColor);
+                material.SetColor("_LumChGColor", info.LumChGColor);
+                material.SetFloat("_LumRange", Mathf.Max(0f, info.LumRange));
+                material.SetFloat("_LumHighLight", info.LumHighLight);
+                bool scrollX = info.LumScrollAxis > 0.5f || kwLow.Contains("scroll_x");
+                material.SetFloat("_LumScrollAxis", scrollX ? 1f : 0f);
+                material.SetFloat("_LumScrPos", info.LumScrPos);
+
+                var hostGo = renderer != null ? renderer.gameObject : Root;
+                if (hostGo != null)
+                {
+                    var anim = hostGo.GetComponent<CharaLuminousAnimator>() ?? hostGo.AddComponent<CharaLuminousAnimator>();
+                    anim.AddMaterial(material, info);
+                }
+            }
 
             var mesh = MeshOf(renderer);
             bool hasBakedColors = mesh == null || !mesh.isReadable || mesh.colors32.Length > 0;

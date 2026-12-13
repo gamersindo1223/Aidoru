@@ -23,6 +23,8 @@ namespace CGSSViewer.App
         const string StageCommonBundle = "3d_stage_common.unity3d";
         const string CyalumeFallbackHqBundle = "3d_cyalume_m000_hq.unity3d";
         const string CyalumeFallbackBundle = "3d_cyalume_m000.unity3d";
+        const string CharaShadowBundle = "3d_charaeffect_shadow_0001.unity3d";
+        const string CharaSpotlightBundle = "3d_charaeffect_spotlight_0001.unity3d";
         const string UvBundlePrefix = "3d_uvm_";
         const string OwnPrefix = "live fx";
         const int CyalumeAnimFrames = 16;
@@ -100,6 +102,27 @@ namespace CGSSViewer.App
         int _cyalumeVertexCount;
         int _lastCyalumeFrame = -1;
         int _lastCyalumeSheet = -1;
+
+        // Per-dancer ground shadows (fakeShadow / Chara/Shadow) & follow-spot floor decals (FollowSpotLightController)
+        sealed class DancerFloorDecal
+        {
+            public Transform DancerRoot;
+            public Transform WaistBone;
+            public float BaseWaistOffset = 0.85f;
+            public GameObject ShadowGo;
+            public Renderer ShadowRenderer;
+            public Material ShadowMat;
+            public GameObject SpotGo;
+            public Renderer SpotRenderer;
+            public Material SpotMat;
+        }
+        readonly List<DancerFloorDecal> _floorDecals = new List<DancerFloorDecal>();
+        GameObject _floorDecalsRoot;
+        Texture2D _shadowTex;
+        bool _shadowTexOwned;
+        Texture2D _spotTex;
+        bool _spotTexOwned;
+        bool _floorTexturesLoaded;
 
         bool _songTableTried;
         List<SongRow> _songs;
@@ -402,6 +425,7 @@ namespace CGSSViewer.App
             ClearMonitorCamera();
             ClearFallbackJacketQuad();
             ClearCyalume();
+            ClearFloorDecals();
             _availableClips.Clear();
             _songUvSlots = Array.Empty<UvClip>();
             _primaryClip = null;
@@ -424,6 +448,15 @@ namespace CGSSViewer.App
                 UnityEngine.Object.Destroy(_darkScreenTex);
                 _darkScreenTex = null;
             }
+            if (_shadowTexOwned && _shadowTex != null)
+                UnityEngine.Object.Destroy(_shadowTex);
+            _shadowTex = null;
+            _shadowTexOwned = false;
+            if (_spotTexOwned && _spotTex != null)
+                UnityEngine.Object.Destroy(_spotTex);
+            _spotTex = null;
+            _spotTexOwned = false;
+            _floorTexturesLoaded = false;
             _uvCache.Clear();
             _jackets.Clear();
             _songs = null;
@@ -1083,6 +1116,234 @@ namespace CGSSViewer.App
             _cyalumeVertexCount = 0;
             _lastCyalumeFrame = -1;
             _lastCyalumeSheet = -1;
+        }
+
+        // ----------------------------------------------------- Ground Shadows & Follow-Spot Decals
+
+        /// <summary>
+        /// Updates per-dancer ground drop shadows (<c>fakeShadow</c> / <c>Cygames/3DLive/Chara/Shadow</c>)
+        /// and Cutt-animated follow-spot light pools (<c>FollowSpotLightController</c> /
+        /// <c>FollowSpotCenter</c> / <c>FollowSpotOther</c>) on the stage floor beneath each dancer.
+        /// Call after dance animation and formation offsets have updated dancer transforms.
+        /// </summary>
+        public void UpdateDancerFloorEffects(float time, IReadOnlyList<Transform> dancers)
+        {
+            if (_disposed || !_attached) return;
+            if (dancers == null || dancers.Count == 0)
+            {
+                SetFloorDecalsVisible(false);
+                return;
+            }
+
+            EnsureFloorTextures();
+            EnsureFloorDecalPool(dancers.Count);
+
+            var shadowShader = Resources.Load<Shader>("CGSSCharaShadow") ?? Shader.Find("CGSS/CharaShadow");
+            var addShader = Resources.Load<Shader>("CGSSAdditive") ?? Shader.Find("CGSS/Additive");
+
+            for (int i = 0; i < _floorDecals.Count; i++)
+            {
+                var decal = _floorDecals[i];
+                Transform root = i < dancers.Count ? dancers[i] : null;
+                bool activeDancer = root != null && root.gameObject.activeInHierarchy && Mathf.Abs(root.position.y) < 50f;
+                if (!activeDancer)
+                {
+                    if (decal.ShadowRenderer != null) decal.ShadowRenderer.enabled = false;
+                    if (decal.SpotRenderer != null) decal.SpotRenderer.enabled = false;
+                    continue;
+                }
+
+                if (decal.DancerRoot != root)
+                {
+                    decal.DancerRoot = root;
+                    decal.WaistBone = FindChildNamed(root, "Hip") ?? FindChildNamed(root, "Waist") ?? root;
+                    decal.BaseWaistOffset = Mathf.Clamp(decal.WaistBone.position.y - root.position.y, 0.45f, 1.25f);
+                }
+
+                Vector3 anchorPos = decal.WaistBone != null ? decal.WaistBone.position : root.position;
+                float floorY = root.position.y;
+
+                // 1. Ground blob shadow (fakeShadow.cs + pf_stg_shadow_0001: 2.0m disk, height-faded)
+                if (decal.ShadowGo == null && shadowShader != null)
+                {
+                    decal.ShadowMat = new Material(shadowShader) { mainTexture = _shadowTex };
+                    decal.ShadowMat.SetColor("_ShadowColor", Color.black);
+                    decal.ShadowMat.SetFloat("_ShadowIntensity", 0.72f);
+                    decal.ShadowGo = NewFloorQuad($"chara_shadow_{i}", decal.ShadowMat, _floorDecalsRoot.transform, 1.55f);
+                    decal.ShadowRenderer = decal.ShadowGo.GetComponent<MeshRenderer>();
+                }
+                if (decal.ShadowGo != null && decal.ShadowMat != null)
+                {
+                    float lift = Mathf.Clamp(anchorPos.y - (floorY + decal.BaseWaistOffset), 0f, 1f);
+                    float intensity = 0.72f * (1f - lift);
+                    decal.ShadowGo.transform.position = new Vector3(anchorPos.x, floorY + 0.004f, anchorPos.z);
+                    decal.ShadowMat.SetFloat("_ShadowIntensity", intensity);
+                    if (decal.ShadowRenderer != null)
+                        decal.ShadowRenderer.enabled = intensity > 0.01f;
+                }
+
+                // 2. Follow-spot floor decal (FollowSpotLightController: md_stg_FollowSpotLight_A 2m * 1.7 = 3.4m)
+                Color spotCol = Color.white;
+                float spotPower = 0f;
+                bool hasSpot = _timeline != null && _timeline.EvaluateFollowSpot(i, time, out spotCol, out spotPower) && spotPower > 0.001f;
+                if (hasSpot)
+                {
+                    if (decal.SpotGo == null && addShader != null)
+                    {
+                        decal.SpotMat = new Material(addShader) { mainTexture = _spotTex };
+                        decal.SpotMat.SetFloat("_Cull", 0f);
+                        decal.SpotMat.SetFloat("_SrcBlend", 1f); // One
+                        decal.SpotMat.SetFloat("_DstBlend", 1f); // One (Additive)
+                        decal.SpotMat.SetColor("_Color", Color.white);
+                        decal.SpotMat.SetFloat("_ColorPowerMultiply", 1f);
+                        decal.SpotMat.renderQueue = 2995;
+                        decal.SpotGo = NewFloorQuad($"follow_spot_{i}", decal.SpotMat, _floorDecalsRoot.transform, 3.4f);
+                        decal.SpotRenderer = decal.SpotGo.GetComponent<MeshRenderer>();
+                    }
+                    if (decal.SpotGo != null && decal.SpotMat != null)
+                    {
+                        decal.SpotGo.transform.position = new Vector3(anchorPos.x, floorY + 0.008f, anchorPos.z);
+                        decal.SpotMat.SetColor("_MulColor0", spotCol);
+                        decal.SpotMat.SetFloat("_ColorPower", spotPower);
+                        if (decal.SpotRenderer != null)
+                            decal.SpotRenderer.enabled = true;
+                    }
+                }
+                else
+                {
+                    if (decal.SpotRenderer != null) decal.SpotRenderer.enabled = false;
+                }
+            }
+        }
+
+        void EnsureFloorDecalPool(int count)
+        {
+            if (_floorDecalsRoot == null)
+                _floorDecalsRoot = new GameObject("CGSS_FloorDecals");
+            while (_floorDecals.Count < count)
+                _floorDecals.Add(new DancerFloorDecal());
+        }
+
+        void SetFloorDecalsVisible(bool visible)
+        {
+            for (int i = 0; i < _floorDecals.Count; i++)
+            {
+                if (_floorDecals[i].ShadowRenderer != null) _floorDecals[i].ShadowRenderer.enabled = visible;
+                if (_floorDecals[i].SpotRenderer != null) _floorDecals[i].SpotRenderer.enabled = visible;
+            }
+        }
+
+        void ClearFloorDecals()
+        {
+            for (int i = 0; i < _floorDecals.Count; i++)
+            {
+                if (_floorDecals[i].ShadowMat != null) UnityEngine.Object.Destroy(_floorDecals[i].ShadowMat);
+                if (_floorDecals[i].SpotMat != null) UnityEngine.Object.Destroy(_floorDecals[i].SpotMat);
+            }
+            _floorDecals.Clear();
+            if (_floorDecalsRoot != null) UnityEngine.Object.Destroy(_floorDecalsRoot);
+            _floorDecalsRoot = null;
+        }
+
+        void EnsureFloorTextures()
+        {
+            if (_floorTexturesLoaded) return;
+            _floorTexturesLoaded = true;
+
+            _shadowTex = TryLoadEffectTexture(CharaShadowBundle);
+            if (_shadowTex == null)
+            {
+                _shadowTex = BuildRadialDiskTexture("procedural_chara_shadow", 128, 0.48f, 2.2f);
+                _shadowTexOwned = true;
+            }
+            else
+            {
+                _shadowTex.wrapMode = TextureWrapMode.Clamp;
+                _shadowTex.filterMode = FilterMode.Bilinear;
+            }
+
+            _spotTex = TryLoadEffectTexture(CharaSpotlightBundle);
+            if (_spotTex == null)
+            {
+                _spotTex = BuildRadialDiskTexture("procedural_follow_spot", 128, 1.0f, 1.8f);
+                _spotTexOwned = true;
+            }
+            else
+            {
+                _spotTex.wrapMode = TextureWrapMode.Clamp;
+                _spotTex.filterMode = FilterMode.Bilinear;
+            }
+        }
+
+        Texture2D TryLoadEffectTexture(string bundleName)
+        {
+            if (!_index.TryGet(bundleName, out var info) || !info.Present)
+                return null;
+            try
+            {
+                var texs = _host.Textures(bundleName);
+                return texs.FirstOrDefault(t => t != null);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[fx] floor effect texture {bundleName}: {e.Message}");
+                return null;
+            }
+        }
+
+        static Texture2D BuildRadialDiskTexture(string name, int size, float peak, float falloff)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            {
+                name = name,
+                wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Bilinear,
+            };
+            var px = new Color32[size * size];
+            float inv = 2f / (size - 1);
+            for (int y = 0; y < size; y++)
+            {
+                float dy = y * inv - 1f;
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = x * inv - 1f;
+                    float r = Mathf.Sqrt(dx * dx + dy * dy);
+                    float v = Mathf.Clamp01(1f - r);
+                    v = Mathf.Pow(v, falloff) * peak;
+                    byte b = (byte)Mathf.Clamp(Mathf.RoundToInt(v * 255f), 0, 255);
+                    px[y * size + x] = new Color32(b, b, b, 255);
+                }
+            }
+            tex.SetPixels32(px);
+            tex.Apply(false, true);
+            return tex;
+        }
+
+        static GameObject NewFloorQuad(string name, Material material, Transform parent, float diameter)
+        {
+            var go = new GameObject(name);
+            go.AddComponent<MeshFilter>().sharedMesh = UnitQuad();
+            var renderer = go.AddComponent<MeshRenderer>();
+            go.transform.SetParent(parent, false);
+            go.transform.localPosition = Vector3.zero;
+            go.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+            go.transform.localScale = new Vector3(diameter, diameter, 1f);
+            renderer.sharedMaterial = material;
+            renderer.shadowCastingMode = ShadowCastingMode.Off;
+            renderer.receiveShadows = false;
+            return go;
+        }
+
+        static Transform FindChildNamed(Transform root, string targetName)
+        {
+            if (root == null) return null;
+            if (string.Equals(root.name, targetName, StringComparison.OrdinalIgnoreCase)) return root;
+            for (int i = 0; i < root.childCount; i++)
+            {
+                var found = FindChildNamed(root.GetChild(i), targetName);
+                if (found != null) return found;
+            }
+            return null;
         }
 
         static Material NewScreenMaterial(Texture texture)

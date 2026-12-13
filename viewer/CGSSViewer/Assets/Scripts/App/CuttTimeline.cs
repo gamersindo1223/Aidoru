@@ -116,6 +116,28 @@ namespace CGSSViewer.App
             public float StdDstBlend;
             public float StdZWrite;
             public int RenderQueue;
+            // CharaTexFlake (SSR glitter/sequin sparkle)
+            public bool HasFlake;
+            public float FlakeDecrease;
+            public float FlakeIntensity;
+            public float FlakePower;
+            public Color FlakeColor;
+            // CharaTexLuminous (SSR animated emissive scanline / glow)
+            public bool HasLuminous;
+            public float LuminousEnabled;
+            public Color LumBaseColor;
+            public Color LumChGColor;
+            public float LumRange;
+            public float LumHighLight;
+            public float LumScrollAxis;
+            public float LumScrRev;
+            public float LumScrSpd;
+            public float LumScrPos;
+            public int LumCurveCtrlPtCnt;
+            public Vector4 LumCurvePt1;
+            public Vector4 LumCurvePt2;
+            public Vector4 LumCurvePt3;
+            public Vector4 LumCurvePt4;
         }
 
         public struct AccPlacement
@@ -224,6 +246,14 @@ namespace CGSSViewer.App
             public float Threshold;
             public float Intensity;
             public float BloomWeight;
+            public float FocalSize;
+            public float BlurSpread;
+            public int CharacterMask;
+            public int DofQuality;
+            public float DofForegroundSize;
+            public float DofFocalPoint;
+            public bool UseFocalPoint;
+            public bool DisableDofBlur;
         }
 
         public struct PostFilmKey
@@ -602,6 +632,24 @@ namespace CGSSViewer.App
             return true;
         }
 
+        public bool EvaluateFollowSpot(int slotIndex, float timeSeconds, out Color spotColor, out float spotPower)
+        {
+            spotColor = Color.white;
+            spotPower = 0f;
+            if (AllColor1Tracks.Count == 0 && Color1Tracks.Count == 0) return false;
+
+            int clampedSlot = Mathf.Clamp(slotIndex, 0, 4);
+            int slotBit = 1 << clampedSlot;
+            float frame = Mathf.Max(0f, timeSeconds * TargetFps);
+
+            List<Color1Key> spotKeys = FindCharaTrackKeys(clampedSlot, slotBit, isSpot: true);
+            if (spotKeys == null) return false;
+
+            EvalColor1Keys(spotKeys, frame, out spotColor, out float rawPower);
+            spotPower = Mathf.Max(0f, rawPower);
+            return true;
+        }
+
         List<Color1Key> FindCharaTrackKeys(int slotIndex, int slotBit, bool isSpot)
         {
             List<Color1Key> outerFallback = null;
@@ -952,25 +1000,45 @@ namespace CGSSViewer.App
 
         public bool EvaluatePostEffect(float timeSeconds, out float threshold, out float intensity, out float bloomWeight)
         {
+            if (EvaluatePostEffect(timeSeconds, out PostEffectKey k))
+            {
+                threshold = k.Threshold;
+                intensity = k.Intensity;
+                bloomWeight = k.BloomWeight;
+                return true;
+            }
             threshold = 0.75f;
             intensity = 0f;
             bloomWeight = 0.2f;
+            return false;
+        }
+
+        public bool EvaluatePostEffect(float timeSeconds, out PostEffectKey result)
+        {
+            result = new PostEffectKey
+            {
+                Threshold = 0.75f,
+                Intensity = 0f,
+                BloomWeight = 0.2f,
+                FocalSize = 30f,
+                BlurSpread = 1.75f,
+                CharacterMask = 1,
+                DofQuality = 1,
+                DofForegroundSize = 0.1f,
+                DofFocalPoint = 1f,
+            };
             if (PostEffectKeys.Count == 0) return false;
 
             float frame = Mathf.Max(0f, timeSeconds * TargetFps);
             if (PostEffectKeys.Count == 1 || frame <= PostEffectKeys[0].Frame)
             {
-                threshold = PostEffectKeys[0].Threshold;
-                intensity = PostEffectKeys[0].Intensity;
-                bloomWeight = PostEffectKeys[0].BloomWeight;
+                result = PostEffectKeys[0];
                 return true;
             }
             int last = PostEffectKeys.Count - 1;
             if (frame >= PostEffectKeys[last].Frame)
             {
-                threshold = PostEffectKeys[last].Threshold;
-                intensity = PostEffectKeys[last].Intensity;
-                bloomWeight = PostEffectKeys[last].BloomWeight;
+                result = PostEffectKeys[last];
                 return true;
             }
 
@@ -979,15 +1047,18 @@ namespace CGSSViewer.App
             var b = PostEffectKeys[idx + 1];
             if (b.InterpolateType == 0 || b.Frame <= a.Frame)
             {
-                threshold = a.Threshold;
-                intensity = a.Intensity;
-                bloomWeight = a.BloomWeight;
+                result = a;
                 return true;
             }
             float t = EvalRatio(frame, a.Frame, b.Frame, b.InterpolateType, b.EasingType, b.Curve);
-            threshold = Mathf.LerpUnclamped(a.Threshold, b.Threshold, t);
-            intensity = Mathf.LerpUnclamped(a.Intensity, b.Intensity, t);
-            bloomWeight = Mathf.LerpUnclamped(a.BloomWeight, b.BloomWeight, t);
+            result = a;
+            result.Threshold = Mathf.LerpUnclamped(a.Threshold, b.Threshold, t);
+            result.Intensity = Mathf.LerpUnclamped(a.Intensity, b.Intensity, t);
+            result.BloomWeight = Mathf.LerpUnclamped(a.BloomWeight, b.BloomWeight, t);
+            result.FocalSize = Mathf.LerpUnclamped(a.FocalSize, b.FocalSize, t);
+            result.BlurSpread = Mathf.LerpUnclamped(a.BlurSpread, b.BlurSpread, t);
+            result.DofForegroundSize = Mathf.LerpUnclamped(a.DofForegroundSize, b.DofForegroundSize, t);
+            result.DofFocalPoint = Mathf.LerpUnclamped(a.DofFocalPoint, b.DofFocalPoint, t);
             return true;
         }
 
@@ -1844,6 +1915,13 @@ namespace CGSSViewer.App
                         StdSrcBlend = 1f,
                         StdDstBlend = 0f,
                         StdZWrite = 1f,
+                        FlakeIntensity = 1f,
+                        FlakePower = 2f,
+                        FlakeColor = Color.white,
+                        LumBaseColor = Color.black,
+                        LumChGColor = Color.white,
+                        LumRange = 0.5f,
+                        LumScrSpd = 1f,
                     };
 
                     if (d.TryGetValue("m_Shader", out object shObj) && shObj is Dictionary<string, object> shDict)
@@ -2089,6 +2167,44 @@ namespace CGSSViewer.App
                                     case "_ZWrite":
                                         info.StdZWrite = val;
                                         break;
+                                    case "_flakeDecrease":
+                                        info.FlakeDecrease = val;
+                                        info.HasFlake = true;
+                                        break;
+                                    case "_flakeIntensity":
+                                        info.FlakeIntensity = val;
+                                        info.HasFlake = true;
+                                        break;
+                                    case "_flakePower":
+                                        info.FlakePower = val;
+                                        info.HasFlake = true;
+                                        break;
+                                    case "_bLuminous":
+                                        info.LuminousEnabled = val;
+                                        break;
+                                    case "_lumRange":
+                                        info.LumRange = val;
+                                        info.HasLuminous = true;
+                                        break;
+                                    case "_lumHighLight":
+                                        info.LumHighLight = val;
+                                        info.HasLuminous = true;
+                                        break;
+                                    case "_lumScroll":
+                                        info.LumScrollAxis = val;
+                                        break;
+                                    case "_lumScrRev":
+                                        info.LumScrRev = val;
+                                        break;
+                                    case "_lumScrSpd":
+                                        info.LumScrSpd = val;
+                                        break;
+                                    case "_lumScrPos":
+                                        info.LumScrPos = val;
+                                        break;
+                                    case "_lumCurveCtrlPtCnt":
+                                        info.LumCurveCtrlPtCnt = Mathf.RoundToInt(val);
+                                        break;
                                 }
                             }
                         }
@@ -2127,6 +2243,30 @@ namespace CGSSViewer.App
                                         break;
                                     case "_RimColorMulti":
                                         info.RimColorMulti = c;
+                                        break;
+                                    case "_flakeColor":
+                                        info.FlakeColor = c;
+                                        info.HasFlake = true;
+                                        break;
+                                    case "_lumBaseColor":
+                                        info.LumBaseColor = c;
+                                        info.HasLuminous = true;
+                                        break;
+                                    case "_lumChGColor":
+                                        info.LumChGColor = c;
+                                        info.HasLuminous = true;
+                                        break;
+                                    case "_lumCurveCtrlPt1":
+                                        info.LumCurvePt1 = new Vector4(c.r, c.g, c.b, c.a);
+                                        break;
+                                    case "_lumCurveCtrlPt2":
+                                        info.LumCurvePt2 = new Vector4(c.r, c.g, c.b, c.a);
+                                        break;
+                                    case "_lumCurveCtrlPt3":
+                                        info.LumCurvePt3 = new Vector4(c.r, c.g, c.b, c.a);
+                                        break;
+                                    case "_lumCurveCtrlPt4":
+                                        info.LumCurvePt4 = new Vector4(c.r, c.g, c.b, c.a);
                                         break;
                                     case "_UVAdjust":
                                         info.UvAdjust = new Vector4(c.r, c.g, c.b, c.a);
@@ -2592,6 +2732,7 @@ namespace CGSSViewer.App
 
             foreach (var kd in GetThisList(root, "postEffectKeys"))
             {
+                int peAttr = GetInt(kd, "attribute", 0);
                 tl.PostEffectKeys.Add(new PostEffectKey
                 {
                     Frame = GetInt(kd, "frame"),
@@ -2601,6 +2742,14 @@ namespace CGSSViewer.App
                     Threshold = GetFloat(kd, "threshold", 0.75f),
                     Intensity = GetFloat(kd, "intensity", 0f),
                     BloomWeight = GetFloat(kd, "bloomDofWeight", 0.2f),
+                    FocalSize = GetFloat(kd, "forcalSize", 30f),
+                    BlurSpread = GetFloat(kd, "blurSpread", 1.75f),
+                    CharacterMask = GetInt(kd, "charactor", 1),
+                    DofQuality = GetInt(kd, "dofQuality", 1),
+                    DofForegroundSize = GetFloat(kd, "dofForegroundSize", 0.1f),
+                    DofFocalPoint = GetFloat(kd, "dofFocalPoint", 1f),
+                    UseFocalPoint = (peAttr & 131072) != 0,
+                    DisableDofBlur = (peAttr & 262144) != 0,
                 });
             }
 
