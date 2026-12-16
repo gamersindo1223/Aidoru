@@ -70,6 +70,9 @@ namespace CGSSViewer.App
 
         public int Count => _clips.Count;
 
+        public (string Left, string Right, string Mouth) CurrentKeys =>
+            (_parts[2].Key, _parts[1].Key, _parts[0].Key);
+
         public bool HasClip(string key) => !string.IsNullOrEmpty(key) && _clips.ContainsKey(key);
 
         /// <summary>

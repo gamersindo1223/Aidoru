@@ -1,0 +1,1487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CGSS External FBX / GLB Parity Viewer</title>
+<style>
+  :root {
+    --bg: #0f131b;
+    --panel: rgba(15, 20, 30, 0.93);
+    --header: rgba(18, 25, 38, 0.97);
+    --border: rgba(65, 86, 122, 0.55);
+    --fg: #eef3fb;
+    --dim: #8ea0ba;
+    --acc: #3b82f6;
+    --pink: #e24a8f;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: var(--bg); color: var(--fg); font: 12px/1.4 "Segoe UI", system-ui, sans-serif; }
+  #app { display: grid; grid-template-rows: 48px 1fr; grid-template-columns: 286px 1fr 272px; width: 100%; height: 100%; }
+  #app.hide-panels { grid-template-columns: 0px 1fr 0px; }
+  #app.hide-panels aside { display: none; }
+
+  header {
+    grid-column: 1 / -1; background: var(--header); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 10px; padding: 0 14px; z-index: 10;
+  }
+  header h1 { margin: 0; font-size: 14px; font-weight: 700; color: #fff; white-space: nowrap; }
+  header .sub { color: var(--dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header .spacer { flex: 1; }
+
+  aside {
+    background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; padding: 10px; z-index: 5;
+  }
+  aside.right { border-right: none; border-left: 1px solid var(--border); }
+
+  #stageWrap { position: relative; display: flex; width: 100%; height: 100%; overflow: hidden; background: #12151c; }
+  #viewport { flex: 1; position: relative; min-width: 0; height: 100%; }
+  #viewport canvas { display: block; width: 100%; height: 100%; }
+
+  #refPane {
+    width: 50%; height: 100%; border-left: 2px solid var(--acc); background: #12151c;
+    display: none; flex-direction: column; position: relative; overflow: hidden;
+  }
+  #refPane.show { display: flex; }
+  #refPane img { width: 100%; height: 100%; object-fit: cover; object-position: center center; background: #12151c; }
+  .paneBadge {
+    position: absolute; top: 10px; left: 10px; padding: 4px 10px; border-radius: 5px;
+    background: rgba(12, 16, 26, 0.85); border: 1px solid var(--border);
+    font-size: 11px; font-weight: 700; color: #dbeafe; pointer-events: none; z-index: 4;
+  }
+
+  .section { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(65, 86, 122, 0.3); }
+  .section:last-child { border-bottom: none; }
+  .secTitle { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #7db4ff; margin: 0 0 7px; }
+
+  button, select {
+    background: #1d2638; color: var(--fg); border: 1px solid var(--border);
+    border-radius: 5px; padding: 5px 9px; font: inherit; cursor: pointer;
+  }
+  button:hover, select:hover { border-color: #6ea8fe; background: #26334c; }
+  button.active { background: var(--acc); border-color: #60a5fa; color: #fff; font-weight: 600; }
+  button.pink { background: var(--pink); border-color: #f472b6; color: #fff; font-weight: 600; }
+  select { width: 100%; }
+
+  .btnGrid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px; }
+  .btnGrid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 5px 0; }
+  .row label { color: #cbd5e1; font-size: 11px; display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .row input[type=range] { width: 120px; accent-color: var(--acc); }
+  .val { font-family: Consolas, monospace; font-size: 11px; color: #93c5fd; min-width: 34px; text-align: right; }
+
+  .modelItem {
+    padding: 6px 8px; border-radius: 5px; border: 1px solid transparent; cursor: pointer; margin-bottom: 3px;
+    background: rgba(255,255,255,0.02);
+  }
+  .modelItem:hover { background: rgba(59,130,246,0.16); border-color: rgba(59,130,246,0.45); }
+  .modelItem.active { background: rgba(59,130,246,0.32); border-color: var(--acc); }
+  .modelItem .mName { font-weight: 600; color: #fff; display: flex; justify-content: space-between; }
+  .modelItem .mMeta { font-size: 10px; color: var(--dim); }
+  .tag { display: inline-block; padding: 1px 5px; border-radius: 3px; font-size: 10px; font-weight: 700; }
+  .tag.fbx { background: #2563eb; color: #fff; }
+  .tag.glb { background: #059669; color: #fff; }
+  .tag.gltf { background: #7c3aed; color: #fff; }
+
+  .auditRow { display: flex; justify-content: space-between; font-size: 11px; padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,0.04); }
+  .auditRow .k { color: var(--dim); }
+  .auditRow .v { font-family: Consolas, monospace; color: #f8fafc; }
+  .ok { color: var(--ok) !important; font-weight: 700; }
+  .warn { color: var(--warn) !important; font-weight: 700; }
+
+  #dropOverlay {
+    position: fixed; inset: 0; background: rgba(15, 23, 42, 0.84); border: 3px dashed var(--acc);
+    display: none; align-items: center; justify-content: center; font-size: 20px; font-weight: 700; color: #93c5fd; z-index: 50;
+  }
+  #dropOverlay.show { display: flex; }
+  #toast {
+    position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%);
+    padding: 6px 14px; border-radius: 6px; background: rgba(15, 20, 32, 0.92);
+    border: 1px solid var(--border); color: #e2e8f0; font-size: 11px; pointer-events: none; z-index: 6;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "{{THREE_MODULE_URL}}",
+    "three/addons/": "{{THREE_ADDONS_URL}}"
+  }
+}
+</script>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>CGSS External FBX / GLB Parity Viewer</h1>
+    <span id="statusText" class="sub">Loading exported models...</span>
+    <span class="spacer"></span>
+    <button id="btnCompare">Side-by-Side In-Game Ref</button>
+    <button id="btnMatchCam">Match In-Game Cam</button>
+    <button id="btnResetCam">Reset Cam</button>
+    <button id="btnHidePanels">Hide UI</button>
+  </header>
+
+  <aside class="left">
+    <div class="section">
+      <div class="secTitle">Exported Models (FBX / GLB)</div>
+      <div id="modelList"></div>
+      <div style="margin-top:6px;font-size:10px;color:var(--dim);">Tip: Drag &amp; drop any exported folder (.fbx/.glb + .png + .cgss.json) here.</div>
+    </div>
+
+    <div class="section">
+      <div class="secTitle">Shading &amp; Lightmap Inspector</div>
+      <select id="selRenderMode">
+        <option value="cgss_rich">CGSS Rich (Exact In-Game Shader)</option>
+        <option value="standard_phong">Standard Phong (Plain External App)</option>
+        <option value="diffuse">Diffuse Albedo Only (_MainTex)</option>
+        <option value="ctrl_rgb">Lightmap / ControlMap RGB (R:Spec G:Env B:Rim)</option>
+        <option value="ctrl_r">ControlMap R — Specular Mask</option>
+        <option value="ctrl_g">ControlMap G — Env / Flake / Luminous Mask</option>
+        <option value="ctrl_b">ControlMap B — Rim Light Mask</option>
+        <option value="spec_tex">Specular / Flake Texture (_SpecTex)</option>
+        <option value="surface_normal">Surface Lighting Normals (NORMAL)</option>
+        <option value="outline_normal">CGSS Outline Normals (Tangent)</option>
+        <option value="vertex_color">Vertex Colors (R:OutlineWidth G:ZOffset)</option>
+      </select>
+      <div class="row" style="margin-top:8px;">
+        <label><input type="checkbox" id="chkOutlines" checked> CGSS Outlines (CharaOutline)</label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="chkControlMap" checked> Lightmap / ControlMap</label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="chkSpec" checked> Specular + Flake Sparkle</label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="chkEnv" checked> Sphere-Map Matcap (_GlobalEnvTex)</label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="chkRim" checked> Rim Light</label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="chkLuminous" checked> Luminous Scanline Glow</label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="chkCheek"> Cheek Blush (M_Cheek)</label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="chkSkeleton"> Skeleton Overlay</label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="chkWireframe"> Wireframe</label>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="secTitle">Key Light &amp; Camera (Matches CGSSViewer)</div>
+      <div class="row"><label>Intensity</label><input type="range" id="rngIntensity" min="0.4" max="2.0" step="0.05" value="1.15"><span class="val" id="valIntensity">1.15</span></div>
+      <div class="row"><label>Elevation</label><input type="range" id="rngElev" min="-30" max="85" step="1" value="36"><span class="val" id="valElev">36°</span></div>
+      <div class="row"><label>Azimuth</label><input type="range" id="rngAzim" min="-180" max="180" step="1" value="22"><span class="val" id="valAzim">22°</span></div>
+      <div class="row"><label>Outline</label><input type="range" id="rngOutline" min="0" max="2.5" step="0.05" value="1.0"><span class="val" id="valOutline">1.00</span></div>
+      <div class="row"><label>FOV</label><input type="range" id="rngFov" min="15" max="60" step="1" value="26"><span class="val" id="valFov">26°</span></div>
+    </div>
+  </aside>
+
+  <main id="stageWrap">
+    <div id="viewport">
+      <div class="paneBadge" id="liveBadge">External FBX / GLB (Live WebGL2 CGSS Rich)</div>
+      <div id="toast">Left-drag: Orbit · Right-drag: Pan · Wheel: Zoom</div>
+    </div>
+    <div id="refPane">
+      <div class="paneBadge">In-Game CGSSViewer.exe Reference</div>
+      <img id="refImg" alt="In-game reference screenshot">
+    </div>
+  </main>
+
+  <aside class="right">
+    <div class="section">
+      <div class="secTitle">In-Game Facial Expressions</div>
+      <div id="facePresets" class="btnGrid"></div>
+    </div>
+
+    <div class="section">
+      <div class="secTitle">Live Skeleton Bone Poser</div>
+      <div class="row"><label>Head Yaw</label><input type="range" id="boneHeadY" min="-45" max="45" step="1" value="0"><span class="val" id="valHeadY">0°</span></div>
+      <div class="row"><label>Head Pitch</label><input type="range" id="boneHeadX" min="-30" max="30" step="1" value="0"><span class="val" id="valHeadX">0°</span></div>
+      <div class="row"><label>Neck Yaw</label><input type="range" id="boneNeckY" min="-30" max="30" step="1" value="0"><span class="val" id="valNeckY">0°</span></div>
+      <div class="row"><label>Chest Twist</label><input type="range" id="boneChestY" min="-35" max="35" step="1" value="0"><span class="val" id="valChestY">0°</span></div>
+      <div class="row"><label>Arm L Raise</label><input type="range" id="boneArmL" min="-60" max="60" step="1" value="0"><span class="val" id="valArmL">0°</span></div>
+      <div class="row"><label>Arm R Raise</label><input type="range" id="boneArmR" min="-60" max="60" step="1" value="0"><span class="val" id="valArmR">0°</span></div>
+      <div class="row" style="margin-top:8px;">
+        <button id="btnResetPose" style="width:100%;">Reset Pose &amp; Face</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="secTitle">Export Parity Audit</div>
+      <div id="auditBox"></div>
+    </div>
+  </aside>
+</div>
+<div id="dropOverlay">Drop FBX / GLB + Textures + .cgss.json here</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+// ============================================================================
+// 1. Minimal Binary FBX 7.4 LayerElementTangent Extractor
+//    (Reads CGSS_OutlineNormal directly from exported .fbx binary so outlines
+//     match Cygames' baked unnormalized crease-weight normals 100%!)
+// ============================================================================
+function extractFbxOutlineNormals(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  const dv = new DataView(arrayBuffer);
+  if (bytes.length < 27) return new Map();
+  const magic = String.fromCharCode(...bytes.slice(0, 20));
+  if (magic !== 'Kaydara FBX Binary  ') return new Map();
+  const version = dv.getUint32(23, true);
+  const is64 = version >= 7500;
+  const nullLen = is64 ? 25 : 13;
+  let pos = 27;
+  const dec = new TextDecoder('utf-8');
+
+  function readProp() {
+    const code = String.fromCharCode(bytes[pos++]);
+    if (code === 'Y') { const v = dv.getInt16(pos, true); pos += 2; return v; }
+    if (code === 'C') { return bytes[pos++] !== 0; }
+    if (code === 'I') { const v = dv.getInt32(pos, true); pos += 4; return v; }
+    if (code === 'F') { const v = dv.getFloat32(pos, true); pos += 4; return v; }
+    if (code === 'D') { const v = dv.getFloat64(pos, true); pos += 8; return v; }
+    if (code === 'L') { const v = Number(dv.getBigInt64(pos, true)); pos += 8; return v; }
+    if (code === 'S' || code === 'R') {
+      const ln = dv.getUint32(pos, true); pos += 4;
+      const sl = bytes.subarray(pos, pos + ln); pos += ln;
+      return code === 'S' ? dec.decode(sl) : sl;
+    }
+    if ('fdlib'.includes(code)) {
+      const arrLen = dv.getUint32(pos, true);
+      const enc = dv.getUint32(pos + 4, true);
+      const compLen = dv.getUint32(pos + 8, true);
+      pos += 12;
+      const slice = bytes.slice(pos, pos + compLen); pos += compLen;
+      if (enc !== 0) return null; // CGSSViewer writes uncompressed arrays (enc=0)
+      if (code === 'd') return new Float64Array(slice.buffer, slice.byteOffset, arrLen);
+      if (code === 'i') return new Int32Array(slice.buffer, slice.byteOffset, arrLen);
+      if (code === 'f') return new Float32Array(slice.buffer, slice.byteOffset, arrLen);
+      return slice;
+    }
+    throw new Error('Unknown FBX prop code: ' + code);
+  }
+
+  function readNode() {
+    let endOff, numProps, propLen;
+    if (is64) {
+      endOff = Number(dv.getBigUint64(pos, true));
+      numProps = Number(dv.getBigUint64(pos + 8, true));
+      propLen = Number(dv.getBigUint64(pos + 16, true));
+      pos += 24;
+    } else {
+      endOff = dv.getUint32(pos, true);
+      numProps = dv.getUint32(pos + 4, true);
+      propLen = dv.getUint32(pos + 8, true);
+      pos += 12;
+    }
+    const nameLen = bytes[pos++];
+    if (endOff === 0 && numProps === 0 && propLen === 0 && nameLen === 0) return null;
+    const name = dec.decode(bytes.subarray(pos, pos + nameLen));
+    pos += nameLen;
+    const props = [];
+    for (let i = 0; i < numProps; i++) props.push(readProp());
+    const children = [];
+    if (pos < endOff) {
+      while (pos < endOff - nullLen) {
+        const ch = readNode();
+        if (!ch) break;
+        children.push(ch);
+      }
+      pos = endOff;
+    }
+    return { name, props, children };
+  }
+
+  const outMap = new Map();
+  try {
+    while (pos + nullLen <= bytes.length) {
+      const node = readNode();
+      if (!node) break;
+      if (node.name !== 'Objects') continue;
+      for (const ch of node.children) {
+        if (ch.name !== 'Geometry') continue;
+        const gName = String(ch.props[1] || '').split('\x00')[0];
+        const pvi = ch.children.find(c => c.name === 'PolygonVertexIndex');
+        const lt = ch.children.find(c => c.name === 'LayerElementTangent');
+        if (!pvi || !lt) continue;
+        const tangentsNode = lt.children.find(c => c.name === 'Tangents');
+        if (!tangentsNode || !tangentsNode.props[0] || !pvi.props[0]) continue;
+        const pIdx = pvi.props[0];
+        const tan = tangentsNode.props[0];
+        // Expand ByVertice tangents into non-indexed triangle order matching Three.js FBXLoader
+        const expanded = [];
+        let poly = [];
+        for (let i = 0; i < pIdx.length; i++) {
+          const raw = pIdx[i];
+          const v = raw < 0 ? (-raw - 1) : raw;
+          poly.push(v);
+          if (raw < 0) {
+            for (let k = 1; k + 1 < poly.length; k++) {
+              for (const vi of [poly[0], poly[k], poly[k + 1]]) {
+                expanded.push(tan[vi * 3], tan[vi * 3 + 1], tan[vi * 3 + 2]);
+              }
+            }
+            poly = [];
+          }
+        }
+        outMap.set(gName, new Float32Array(expanded));
+      }
+    }
+  } catch (err) {
+    console.warn('[fbx-outline-parser]', err);
+  }
+  return outMap;
+}
+
+// ============================================================================
+// 2. Exact WebGL2 GLSL Port of CGSSOpaque.shader (CHARA_MAIN + CHARA_OUTLINE)
+//    & CGSSCheek.shader with Full GPU Hardware Skinning
+// ============================================================================
+const CGSS_MAIN_VERT = /* glsl */`
+#include <common>
+#include <skinning_pars_vertex>
+
+attribute vec3 aOutlineNormal;
+
+varying vec2 vUv;
+varying vec3 vWorldNormal;
+varying vec2 vViewNormalXY;
+varying vec3 vOutlineN;
+varying vec4 vVertColor;
+
+void main() {
+  vUv = uv;
+  #ifdef USE_COLOR_ALPHA
+    vVertColor = color;
+  #elif defined(USE_COLOR)
+    vVertColor = vec4(color, 1.0);
+  #else
+    vVertColor = vec4(1.0, 0.0, 0.0, 1.0);
+  #endif
+
+  vec3 objectNormal = normal;
+  vec3 outlineN = aOutlineNormal;
+  vec3 transformed = position;
+
+  #include <skinbase_vertex>
+  #include <skinnormal_vertex>
+  #include <skinning_vertex>
+
+  #ifdef USE_SKINNING
+    mat3 skinMat3 = mat3(skinMatrix);
+    vOutlineN = skinMat3 * outlineN;
+  #else
+    vOutlineN = outlineN;
+  #endif
+
+  vec3 worldN = normalize(mat3(modelMatrix) * objectNormal);
+  vWorldNormal = worldN;
+  vViewNormalXY = (mat3(viewMatrix) * worldN).xy;
+
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(transformed, 1.0);
+}
+`;
+
+const CGSS_MAIN_FRAG = /* glsl */`
+uniform sampler2D uMainTex;
+uniform sampler2D uControlMap;
+uniform sampler2D uSpecTex;
+uniform sampler2D uEnvTex;
+uniform float uHasMainTex;
+uniform float uHasControlMap;
+uniform float uHasSpecTex;
+uniform float uHasEnvTex;
+
+uniform float uIsRich;
+uniform vec4 uColor;
+uniform vec4 uCharaColor;
+uniform float uCutoff;
+
+uniform float uDisableSpecular;
+uniform vec3 uSpecColor;
+uniform float uSpecPower;
+uniform float uSpecRate;
+
+uniform float uRimNormalAdjust;
+uniform float uRimPower;
+uniform float uRimRate;
+uniform vec3 uRimColor;
+uniform vec3 uRimColorMulti;
+uniform float uRimShadow;
+uniform float uRimSpecRate;
+uniform float uDefaultRimMask;
+
+uniform float uEnvRate;
+uniform float uEnvBias;
+uniform vec3 uGlobalEnvColor;
+
+uniform float uIsFlake;
+uniform float uFlakeDecrease;
+uniform float uFlakePower;
+uniform vec3 uFlakeCalcedColor;
+
+uniform float uIsLuminous;
+uniform vec3 uLumBaseColor;
+uniform vec3 uLumChGColor;
+uniform float uLumRange;
+uniform float uLumHighLight;
+uniform float uLumScrPos;
+uniform float uLumScrollAxis;
+
+uniform vec3 uLightDir;
+uniform float uKeyIntensity;
+uniform float uEnableCtrl;
+uniform float uEnableSpec;
+uniform float uEnableEnv;
+uniform float uEnableRim;
+uniform float uEnableLum;
+uniform float uColorWasSrgbConverted;
+uniform int uDebugMode;
+
+varying vec2 vUv;
+varying vec3 vWorldNormal;
+varying vec2 vViewNormalXY;
+varying vec3 vOutlineN;
+varying vec4 vVertColor;
+
+float linToSrgb1(float c) {
+  return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
+}
+
+vec3 applyLuminous(vec3 rgb, vec2 uv, float ctrlG) {
+  float coord = uLumScrollAxis > 0.5 ? uv.x : uv.y;
+  float dist = abs(uLumScrPos - coord) - uLumHighLight;
+  float t = 1.0 - clamp(dist * uLumRange, 0.0, 1.0);
+  float denom = t + (1.0 - t) * uLumRange;
+  float glow = (t / max(denom, 1e-5)) * step(1e-6, t);
+  vec3 lumCol = mix(uLumBaseColor, uLumChGColor, (uHasControlMap > 0.5 && uEnableCtrl > 0.5) ? ctrlG : 0.0);
+  return rgb + (glow * uIsLuminous * uEnableLum) * lumCol;
+}
+
+void main() {
+  vec4 mainSample = (uHasMainTex > 0.5 ? texture2D(uMainTex, vUv) : vec4(1.0)) * uColor;
+  if (uCutoff > 0.001 && mainSample.a < uCutoff) discard;
+
+  vec3 ctrl = (uHasControlMap > 0.5 && uEnableCtrl > 0.5)
+    ? texture2D(uControlMap, vUv).rgb
+    : vec3(0.0, 0.0, uDefaultRimMask);
+  vec3 specTex = (uHasSpecTex > 0.5) ? texture2D(uSpecTex, vUv).rgb : vec3(1.0);
+  vec3 worldN = normalize(vWorldNormal);
+
+  // Inspection / Lightmap Channel Debug Modes
+  if (uDebugMode == 1) { gl_FragColor = vec4(mainSample.rgb, 1.0); return; }
+  if (uDebugMode == 2) { gl_FragColor = vec4(uHasControlMap > 0.5 ? texture2D(uControlMap, vUv).rgb : vec3(0.0), 1.0); return; }
+  if (uDebugMode == 3) { float r = uHasControlMap > 0.5 ? texture2D(uControlMap, vUv).r : 0.0; gl_FragColor = vec4(r, r * 0.25, r * 0.25, 1.0); return; }
+  if (uDebugMode == 4) { float g = uHasControlMap > 0.5 ? texture2D(uControlMap, vUv).g : 0.0; gl_FragColor = vec4(g * 0.25, g, g * 0.35, 1.0); return; }
+  if (uDebugMode == 5) { float b = uHasControlMap > 0.5 ? texture2D(uControlMap, vUv).b : 0.0; gl_FragColor = vec4(b * 0.25, b * 0.45, b, 1.0); return; }
+  if (uDebugMode == 6) { gl_FragColor = vec4(uHasSpecTex > 0.5 ? specTex : vec3(0.15), 1.0); return; }
+  if (uDebugMode == 7) { gl_FragColor = vec4(worldN * 0.5 + 0.5, 1.0); return; }
+  if (uDebugMode == 8) { gl_FragColor = vec4(vOutlineN * 0.5 + 0.5, 1.0); return; }
+  if (uDebugMode == 9) {
+    vec3 vc = uColorWasSrgbConverted > 0.5
+      ? vec3(linToSrgb1(vVertColor.r), linToSrgb1(vVertColor.g), linToSrgb1(vVertColor.b))
+      : vVertColor.rgb;
+    gl_FragColor = vec4(vc, 1.0);
+    return;
+  }
+
+  float userExposure = clamp(1.0 + (uKeyIntensity - 1.0) * 0.35, 0.55, 1.35);
+
+  if (uIsRich < 0.5) {
+    vec3 sdRgb = mainSample.rgb * uCharaColor.rgb * userExposure;
+    if (uIsLuminous > 0.5) sdRgb = applyLuminous(sdRgb, vUv, ctrl.g);
+    gl_FragColor = vec4(clamp(sdRgb, 0.0, 1.0), 1.0);
+    return;
+  }
+
+  // Camera forward axis in world space (matches Unity UNITY_MATRIX_V[2].xyz)
+  vec3 viewAxis = normalize(vec3(viewMatrix[0][2], viewMatrix[1][2], viewMatrix[2][2]));
+  float ndv = clamp(dot(viewAxis, worldN), 0.0, 1.0);
+
+  // 1. Rim term (masked by _ControlMap.b)
+  float rimFactor = pow(max(1.0 - ndv, 0.0), max(1.0, uRimPower + 1.0)) * uRimRate * ctrl.b * uEnableRim;
+  vec3 rimTint = mix(specTex, uRimColor, uRimSpecRate);
+  vec3 rimTerm = rimFactor * rimTint;
+
+  // 2. Rim-normal-adjusted N.L
+  vec3 adjN = normalize(worldN + viewAxis * uRimNormalAdjust);
+  float ndl = max(dot(normalize(uLightDir), adjN), 0.0);
+
+  // 3. Sphere-map environment reflection (_GlobalEnvTex, masked by _ControlMap.g)
+  float envWeight = (uHasControlMap > 0.5 && uEnableCtrl > 0.5 && uHasEnvTex > 0.5 && uEnableEnv > 0.5)
+    ? clamp(ctrl.g * uEnvRate, 0.0, 1.0)
+    : 0.0;
+  vec2 envUv = clamp(vViewNormalXY * 0.5 + 0.5, 0.0, 1.0);
+  vec3 envTex = (uHasEnvTex > 0.5) ? (texture2D(uEnvTex, envUv).rgb * uGlobalEnvColor) : vec3(1.0);
+  vec3 afterEnv = mix(mainSample.rgb, envTex * mainSample.rgb * uEnvBias, envWeight);
+
+  // 4. Specular highlight (_SpecTex * _SpecColor, masked by _ControlMap.r)
+  float specWeight = (uIsFlake < 0.5 && uDisableSpecular < 0.5 && uHasControlMap > 0.5 && uEnableCtrl > 0.5 && uEnableSpec > 0.5)
+    ? clamp(pow(max(ndl, 1e-5), max(1.0, uSpecPower)) * uSpecRate * ctrl.r, 0.0, 1.0)
+    : 0.0;
+  vec3 afterSpec = mix(afterEnv, specTex * uSpecColor, specWeight);
+
+  // 5. Final combine
+  float rimShadow = clamp(ndl + uRimShadow + 1.0, 0.0, 1.0);
+  vec3 finalRgb = afterSpec + rimTerm * rimShadow * uRimColorMulti;
+  finalRgb = finalRgb * uCharaColor.rgb * userExposure;
+
+  // 6. CharaTexFlake sequin sparkle reflection
+  if (uIsFlake > 0.5 && uHasSpecTex > 0.5 && uEnableSpec > 0.5) {
+    vec3 flakeN = specTex * 2.0 - 1.0;
+    vec3 refl = flakeN - worldN * (2.0 * dot(flakeN, worldN));
+    float fd = dot(refl, viewAxis);
+    float fDenom = fd + (1.0 - fd) * uFlakePower;
+    float fVal = abs(fDenom) > 1e-5 ? clamp(fd / fDenom, 0.0, 1.0) : 0.0;
+    float flakeMask = fVal >= uFlakeDecrease ? ((uHasControlMap > 0.5 && uEnableCtrl > 0.5) ? ctrl.g : 1.0) : 0.0;
+    finalRgb = mix(finalRgb, uFlakeCalcedColor, flakeMask);
+  }
+
+  // 7. CharaTexLuminous scanline glow
+  if (uIsLuminous > 0.5) {
+    finalRgb = applyLuminous(finalRgb, vUv, ctrl.g);
+  }
+
+  gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0), 1.0);
+}
+`;
+
+const CGSS_OUTLINE_VERT = /* glsl */`
+#include <common>
+#include <skinning_pars_vertex>
+
+attribute vec3 aOutlineNormal;
+
+uniform float uOutlineWidth;
+uniform float uOutlineZOffset;
+uniform float uCameraFov;
+uniform float uColorWasSrgbConverted;
+
+varying vec2 vUv;
+
+float linToSrgb1(float c) {
+  return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
+}
+
+void main() {
+  vUv = uv;
+  #ifdef USE_COLOR_ALPHA
+    vec4 vcRaw = color;
+  #elif defined(USE_COLOR)
+    vec4 vcRaw = vec4(color, 1.0);
+  #else
+    vec4 vcRaw = vec4(1.0, 0.0, 0.0, 1.0);
+  #endif
+
+  float vcR = uColorWasSrgbConverted > 0.5 ? linToSrgb1(vcRaw.r) : vcRaw.r;
+  float vcG = uColorWasSrgbConverted > 0.5 ? linToSrgb1(vcRaw.g) : vcRaw.g;
+
+  float weight = vcR * uOutlineWidth;
+  if (weight <= 0.001) {
+    gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+    return;
+  }
+
+  vec3 transformed = position;
+  vec3 objectNormal = aOutlineNormal;
+  #include <skinbase_vertex>
+  #include <skinnormal_vertex>
+  #include <skinning_vertex>
+  vec3 outN = objectNormal;
+
+  // Preserve baked length of aOutlineNormal (DO NOT normalize!)
+  vec3 viewNormal = mat3(modelViewMatrix) * outN;
+  vec2 projNormal = (projectionMatrix * vec4(viewNormal.xy, 0.0, 0.0)).xy;
+
+  float fovScale = min(uCameraFov * 0.0333333351, 1.0);
+  float widthScale = fovScale * 0.5 + 0.5;
+  float zScale = 1.0 - vcG * fovScale;
+
+  vec4 clipPos = projectionMatrix * modelViewMatrix * vec4(transformed, 1.0);
+  float outlineDelta = weight * 0.0028;
+  clipPos.xy += projNormal * (widthScale * outlineDelta);
+  // OpenGL/WebGL NDC +Z pushes deeper behind interior creases (matches GLES3 +Z)
+  clipPos.z += uOutlineZOffset * zScale;
+
+  gl_Position = clipPos;
+}
+`;
+
+const CGSS_OUTLINE_FRAG = /* glsl */`
+uniform sampler2D uOutlineTex;
+uniform float uHasOutlineTex;
+uniform vec4 uColor;
+uniform vec4 uCharaColor;
+uniform float uCutoff;
+uniform float uOutlineDarkness;
+
+varying vec2 vUv;
+
+void main() {
+  vec4 s = uHasOutlineTex > 0.5 ? texture2D(uOutlineTex, vUv) : vec4(1.0);
+  if (uCutoff > 0.001 && s.a < uCutoff) discard;
+  vec3 ink = s.rgb * uColor.rgb * (uCharaColor.rgb * uOutlineDarkness);
+  gl_FragColor = vec4(clamp(ink, 0.0, 1.0), 1.0);
+}
+`;
+
+// ============================================================================
+// 3. Three.js Scene & Renderer Setup
+// ============================================================================
+const viewport = document.getElementById('viewport');
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace; // CGSS renders in Gamma/sRGB natively
+renderer.setClearColor(0x12151c, 1);
+viewport.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(26, 1, 0.03, 100);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+
+// Subtle studio reference grid
+const grid = new THREE.GridHelper(4, 16, 0x263248, 0x1a2233);
+grid.position.y = -0.001;
+scene.add(grid);
+
+// Lights for Standard Phong mode comparison
+const ambLight = new THREE.AmbientLight(0xffffff, 0.55);
+const dirLight = new THREE.DirectionalLight(0xffffff, 1.15);
+scene.add(ambLight, dirLight);
+
+function resize() {
+  const w = Math.max(1, viewport.clientWidth);
+  const h = Math.max(1, viewport.clientHeight);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h, false);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ============================================================================
+// 4. App State
+// ============================================================================
+let catalog = [];
+let activeItem = null;
+let loadedRoot = null;
+let skeletonHelper = null;
+let cheekMeshes = [];
+let outlineMeshes = [];
+let cgssMaterials = [];
+let outlineMaterials = [];
+let phongBackups = new Map();
+let boneByName = new Map();
+let boneRest = new Map();
+let facialPresets = {};
+let activeFacePreset = 'normal';
+let luminousEntries = [];
+let loadedAudit = {};
+
+const texLoader = new THREE.TextureLoader();
+
+function loadRawTex(url) {
+  return new Promise(resolve => {
+    if (!url) return resolve(null);
+    texLoader.load(url, t => {
+      t.colorSpace = THREE.NoColorSpace; // keep exact raw gamma/linear bytes
+      t.wrapS = THREE.RepeatWrapping;
+      t.wrapT = THREE.RepeatWrapping;
+      resolve(t);
+    }, undefined, () => resolve(null));
+  });
+}
+
+function getKeyLightDir() {
+  const elev = Number(document.getElementById('rngElev').value) * Math.PI / 180;
+  const azim = Number(document.getElementById('rngAzim').value) * Math.PI / 180;
+  // Convert Unity Euler(elev, azim, 0) forward vector -> light direction (source pos) in right-handed space
+  // Unity Light dir (to light) = -(R_y(azim)*R_x(elev)*(0,0,1)) reflected X -> right-handed
+  const fx = Math.sin(azim) * Math.cos(elev);
+  const fy = -Math.sin(elev);
+  const fz = Math.cos(azim) * Math.cos(elev);
+  return new THREE.Vector3(fx, -fy, -fz).normalize();
+}
+
+function updateLightingAndUniforms() {
+  const intensity = Number(document.getElementById('rngIntensity').value);
+  const fov = Number(document.getElementById('rngFov').value);
+  const outMul = Number(document.getElementById('rngOutline').value);
+  const mode = document.getElementById('selRenderMode').value;
+  const showOutlines = document.getElementById('chkOutlines').checked && mode === 'cgss_rich';
+  const showWire = document.getElementById('chkWireframe').checked;
+  const showCheek = document.getElementById('chkCheek').checked;
+
+  document.getElementById('valIntensity').textContent = intensity.toFixed(2);
+  document.getElementById('valElev').textContent = document.getElementById('rngElev').value + '°';
+  document.getElementById('valAzim').textContent = document.getElementById('rngAzim').value + '°';
+  document.getElementById('valOutline').textContent = outMul.toFixed(2);
+  document.getElementById('valFov').textContent = fov + '°';
+
+  if (Math.abs(camera.fov - fov) > 0.01) {
+    camera.fov = fov;
+    camera.updateProjectionMatrix();
+  }
+
+  const ldir = getKeyLightDir();
+  dirLight.position.copy(ldir).multiplyScalar(5);
+  dirLight.intensity = intensity;
+
+  const debugIdx = {
+    cgss_rich: 0, diffuse: 1, ctrl_rgb: 2, ctrl_r: 3, ctrl_g: 4, ctrl_b: 5,
+    spec_tex: 6, surface_normal: 7, outline_normal: 8, vertex_color: 9
+  }[mode] ?? 0;
+
+  const useStandard = mode === 'standard_phong';
+  const enCtrl = document.getElementById('chkControlMap').checked ? 1 : 0;
+  const enSpec = document.getElementById('chkSpec').checked ? 1 : 0;
+  const enEnv = document.getElementById('chkEnv').checked ? 1 : 0;
+  const enRim = document.getElementById('chkRim').checked ? 1 : 0;
+  const enLum = document.getElementById('chkLuminous').checked ? 1 : 0;
+
+  if (loadedRoot) {
+    loadedRoot.traverse(o => {
+      if (!o.isMesh || o.userData.isOutlineClone) return;
+      if (o.userData.isCheek) {
+        o.visible = showCheek;
+        return;
+      }
+      if (useStandard && phongBackups.has(o)) {
+        o.material = phongBackups.get(o);
+      } else if (o.userData.cgssMaterials) {
+        o.material = o.userData.cgssMaterials;
+      }
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      mats.forEach(m => { if (m) m.wireframe = showWire; });
+    });
+  }
+
+  for (const m of cgssMaterials) {
+    m.uniforms.uLightDir.value.copy(ldir);
+    m.uniforms.uKeyIntensity.value = intensity;
+    m.uniforms.uEnableCtrl.value = enCtrl;
+    m.uniforms.uEnableSpec.value = enSpec;
+    m.uniforms.uEnableEnv.value = enEnv;
+    m.uniforms.uEnableRim.value = enRim;
+    m.uniforms.uEnableLum.value = enLum;
+    m.uniforms.uDebugMode.value = debugIdx;
+    m.wireframe = showWire;
+  }
+
+  for (const om of outlineMeshes) {
+    om.visible = showOutlines && !showWire;
+  }
+  for (const m of outlineMaterials) {
+    m.uniforms.uOutlineWidth.value = (m.userData.baseOutlineWidth ?? 1.0) * outMul;
+    m.uniforms.uCameraFov.value = fov;
+  }
+
+  if (skeletonHelper) {
+    skeletonHelper.visible = document.getElementById('chkSkeleton').checked;
+  }
+}
+
+// ============================================================================
+// 5. Model Loading (FBX & GLB) + Material Upgrade to CGSS Rich
+// ============================================================================
+function clearSceneModel() {
+  if (loadedRoot) { scene.remove(loadedRoot); loadedRoot = null; }
+  if (skeletonHelper) { scene.remove(skeletonHelper); skeletonHelper = null; }
+  cheekMeshes = [];
+  outlineMeshes = [];
+  cgssMaterials = [];
+  outlineMaterials = [];
+  phongBackups.clear();
+  boneByName.clear();
+  boneRest.clear();
+  facialPresets = {};
+  luminousEntries = [];
+}
+
+function makeStandardFallbackMat(orig, mainTex) {
+  const m = new THREE.MeshPhongMaterial({
+    name: orig?.name || 'phong',
+    map: mainTex || orig?.map || null,
+    shininess: 24,
+    specular: new THREE.Color(0x222222),
+    side: THREE.FrontSide,
+  });
+  return m;
+}
+
+function buildCgssMat(meta, texSet, isFbx) {
+  const tint = meta?.tint || [1, 1, 1, 1];
+  const chara = meta?.charaColor || [1, 1, 1, 1];
+  const specC = meta?.specColor || [1, 1, 1, 1];
+  const rimC = meta?.rimColor || [1, 1, 1, 1];
+  const rimCM = meta?.rimColorMulti || [1, 1, 1, 1];
+  const envC = meta?.globalEnvColor || [1, 1, 1, 1];
+  const flakeC = meta?.flakeCalcedColor || [1, 1, 1, 1];
+  const lumBase = meta?.lumBaseColor || [0, 0, 0, 1];
+  const lumChG = meta?.lumChGColor || [1, 1, 1, 1];
+
+  const mat = new THREE.ShaderMaterial({
+    name: meta?.name || 'cgss_rich',
+    vertexShader: CGSS_MAIN_VERT,
+    fragmentShader: CGSS_MAIN_FRAG,
+    vertexColors: true,
+    side: THREE.FrontSide,
+    uniforms: {
+      uMainTex: { value: texSet.main },
+      uControlMap: { value: texSet.ctrl },
+      uSpecTex: { value: texSet.spec },
+      uEnvTex: { value: texSet.env },
+      uHasMainTex: { value: texSet.main ? 1 : 0 },
+      uHasControlMap: { value: texSet.ctrl ? 1 : 0 },
+      uHasSpecTex: { value: texSet.spec ? 1 : 0 },
+      uHasEnvTex: { value: texSet.env ? 1 : 0 },
+
+      uIsRich: { value: (meta ? (meta.isRich ? 1 : 0) : 1) },
+      uColor: { value: new THREE.Vector4(tint[0], tint[1], tint[2], tint[3]) },
+      uCharaColor: { value: new THREE.Vector4(chara[0], chara[1], chara[2], chara[3]) },
+      uCutoff: { value: meta?.cutoff ?? 0 },
+
+      uDisableSpecular: { value: meta?.disableSpecular ? 1 : 0 },
+      uSpecColor: { value: new THREE.Vector3(specC[0], specC[1], specC[2]) },
+      uSpecPower: { value: meta?.specPower ?? 32 },
+      uSpecRate: { value: meta?.specRate ?? 1 },
+
+      uRimNormalAdjust: { value: meta?.rimNormalAdjust ?? 0 },
+      uRimPower: { value: meta?.rimPower ?? 3 },
+      uRimRate: { value: meta?.rimRate ?? 1 },
+      uRimColor: { value: new THREE.Vector3(rimC[0], rimC[1], rimC[2]) },
+      uRimColorMulti: { value: new THREE.Vector3(rimCM[0], rimCM[1], rimCM[2]) },
+      uRimShadow: { value: meta?.rimShadow ?? 0 },
+      uRimSpecRate: { value: meta?.rimSpecRate ?? 0 },
+      uDefaultRimMask: { value: meta?.defaultRimMask ?? 0 },
+
+      uEnvRate: { value: meta?.envRate ?? 0.5 },
+      uEnvBias: { value: meta?.envBias ?? 1.5 },
+      uGlobalEnvColor: { value: new THREE.Vector3(envC[0], envC[1], envC[2]) },
+
+      uIsFlake: { value: meta?.isFlake ? 1 : 0 },
+      uFlakeDecrease: { value: meta?.flakeDecrease ?? 0.2 },
+      uFlakePower: { value: meta?.flakePower ?? 2.0 },
+      uFlakeCalcedColor: { value: new THREE.Vector3(flakeC[0], flakeC[1], flakeC[2]) },
+
+      uIsLuminous: { value: meta?.isLuminous ? 1 : 0 },
+      uLumBaseColor: { value: new THREE.Vector3(lumBase[0], lumBase[1], lumBase[2]) },
+      uLumChGColor: { value: new THREE.Vector3(lumChG[0], lumChG[1], lumChG[2]) },
+      uLumRange: { value: meta?.lumRange ?? 0.5 },
+      uLumHighLight: { value: meta?.lumHighLight ?? 0.0 },
+      uLumScrPos: { value: meta?.lumScrPos ?? 0.0 },
+      uLumScrollAxis: { value: meta?.lumScrollAxis ?? 0.0 },
+
+      uLightDir: { value: getKeyLightDir() },
+      uKeyIntensity: { value: 1.15 },
+      uEnableCtrl: { value: 1 },
+      uEnableSpec: { value: 1 },
+      uEnableEnv: { value: 1 },
+      uEnableRim: { value: 1 },
+      uEnableLum: { value: 1 },
+      uColorWasSrgbConverted: { value: isFbx ? 1 : 0 },
+      uDebugMode: { value: 0 },
+    },
+  });
+
+  if (meta?.isLuminous) {
+    luminousEntries.push({
+      mat,
+      spd: meta.lumScrSpd ?? 0.35,
+      rev: !!meta.lumScrRev,
+      curve: meta.lumCurve || [[0, 0, 0, 0], [1, 1, 0, 0]],
+      t: 0,
+    });
+  }
+  cgssMaterials.push(mat);
+  return mat;
+}
+
+function buildOutlineMat(meta, texSet, isFbx) {
+  const ow = meta?.outlineWidth ?? 1.0;
+  const tint = meta?.tint || [1, 1, 1, 1];
+  const chara = meta?.charaColor || [1, 1, 1, 1];
+  const tex = texSet.outline || texSet.main;
+  const mat = new THREE.ShaderMaterial({
+    name: (meta?.name || 'cgss') + '_outline',
+    vertexShader: CGSS_OUTLINE_VERT,
+    fragmentShader: CGSS_OUTLINE_FRAG,
+    vertexColors: true,
+    side: THREE.BackSide,
+    depthWrite: true,
+    uniforms: {
+      uOutlineTex: { value: tex },
+      uHasOutlineTex: { value: tex ? 1 : 0 },
+      uColor: { value: new THREE.Vector4(tint[0], tint[1], tint[2], tint[3]) },
+      uCharaColor: { value: new THREE.Vector4(chara[0], chara[1], chara[2], chara[3]) },
+      uCutoff: { value: meta?.cutoff ?? 0 },
+      uOutlineWidth: { value: ow },
+      uOutlineDarkness: { value: meta?.outlineDarkness ?? 0.65 },
+      uOutlineZOffset: { value: meta?.outlineZOffset ?? 0.0015 },
+      uCameraFov: { value: 26 },
+      uColorWasSrgbConverted: { value: isFbx ? 1 : 0 },
+    },
+  });
+  mat.userData.baseOutlineWidth = ow;
+  outlineMaterials.push(mat);
+  return mat;
+}
+
+function matchMaterialMeta(matName, sidecarMats) {
+  if (!sidecarMats || !sidecarMats.length) return null;
+  const exact = sidecarMats.find(m => m.name === matName);
+  if (exact) return exact;
+  return sidecarMats.find(m => matName && (matName.includes(m.name) || m.name.includes(matName))) || null;
+}
+
+async function finalizeLoadedModel(root, format, sidecar, baseUrl, fbxOutlineMap, localFilesMap) {
+  clearSceneModel();
+  loadedRoot = root;
+
+  // Normalize Three.js FBXLoader cm-scale (100x) if FBX UnitScaleFactor scaled root
+  const boxPre = new THREE.Box3().setFromObject(root);
+  const hPre = boxPre.max.y - boxPre.min.y;
+  if (hPre > 10.0) {
+    root.scale.multiplyScalar(0.01);
+    root.updateMatrixWorld(true);
+  }
+
+  const isFbx = format === 'fbx';
+  const sidecarMats = sidecar?.materials || [];
+  facialPresets = sidecar?.facialPresets || {};
+
+  // Cache textures by filename (either from server baseUrl or dropped File blob URLs)
+  const texCache = new Map();
+  async function getNamedTex(fileName, fallbackThreeTex) {
+    if (fileName) {
+      if (texCache.has(fileName)) return texCache.get(fileName);
+      let url = null;
+      if (localFilesMap && localFilesMap.has(fileName.toLowerCase())) {
+        url = localFilesMap.get(fileName.toLowerCase());
+      } else if (baseUrl) {
+        url = baseUrl + encodeURIComponent(fileName);
+      }
+      const loaded = await loadRawTex(url);
+      if (loaded) {
+        if (!isFbx) loaded.flipY = false; // glTF UVs are top-down (flipY=false); FBX UVs are Unity bottom-up (flipY=true)
+        texCache.set(fileName, loaded);
+        return loaded;
+      }
+    }
+    if (fallbackThreeTex) {
+      fallbackThreeTex.colorSpace = THREE.NoColorSpace;
+      fallbackThreeTex.needsUpdate = true;
+      return fallbackThreeTex;
+    }
+    return null;
+  }
+
+  // Index bones & rest transforms
+  root.traverse(obj => {
+    if (obj.isBone) {
+      boneByName.set(obj.name, obj);
+      boneRest.set(obj.name, {
+        pos: obj.position.clone(),
+        rot: obj.quaternion.clone(),
+      });
+    }
+  });
+
+  // Collect meshes first (so we don't mutate scene while traversing)
+  const meshes = [];
+  root.traverse(obj => { if (obj.isMesh) meshes.push(obj); });
+
+  let totalVerts = 0, totalTris = 0;
+  let ctrlCount = 0, specCount = 0, envCount = 0, outlineGeoCount = 0, vcolGeoCount = 0;
+  let hasFlake = false, hasLum = false, hasCheek = false;
+
+  for (const mesh of meshes) {
+    const geom = mesh.geometry;
+    const posAttr = geom.attributes.position;
+    if (!posAttr) continue;
+    totalVerts += posAttr.count;
+    totalTris += geom.index ? (geom.index.count / 3) : (posAttr.count / 3);
+
+    if (geom.attributes.color) vcolGeoCount++;
+
+    // Attach CGSS aOutlineNormal attribute from FBX LayerElementTangent or glTF _CGSS_OUTLINE_NORMAL
+    let outArr = null;
+    if (isFbx && fbxOutlineMap && fbxOutlineMap.has(mesh.name)) {
+      const cand = fbxOutlineMap.get(mesh.name);
+      if (cand && cand.length === posAttr.count * 3) outArr = cand;
+    } else if (geom.attributes._cgss_outline_normal) {
+      outArr = geom.attributes._cgss_outline_normal.array;
+    }
+    if (outArr) {
+      geom.setAttribute('aOutlineNormal', new THREE.BufferAttribute(new Float32Array(outArr), 3));
+      outlineGeoCount++;
+    } else if (geom.attributes.normal) {
+      geom.setAttribute('aOutlineNormal', new THREE.BufferAttribute(new Float32Array(geom.attributes.normal.array), 3));
+    }
+
+    const isCheek = mesh.name.toLowerCase().includes('cheek') || !!mesh.userData?.cgssCheek;
+    mesh.userData.isCheek = isCheek;
+    if (isCheek) hasCheek = true;
+
+    const origMats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    const newCgssMats = [];
+    const newPhongMats = [];
+    const newOutMats = [];
+    let anyOutlineEnabled = false;
+
+    for (const orig of origMats) {
+      const meta = matchMaterialMeta(orig?.name, sidecarMats) || orig?.userData?.cgss || null;
+      const texMain = await getNamedTex(meta?.mainTex, orig?.map);
+      const texCtrl = await getNamedTex(meta?.controlMap, orig?.aoMap);
+      const texSpec = await getNamedTex(meta?.specTex, orig?.specularMap);
+      const texEnv  = await getNamedTex(meta?.envTex, orig?.envMap);
+      const texOut  = await getNamedTex(meta?.outlineTex, orig?.emissiveMap);
+
+      if (texCtrl) ctrlCount++;
+      if (texSpec) specCount++;
+      if (texEnv) envCount++;
+      if (meta?.isFlake) hasFlake = true;
+      if (meta?.isLuminous) hasLum = true;
+
+      if (isCheek || meta?.isCheek) {
+        const cheekMat = new THREE.MeshBasicMaterial({
+          name: orig?.name || 'cheek',
+          map: texMain,
+          transparent: true,
+          opacity: 1.0,
+          depthWrite: false,
+          side: THREE.FrontSide,
+        });
+        newCgssMats.push(cheekMat);
+        newPhongMats.push(cheekMat);
+      } else {
+        const texSet = { main: texMain, ctrl: texCtrl, spec: texSpec, env: texEnv, outline: texOut };
+        newCgssMats.push(buildCgssMat(meta, texSet, isFbx));
+        newPhongMats.push(makeStandardFallbackMat(orig, texMain));
+        const ow = meta ? (meta.outlineWidth ?? 1.0) : 1.0;
+        if (ow > 0.001) anyOutlineEnabled = true;
+        newOutMats.push(buildOutlineMat(meta, texSet, isFbx));
+      }
+    }
+
+    const finalCgss = newCgssMats.length === 1 ? newCgssMats[0] : newCgssMats;
+    const finalPhong = newPhongMats.length === 1 ? newPhongMats[0] : newPhongMats;
+    mesh.userData.cgssMaterials = finalCgss;
+    phongBackups.set(mesh, finalPhong);
+    mesh.material = finalCgss;
+    mesh.frustumCulled = false;
+
+    if (isCheek) {
+      cheekMeshes.push(mesh);
+      mesh.visible = document.getElementById('chkCheek').checked;
+    } else if (anyOutlineEnabled) {
+      // Clone a paired SkinnedMesh sharing the EXACT same Skeleton & Geometry for CGSS CHARA_OUTLINE!
+      const outMat = newOutMats.length === 1 ? newOutMats[0] : newOutMats;
+      const outMesh = mesh.isSkinnedMesh
+        ? new THREE.SkinnedMesh(geom, outMat)
+        : new THREE.Mesh(geom, outMat);
+      outMesh.name = mesh.name + '_Outline';
+      outMesh.userData.isOutlineClone = true;
+      outMesh.position.copy(mesh.position);
+      outMesh.quaternion.copy(mesh.quaternion);
+      outMesh.scale.copy(mesh.scale);
+      outMesh.frustumCulled = false;
+      if (mesh.isSkinnedMesh) {
+        outMesh.bind(mesh.skeleton, mesh.bindMatrix);
+      }
+      (mesh.parent || root).add(outMesh);
+      outlineMeshes.push(outMesh);
+    }
+  }
+
+  scene.add(root);
+
+  // Skeleton helper
+  skeletonHelper = new THREE.SkeletonHelper(root);
+  skeletonHelper.visible = document.getElementById('chkSkeleton').checked;
+  scene.add(skeletonHelper);
+
+  // Measure bounds & match CGSSViewer front camera framing
+  const box = new THREE.Box3().setFromObject(root);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  loadedAudit = {
+    format: format.toUpperCase(),
+    meshes: meshes.length,
+    vertices: totalVerts,
+    triangles: Math.round(totalTris),
+    bones: boneByName.size,
+    heightM: size.y.toFixed(4) + ' m',
+    controlMaps: ctrlCount,
+    specMaps: specCount,
+    envMaps: envCount,
+    outlineNormals: `${outlineGeoCount}/${meshes.length}`,
+    vertexColors: `${vcolGeoCount}/${meshes.length}`,
+    cheekMesh: hasCheek ? 'Yes (toggleable)' : 'No',
+    specialShaders: [hasFlake ? 'Flake' : null, hasLum ? 'Luminous' : null].filter(Boolean).join(' + ') || 'Rich',
+    facePresets: Object.keys(facialPresets).length,
+  };
+
+  renderAudit();
+  renderFacePresets();
+  resetBonePoser();
+  matchInGameCamera(center, size);
+  updateLightingAndUniforms();
+
+  document.getElementById('liveBadge').textContent =
+    `${activeItem?.name || 'Dropped Model'} (${format.toUpperCase()}) · ${boneByName.size} bones · ${ctrlCount} lightmaps`;
+  document.getElementById('statusText').textContent =
+    `Loaded ${activeItem?.id || 'local model'} — ${totalVerts.toLocaleString()} verts, ${boneByName.size} bones, ${ctrlCount} lightmaps, ${Object.keys(facialPresets).length} facial presets`;
+}
+
+function matchInGameCamera(center, size) {
+  const c = center || new THREE.Vector3(0, 0.85, 0);
+  const h = size ? size.y : 1.65;
+  const fovRad = 26 * Math.PI / 180;
+  // Fit full body head-to-toe cleanly with ~18% vertical margin at FOV 26 deg
+  const dist = Math.max(4.1, (h * 0.59) / Math.tan(fovRad * 0.5));
+  const pitch = 6 * Math.PI / 180;
+  controls.target.set(0, c.y, 0);
+  camera.position.set(0, c.y + Math.sin(pitch) * dist, Math.cos(pitch) * dist);
+  camera.fov = 26;
+  document.getElementById('rngFov').value = '26';
+  camera.updateProjectionMatrix();
+  controls.update();
+}
+
+async function loadCatalogItem(item) {
+  activeItem = item;
+  renderModelList();
+  document.getElementById('statusText').textContent = `Loading ${item.id}...`;
+
+  // Reference screenshot
+  const refImg = document.getElementById('refImg');
+  if (item.refImageUrl) {
+    refImg.src = item.refImageUrl + '?t=' + Date.now();
+    document.getElementById('btnCompare').disabled = false;
+  } else {
+    refImg.removeAttribute('src');
+    document.getElementById('refPane').classList.remove('show');
+    document.getElementById('btnCompare').classList.remove('active');
+    resize();
+  }
+
+  let sidecar = null;
+  if (item.sidecarUrl) {
+    try {
+      const r = await fetch(item.sidecarUrl);
+      if (r.ok) sidecar = await r.json();
+    } catch {}
+  }
+
+  try {
+    if (item.format === 'fbx') {
+      const resp = await fetch(item.modelUrl);
+      const buf = await resp.arrayBuffer();
+      const outlineMap = extractFbxOutlineNormals(buf);
+      const loader = new FBXLoader();
+      loader.setResourcePath(item.baseUrl);
+      const obj = loader.parse(buf, item.baseUrl);
+      await finalizeLoadedModel(obj, 'fbx', sidecar, item.baseUrl, outlineMap, null);
+    } else {
+      const loader = new GLTFLoader();
+      const gltf = await loader.loadAsync(item.modelUrl);
+      if (!sidecar && gltf.parser?.json?.asset?.extras?.cgss) {
+        sidecar = gltf.parser.json.asset.extras.cgss;
+      }
+      await finalizeLoadedModel(gltf.scene, item.format, sidecar, item.baseUrl, null, null);
+    }
+  } catch (err) {
+    console.error(err);
+    document.getElementById('statusText').textContent = `Failed loading ${item.id}: ${err.message}`;
+  }
+}
+
+// ============================================================================
+// 6. Facial Expression Presets & Bone Poser
+// ============================================================================
+function applyFacialPreset(name) {
+  activeFacePreset = name;
+  // Reset all bones that participate in any preset back to rest first
+  for (const [, b] of boneByName) {
+    const rest = boneRest.get(b.name);
+    if (rest) {
+      b.position.copy(rest.pos);
+      b.quaternion.copy(rest.rot);
+    }
+  }
+  const preset = facialPresets[name];
+  if (preset) {
+    for (const [bName, trs] of Object.entries(preset)) {
+      const bone = boneByName.get(bName);
+      if (!bone) continue;
+      if (trs.pos) bone.position.set(trs.pos[0], trs.pos[1], trs.pos[2]);
+      if (trs.rot) bone.quaternion.set(trs.rot[0], trs.rot[1], trs.rot[2], trs.rot[3]);
+    }
+  }
+  applyManualBoneOffsets();
+  renderFacePresets();
+}
+
+const BONE_SLIDERS = [
+  ['boneHeadY', 'valHeadY', 'Head', 'y'],
+  ['boneHeadX', 'valHeadX', 'Head', 'x'],
+  ['boneNeckY', 'valNeckY', 'Neck', 'y'],
+  ['boneChestY', 'valChestY', 'Chest', 'y'],
+  ['boneArmL', 'valArmL', 'Shoulder_L', 'z'],
+  ['boneArmR', 'valArmR', 'Shoulder_R', 'z'],
+];
+
+function applyManualBoneOffsets() {
+  // Re-apply base rest/preset for posed bones before adding slider Euler delta
+  const touched = new Set(BONE_SLIDERS.map(s => s[2]));
+  const preset = facialPresets[activeFacePreset] || {};
+  for (const bName of touched) {
+    const bone = boneByName.get(bName);
+    const rest = boneRest.get(bName);
+    if (!bone || !rest) continue;
+    if (preset[bName]?.rot) {
+      const r = preset[bName].rot;
+      bone.quaternion.set(r[0], r[1], r[2], r[3]);
+    } else {
+      bone.quaternion.copy(rest.rot);
+    }
+  }
+
+  for (const [id, valId, bName, axis] of BONE_SLIDERS) {
+    const deg = Number(document.getElementById(id).value);
+    document.getElementById(valId).textContent = deg + '°';
+    const bone = boneByName.get(bName);
+    if (!bone || Math.abs(deg) < 0.01) continue;
+    const e = new THREE.Euler(
+      axis === 'x' ? deg * Math.PI / 180 : 0,
+      axis === 'y' ? deg * Math.PI / 180 : 0,
+      axis === 'z' ? deg * Math.PI / 180 : 0,
+      'XYZ'
+    );
+    bone.quaternion.multiply(new THREE.Quaternion().setFromEuler(e));
+  }
+}
+
+function resetBonePoser() {
+  for (const [id, valId] of BONE_SLIDERS) {
+    document.getElementById(id).value = '0';
+    document.getElementById(valId).textContent = '0°';
+  }
+  activeFacePreset = 'normal';
+  applyFacialPreset('normal');
+}
+
+// ============================================================================
+// 7. UI Rendering & Controls
+// ============================================================================
+function renderModelList() {
+  const el = document.getElementById('modelList');
+  el.innerHTML = '';
+  for (const item of catalog) {
+    const d = document.createElement('div');
+    d.className = 'modelItem' + (activeItem?.id === item.id ? ' active' : '');
+    const mb = (item.sizeBytes / 1048576).toFixed(2) + ' MB';
+    d.innerHTML = `
+      <div class="mName"><span>${item.folder} / ${item.name}</span><span class="tag ${item.format}">${item.format.toUpperCase()}</span></div>
+      <div class="mMeta">${mb} · ${item.textures.length} PNGs ${item.sidecarUrl ? '· CGSS meta' : ''} ${item.refImageUrl ? '· In-game ref' : ''}</div>
+    `;
+    d.onclick = () => loadCatalogItem(item);
+    el.appendChild(d);
+  }
+}
+
+function renderFacePresets() {
+  const el = document.getElementById('facePresets');
+  el.innerHTML = '';
+  const names = Object.keys(facialPresets);
+  if (!names.length) {
+    el.innerHTML = '<span style="color:var(--dim);font-size:11px;grid-column:1/-1;">No facial presets in sidecar</span>';
+    return;
+  }
+  for (const nm of names) {
+    const btn = document.createElement('button');
+    btn.textContent = nm;
+    if (nm === activeFacePreset) btn.classList.add('active');
+    btn.onclick = () => applyFacialPreset(nm);
+    el.appendChild(btn);
+  }
+}
+
+function renderAudit() {
+  const el = document.getElementById('auditBox');
+  const rows = [
+    ['Format', loadedAudit.format, 'ok'],
+    ['Mesh Parts', loadedAudit.meshes, ''],
+    ['Vertices / Tris', `${(loadedAudit.vertices||0).toLocaleString()} / ${(loadedAudit.triangles||0).toLocaleString()}`, ''],
+    ['Skeleton Bones', loadedAudit.bones, loadedAudit.bones > 100 ? 'ok' : 'warn'],
+    ['Height', loadedAudit.heightM, ''],
+    ['Lightmaps (Control)', loadedAudit.controlMaps, loadedAudit.controlMaps > 0 ? 'ok' : 'warn'],
+    ['Specular Maps', loadedAudit.specMaps, loadedAudit.specMaps > 0 ? 'ok' : 'warn'],
+    ['Env Matcap Maps', loadedAudit.envMaps, loadedAudit.envMaps > 0 ? 'ok' : 'warn'],
+    ['Outline Normals', loadedAudit.outlineNormals, 'ok'],
+    ['Vertex Colors', loadedAudit.vertexColors, 'ok'],
+    ['Cheek Blush Mesh', loadedAudit.cheekMesh, 'ok'],
+    ['Shader Features', loadedAudit.specialShaders, 'ok'],
+    ['Facial Presets', loadedAudit.facePresets, loadedAudit.facePresets > 0 ? 'ok' : 'warn'],
+  ];
+  el.innerHTML = rows.map(([k, v, cls]) =>
+    `<div class="auditRow"><span class="k">${k}</span><span class="v ${cls}">${v ?? '-'}</span></div>`
+  ).join('');
+}
+
+// Wire controls
+for (const id of ['selRenderMode', 'chkOutlines', 'chkControlMap', 'chkSpec', 'chkEnv', 'chkRim', 'chkLuminous', 'chkCheek', 'chkSkeleton', 'chkWireframe', 'rngIntensity', 'rngElev', 'rngAzim', 'rngOutline', 'rngFov']) {
+  document.getElementById(id).addEventListener('input', updateLightingAndUniforms);
+  document.getElementById(id).addEventListener('change', updateLightingAndUniforms);
+}
+for (const [id] of BONE_SLIDERS) {
+  document.getElementById(id).addEventListener('input', applyManualBoneOffsets);
+}
+document.getElementById('btnResetPose').onclick = resetBonePoser;
+document.getElementById('btnMatchCam').onclick = () => {
+  if (!loadedRoot) return;
+  const b = new THREE.Box3().setFromObject(loadedRoot);
+  matchInGameCamera(b.getCenter(new THREE.Vector3()), b.getSize(new THREE.Vector3()));
+};
+document.getElementById('btnResetCam').onclick = () => document.getElementById('btnMatchCam').click();
+document.getElementById('btnCompare').onclick = () => {
+  const pane = document.getElementById('refPane');
+  const on = pane.classList.toggle('show');
+  document.getElementById('btnCompare').classList.toggle('active', on);
+  resize();
+};
+document.getElementById('btnHidePanels').onclick = () => {
+  const app = document.getElementById('app');
+  const hide = app.classList.toggle('hide-panels');
+  document.getElementById('btnHidePanels').textContent = hide ? 'Show UI' : 'Hide UI';
+  resize();
+};
+
+// Drag & Drop support for local FBX/GLB + PNG + .cgss.json
+const dropOv = document.getElementById('dropOverlay');
+window.addEventListener('dragover', e => { e.preventDefault(); dropOv.classList.add('show'); });
+window.addEventListener('dragleave', e => { if (!e.relatedTarget) dropOv.classList.remove('show'); });
+window.addEventListener('drop', async e => {
+  e.preventDefault();
+  dropOv.classList.remove('show');
+  const files = [...(e.dataTransfer.files || [])];
+  if (!files.length) return;
+  const localMap = new Map();
+  let modelFile = null, sidecarFile = null;
+  for (const f of files) {
+    const low = f.name.toLowerCase();
+    if (low.endsWith('.fbx') || low.endsWith('.glb') || low.endsWith('.gltf')) modelFile = f;
+    else if (low.endsWith('.cgss.json')) sidecarFile = f;
+    else if (low.endsWith('.png')) localMap.set(low, URL.createObjectURL(f));
+  }
+  if (!modelFile) return;
+  activeItem = { id: modelFile.name, name: modelFile.name, format: modelFile.name.split('.').pop().toLowerCase() };
+  let sidecar = null;
+  if (sidecarFile) { try { sidecar = JSON.parse(await sidecarFile.text()); } catch {} }
+  const buf = await modelFile.arrayBuffer();
+  if (activeItem.format === 'fbx') {
+    const outlineMap = extractFbxOutlineNormals(buf);
+    const mgr = new THREE.LoadingManager();
+    mgr.setURLModifier(u => {
+      const fn = u.split('/').pop().toLowerCase();
+      return localMap.get(fn) || u;
+    });
+    const obj = new FBXLoader(mgr).parse(buf, '');
+    await finalizeLoadedModel(obj, 'fbx', sidecar, '', outlineMap, localMap);
+  } else {
+    const gltf = await new GLTFLoader().parseAsync(buf, '');
+    await finalizeLoadedModel(gltf.scene, activeItem.format, sidecar, '', null, localMap);
+  }
+});
+
+// ============================================================================
+// 8. Animation Loop (including live CharaTexLuminous scanline animation!)
+// ============================================================================
+const clock = new THREE.Clock();
+function evalLumCurve(pts, t) {
+  if (!pts || pts.length < 2) return t;
+  if (t <= pts[0][0]) return pts[0][1];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i], b = pts[i + 1];
+    if (t <= b[0]) {
+      const span = Math.max(1e-5, b[0] - a[0]);
+      const u = (t - a[0]) / span;
+      return a[1] + (b[1] - a[1]) * (u * u * (3 - 2 * u));
+    }
+  }
+  return pts[pts.length - 1][1];
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.1);
+  for (const le of luminousEntries) {
+    const minT = le.curve[0]?.[0] ?? 0;
+    const maxT = le.curve[le.curve.length - 1]?.[0] ?? 1;
+    const span = maxT - minT;
+    if (span > 1e-4 && Math.abs(le.spd) > 1e-5) {
+      le.t += (le.rev ? -1 : 1) * dt * le.spd;
+      if (le.t > maxT) le.t = minT;
+      if (le.t < minT) le.t = maxT;
+    }
+    le.mat.uniforms.uLumScrPos.value = evalLumCurve(le.curve, le.t);
+  }
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+
+// ============================================================================
+// 9. Bootstrap Catalog & Auto-Load First FBX (or ?model=... query param)
+// ============================================================================
+(async function init() {
+  try {
+    const resp = await fetch('/api/exports');
+    const data = await resp.json();
+    catalog = data.exports || [];
+    renderModelList();
+    const params = new URLSearchParams(window.location.search);
+    const want = params.get('model');
+    const pick = (want && catalog.find(x => x.id === want || x.id.includes(want)))
+      || catalog.find(x => x.format === 'fbx')
+      || catalog[0];
+    if (pick) await loadCatalogItem(pick);
+    else document.getElementById('statusText').textContent = 'No exports found in work/export_viewer/ — drag & drop a .fbx or .glb file';
+
+    // Support URL flags for deterministic side-by-side verification screenshots
+    if (params.get('compare') === '1' && pick?.refImageUrl) {
+      document.getElementById('btnCompare').click();
+    }
+    if (params.get('mode')) {
+      document.getElementById('selRenderMode').value = params.get('mode');
+      updateLightingAndUniforms();
+    }
+    if (params.get('face')) {
+      applyFacialPreset(params.get('face'));
+    }
+    if (params.get('cheek') === '1') {
+      document.getElementById('chkCheek').checked = true;
+      updateLightingAndUniforms();
+    }
+  } catch (err) {
+    document.getElementById('statusText').textContent = 'API error: ' + err.message;
+  }
+})();
+</script>
+</body>
+</html>

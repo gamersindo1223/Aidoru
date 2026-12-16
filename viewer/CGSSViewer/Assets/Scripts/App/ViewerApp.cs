@@ -380,7 +380,7 @@ namespace CGSSViewer.App
             if (!string.IsNullOrEmpty(_exportGlbDir) && _builder?.Root != null)
             {
                 didExport = true;
-                if (ModelExporter.ExportGlb(_builder.Root, _exportGlbDir, _builder.CharaId ?? "model", out string p, out string err))
+                if (ModelExporter.ExportGlb(_builder.Root, _exportGlbDir, _builder.CharaId ?? "model", out string p, out string err, _builder.Face))
                     Debug.Log($"[export] glb -> {p}");
                 else
                     Debug.LogError($"[export] glb failed: {err}");
@@ -388,7 +388,7 @@ namespace CGSSViewer.App
             if (!string.IsNullOrEmpty(_exportGltfDir) && _builder?.Root != null)
             {
                 didExport = true;
-                if (ModelExporter.ExportGltf(_builder.Root, _exportGltfDir, _builder.CharaId ?? "model", out string p, out string err))
+                if (ModelExporter.ExportGltf(_builder.Root, _exportGltfDir, _builder.CharaId ?? "model", out string p, out string err, _builder.Face))
                     Debug.Log($"[export] gltf -> {p}");
                 else
                     Debug.LogError($"[export] gltf failed: {err}");
@@ -396,7 +396,7 @@ namespace CGSSViewer.App
             if (!string.IsNullOrEmpty(_exportFbxDir) && _builder?.Root != null)
             {
                 didExport = true;
-                if (ModelExporter.ExportFbxAscii(_builder.Root, _exportFbxDir, _builder.CharaId ?? "model", out string p, out string err))
+                if (ModelExporter.ExportFbxAscii(_builder.Root, _exportFbxDir, _builder.CharaId ?? "model", out string p, out string err, _builder.Face))
                     Debug.Log($"[export] fbx -> {p}");
                 else
                     Debug.LogError($"[export] fbx failed: {err}");
@@ -3544,13 +3544,13 @@ namespace CGSSViewer.App
             switch ((format ?? "glb").ToLowerInvariant())
             {
                 case "glb":
-                    ok = ModelExporter.ExportGlb(_builder.Root, dir, stem, out path, out err);
+                    ok = ModelExporter.ExportGlb(_builder.Root, dir, stem, out path, out err, _builder.Face);
                     break;
                 case "gltf":
-                    ok = ModelExporter.ExportGltf(_builder.Root, dir, stem, out path, out err);
+                    ok = ModelExporter.ExportGltf(_builder.Root, dir, stem, out path, out err, _builder.Face);
                     break;
                 case "fbx":
-                    ok = ModelExporter.ExportFbxAscii(_builder.Root, dir, stem, out path, out err);
+                    ok = ModelExporter.ExportFbxAscii(_builder.Root, dir, stem, out path, out err, _builder.Face);
                     break;
                 case "obj":
                     ok = ModelExporter.ExportObj(_builder.Root, dir, stem, out path, out err);

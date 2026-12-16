@@ -15,6 +15,7 @@ namespace CGSSViewer.App
         sealed class Entry
         {
             public Material Material;
+            public CuttTimeline.StageMatInfo Info;
             public AnimationCurve Curve;
             public float MinTime;
             public float MaxTime;
@@ -24,6 +25,23 @@ namespace CGSSViewer.App
         }
 
         readonly List<Entry> _entries = new List<Entry>();
+
+        public bool TryGetInfo(Material mat, out CuttTimeline.StageMatInfo info)
+        {
+            if (mat != null)
+            {
+                for (int i = 0; i < _entries.Count; i++)
+                {
+                    if (_entries[i].Material == mat)
+                    {
+                        info = _entries[i].Info;
+                        return true;
+                    }
+                }
+            }
+            info = default;
+            return false;
+        }
 
         public void AddMaterial(Material mat, CuttTimeline.StageMatInfo info)
         {
@@ -39,6 +57,7 @@ namespace CGSSViewer.App
             var entry = new Entry
             {
                 Material = mat,
+                Info = info,
                 Curve = curve,
                 MinTime = minT,
                 MaxTime = maxT,

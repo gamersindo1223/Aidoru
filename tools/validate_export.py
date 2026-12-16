@@ -724,10 +724,21 @@ def validate_fbx_binary(path: Path, raw: bytes) -> ValidationReport:
                 break
 
     mat_to_img: Dict[int, Image.Image] = {}
+    control_map_links = 0
+    spec_map_links = 0
+    env_map_links = 0
     all_mat_ids = {int(m.props[0]) for m in objs_node.find_all("Material")}
     for src, dst, prop in op_links:
-        if prop == "DiffuseColor" and src in tex_to_img:
+        if src not in tex_to_img:
+            continue
+        if prop == "DiffuseColor":
             mat_to_img[dst] = tex_to_img[src]
+        elif prop == "Maya|TEX_ao_map":
+            control_map_links += 1
+        elif prop == "SpecularColor":
+            spec_map_links += 1
+        elif prop == "ReflectionColor":
+            env_map_links += 1
 
     # 2. Validate LimbNode Skeleton & compute world matrices from Lcl TRS
     bone_models: Dict[int, Tuple[str, np.ndarray]] = {}
@@ -844,6 +855,8 @@ def validate_fbx_binary(path: Path, raw: bytes) -> ValidationReport:
     total_verts = 0
     total_tris = 0
     total_clusters_used = 0
+    vertex_color_geos = 0
+    outline_normal_geos = 0
     all_pts: List[np.ndarray] = []
     part_boxes: Dict[str, Tuple[List[float], List[float]]] = {}
     head_pose_max_disp = 0.0
@@ -854,11 +867,17 @@ def validate_fbx_binary(path: Path, raw: bytes) -> ValidationReport:
         v_node = geo.child("Vertices")
         p_node = geo.child("PolygonVertexIndex")
         ln_node = geo.child("LayerElementNormal")
+        lt_node = geo.child("LayerElementTangent")
+        lc_node = geo.child("LayerElementColor")
         luv_node = geo.child("LayerElementUV")
         lm_node = geo.child("LayerElementMaterial")
         if v_node is None or p_node is None or ln_node is None or luv_node is None or lm_node is None:
             rep.fail(f"FBX Geometry '{gname}' missing required vertex/normal/UV/material nodes")
             continue
+        if lt_node is not None and lt_node.child("Tangents") is not None:
+            outline_normal_geos += 1
+        if lc_node is not None and lc_node.child("Colors") is not None:
+            vertex_color_geos += 1
 
         verts = np.asarray(v_node.props[0], dtype=np.float32).reshape((-1, 3))
         p_idx = np.asarray(p_node.props[0], dtype=np.int32)
@@ -998,6 +1017,15 @@ def validate_fbx_binary(path: Path, raw: bytes) -> ValidationReport:
     if height < 0.5 or height > 2.5:
         rep.fail(f"FBX suspicious character height {height:.3f}m")
 
+    sidecar_path = path.with_suffix(".cgss.json")
+    sidecar_presets = 0
+    if sidecar_path.is_file():
+        try:
+            sc = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            sidecar_presets = len(sc.get("facialPresets", {}))
+        except Exception as exc:
+            rep.warn(f"sidecar {sidecar_path.name} invalid JSON: {exc}")
+
     rep.stats = {
         "file_bytes": len(raw),
         "fbx_format": "binary_7400",
@@ -1007,6 +1035,12 @@ def validate_fbx_binary(path: Path, raw: bytes) -> ValidationReport:
         "clusters": total_clusters_used,
         "materials": len(all_mat_ids),
         "textures": len(videos),
+        "control_maps": control_map_links,
+        "spec_maps": spec_map_links,
+        "env_maps": env_map_links,
+        "outline_normal_geos": outline_normal_geos,
+        "vertex_color_geos": vertex_color_geos,
+        "facial_presets": sidecar_presets,
         "vertices": total_verts,
         "triangles": total_tris,
         "head_pose_disp_m": round(head_pose_max_disp, 4),

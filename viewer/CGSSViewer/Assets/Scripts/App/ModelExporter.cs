@@ -41,18 +41,18 @@ namespace CGSSViewer.App
         // Public Entry Points
         // ====================================================================
 
-        public static bool ExportGlb(GameObject root, string outDir, string stem, out string outPath, out string error)
-            => ExportGltfInternal(root, outDir, stem, binaryGlb: true, out outPath, out error);
+        public static bool ExportGlb(GameObject root, string outDir, string stem, out string outPath, out string error, FaceSet faceSet = null)
+            => ExportGltfInternal(root, outDir, stem, binaryGlb: true, faceSet, out outPath, out error);
 
-        public static bool ExportGltf(GameObject root, string outDir, string stem, out string outPath, out string error)
-            => ExportGltfInternal(root, outDir, stem, binaryGlb: false, out outPath, out error);
+        public static bool ExportGltf(GameObject root, string outDir, string stem, out string outPath, out string error, FaceSet faceSet = null)
+            => ExportGltfInternal(root, outDir, stem, binaryGlb: false, faceSet, out outPath, out error);
 
-        public static bool ExportFbx(GameObject root, string outDir, string stem, out string outPath, out string error)
-            => ExportFbxBinaryInternal(root, outDir, stem, out outPath, out error);
+        public static bool ExportFbx(GameObject root, string outDir, string stem, out string outPath, out string error, FaceSet faceSet = null)
+            => ExportFbxBinaryInternal(root, outDir, stem, faceSet, out outPath, out error);
 
         /// <summary>Compatibility alias; writes rigged Binary FBX 7.4.</summary>
-        public static bool ExportFbxAscii(GameObject root, string outDir, string stem, out string outPath, out string error)
-            => ExportFbxBinaryInternal(root, outDir, stem, out outPath, out error);
+        public static bool ExportFbxAscii(GameObject root, string outDir, string stem, out string outPath, out string error, FaceSet faceSet = null)
+            => ExportFbxBinaryInternal(root, outDir, stem, faceSet, out outPath, out error);
 
         public static bool ExportObj(GameObject root, string outDir, string stem, out string outPath, out string error)
             => ExportObjInternal(root, outDir, stem, out outPath, out error);
@@ -78,10 +78,68 @@ namespace CGSSViewer.App
         sealed class RigMaterial
         {
             public string Name;
+            public string ShaderKind = "rich"; // "rich" | "sd" | "mayu" | "cheek" | "transparent" | "additive"
             public bool IsBlend;
-            public string TextureFile;  // Unique PNG filename (if textured)
-            public byte[] TexturePng;   // Decoded PNG bytes (shared across mats with same Texture)
-            public int ImageIndex;      // Index into Rig.Images, or -1
+            public bool IsCheek;
+            public bool CheekInitiallyHidden;
+            public string TextureFile;      // _MainTex PNG filename
+            public byte[] TexturePng;
+            public int ImageIndex = -1;     // _MainTex image index
+            public string ControlMapFile;   // _ControlMap (CGSS Lightmap: R=Spec, G=Env/Flake/Lum, B=Rim)
+            public int ControlMapIndex = -1;
+            public string SpecTexFile;      // _SpecTex (specular tint / hair highlight / flake normal)
+            public int SpecTexIndex = -1;
+            public string EnvTexFile;       // _GlobalEnvTex (sphere-map matcap)
+            public int EnvTexIndex = -1;
+            public string OutlineTexFile;   // _OutlineTex (optional custom ink texture)
+            public int OutlineTexIndex = -1;
+
+            // Exact CGSS/Opaque & CGSS/Cheek shader uniforms captured from live Material
+            public bool IsRich = true;
+            public bool UseTangentNormal = true;
+            public Color Tint = Color.white;
+            public Color CharaColor = Color.white;
+            public float Cutoff;
+
+            public bool DisableSpecular;
+            public Color SpecColor = Color.white;
+            public float SpecPower = 32f;
+            public float SpecRate = 1f;
+
+            public float RimNormalAdjust;
+            public float RimPower = 3f;
+            public float RimRate = 1f;
+            public Color RimColor = Color.white;
+            public Color RimColorMulti = Color.white;
+            public float RimShadow;
+            public float RimSpecRate;
+            public float DefaultRimMask;
+
+            public float EnvRate = 0.5f;
+            public float EnvBias = 1.5f;
+            public Color GlobalEnvColor = Color.white;
+
+            public float OutlineWidth = 1f;
+            public float OutlineDarkness = 0.65f;
+            public float OutlineZOffset = 0.0015f;
+
+            public bool IsFlake;
+            public float FlakeDecrease = 0.2f;
+            public float FlakePower = 2f;
+            public Color FlakeCalcedColor = Color.white;
+
+            public bool IsLuminous;
+            public Color LumBaseColor = Color.black;
+            public Color LumChGColor = Color.white;
+            public float LumRange = 0.5f;
+            public float LumHighLight;
+            public float LumScrPos;
+            public float LumScrollAxis;
+            public bool HasLumAnim;
+            public float LumScrSpd;
+            public bool LumScrRev;
+            public int LumCurvePtCnt;
+            public Vector4[] LumCurvePts;
         }
 
         sealed class RigImage
@@ -93,14 +151,32 @@ namespace CGSSViewer.App
         sealed class RigPart
         {
             public string Name;
-            public Vector3[] Positions; // Right-handed world meters (rest pose)
-            public Vector3[] Normals;   // Right-handed unit normals
-            public Vector2[] Uvs;       // Unity bottom-left V (glTF flips to 1 - v)
-            public ushort[] Joints;     // 4 per vertex (indices into Rig.Bones), or null
-            public float[] Weights;     // 4 per vertex (normalized to sum 1.0), or null
+            public bool InitiallyVisible = true;
+            public bool IsCheek;
+            public Vector3[] Positions;      // Right-handed world meters (rest pose)
+            public Vector3[] Normals;        // Right-handed unit surface lighting normals (Rich tangent normal when available)
+            public Vector3[] OutlineNormals; // Right-handed unnormalized CGSS welded outline extrusion normals
+            public Color[] Colors;           // Per-vertex RGBA (R=outline width mask, G=outline Z-offset factor)
+            public bool HasVertexColors;
+            public Vector2[] Uvs;            // Unity bottom-left V (glTF flips to 1 - v)
+            public ushort[] Joints;          // 4 per vertex (indices into Rig.Bones), or null
+            public float[] Weights;          // 4 per vertex (normalized to sum 1.0), or null
             public bool HasSkinning => Joints != null && Weights != null;
             public List<int[]> SubTriangles = new List<int[]>(); // Already winding-flipped
             public List<int> SubMaterials = new List<int>();
+        }
+
+        sealed class BoneDelta
+        {
+            public string BoneName;
+            public Vector3 LocalPos;
+            public Quaternion LocalRot;
+        }
+
+        sealed class FacialPresetData
+        {
+            public string Name;
+            public readonly List<BoneDelta> Bones = new List<BoneDelta>();
         }
 
         sealed class ExportRig
@@ -109,19 +185,20 @@ namespace CGSSViewer.App
             public readonly List<RigMaterial> Materials = new List<RigMaterial>();
             public readonly List<RigImage> Images = new List<RigImage>();
             public readonly List<RigPart> Parts = new List<RigPart>();
+            public readonly List<FacialPresetData> FacialPresets = new List<FacialPresetData>();
         }
 
-        static ExportRig BuildExportRig(GameObject root, out string error)
+        static ExportRig BuildExportRig(GameObject root, FaceSet faceSet, out string error)
         {
             error = null;
             if (root == null) { error = "no model loaded"; return null; }
 
             var rig = new ExportRig();
 
-            // 1. Collect visible enabled SkinnedMeshRenderers (body first) & static MeshRenderers
-            var skinned = root.GetComponentsInChildren<SkinnedMeshRenderer>(false)
-                .Where(r => r != null && r.enabled && r.gameObject.activeInHierarchy &&
-                            r.sharedMesh != null && r.sharedMesh.vertexCount > 0)
+            // 1. Collect visible enabled SkinnedMeshRenderers (body first) + optional M_Cheek blush overlays
+            var skinned = root.GetComponentsInChildren<SkinnedMeshRenderer>(true)
+                .Where(r => r != null && r.sharedMesh != null && r.sharedMesh.vertexCount > 0 &&
+                            ((r.enabled && r.gameObject.activeInHierarchy) || IsCheekRenderer(r)))
                 .OrderByDescending(r => r.bones != null ? r.bones.Length : 0)
                 .ThenBy(r => r.name, StringComparer.Ordinal)
                 .ToList();
@@ -318,13 +395,45 @@ namespace CGSSViewer.App
                 return 0;
             }
 
-            // 6. Register deduplicated materials & PNG images
+            // 6. Register deduplicated materials & ALL PNG textures (diffuse, _ControlMap lightmap, _SpecTex, _GlobalEnvTex, _OutlineTex, split-alpha cheek)
             var matToIdx = new Dictionary<Material, int>();
             var texToImgIdx = new Dictionary<Texture, int>();
+            var compositeToImgIdx = new Dictionary<string, int>(StringComparer.Ordinal);
             var usedTexNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var usedMatNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var lumAnims = root.GetComponentsInChildren<CharaLuminousAnimator>(true);
 
-            int RegisterMaterial(Material mat)
+            int RegisterTexture(Texture tex, string fallbackPrefix = "tex")
+            {
+                if (tex == null) return -1;
+                if (texToImgIdx.TryGetValue(tex, out int existing)) return existing;
+                byte[] png = EncodeTextureToPng(tex);
+                if (png == null || png.Length == 0) return -1;
+                int idx = rig.Images.Count;
+                string rawName = string.IsNullOrWhiteSpace(tex.name) ? $"{fallbackPrefix}_{idx}" : tex.name;
+                string fileName = UniquePngName(rawName, idx, usedTexNames);
+                rig.Images.Add(new RigImage { FileName = fileName, PngBytes = png });
+                texToImgIdx[tex] = idx;
+                return idx;
+            }
+
+            int RegisterSplitAlphaTexture(Texture rgbTex, Texture alphaTex)
+            {
+                if (rgbTex == null) return -1;
+                if (alphaTex == null) return RegisterTexture(rgbTex, "cheek");
+                string key = $"{rgbTex.GetInstanceID()}|{alphaTex.GetInstanceID()}";
+                if (compositeToImgIdx.TryGetValue(key, out int existing)) return existing;
+                byte[] png = EncodeSplitAlphaTextureToPng(rgbTex, alphaTex);
+                if (png == null || png.Length == 0) return RegisterTexture(rgbTex, "cheek");
+                int idx = rig.Images.Count;
+                string rawName = (string.IsNullOrWhiteSpace(rgbTex.name) ? "cheek" : rgbTex.name) + "_rgba";
+                string fileName = UniquePngName(rawName, idx, usedTexNames);
+                rig.Images.Add(new RigImage { FileName = fileName, PngBytes = png });
+                compositeToImgIdx[key] = idx;
+                return idx;
+            }
+
+            int RegisterMaterial(Material mat, bool rendererIsCheek, bool rendererInitiallyVisible)
             {
                 if (mat == null)
                 {
@@ -335,64 +444,148 @@ namespace CGSSViewer.App
                 if (matToIdx.TryGetValue(mat, out int existing)) return existing;
 
                 string shLow = (mat.shader != null ? mat.shader.name : "").ToLowerInvariant();
-                bool isBlend = shLow.Contains("transparent") || shLow.Contains("cheek") ||
-                               shLow.Contains("splitalpha") || shLow.Contains("additive") ||
-                               mat.renderQueue >= 2900;
+                bool isCheek = rendererIsCheek || shLow.Contains("cheek");
+                bool isAdditive = shLow.Contains("additive");
+                bool isBlend = isCheek || isAdditive || shLow.Contains("transparent") ||
+                               shLow.Contains("splitalpha") || mat.renderQueue >= 2900;
 
-                int imgIdx = -1;
-                string texFile = null;
-                byte[] texPng = null;
-                if (mat.mainTexture != null)
-                {
-                    if (!texToImgIdx.TryGetValue(mat.mainTexture, out imgIdx))
-                    {
-                        byte[] png = EncodeTextureToPng(mat.mainTexture);
-                        if (png != null && png.Length > 0)
-                        {
-                            imgIdx = rig.Images.Count;
-                            string fileName = UniquePngName(mat.mainTexture.name, imgIdx, usedTexNames);
-                            rig.Images.Add(new RigImage { FileName = fileName, PngBytes = png });
-                            texToImgIdx[mat.mainTexture] = imgIdx;
-                        }
-                        else
-                        {
-                            imgIdx = -1;
-                        }
-                    }
-                    if (imgIdx >= 0)
-                    {
-                        texFile = rig.Images[imgIdx].FileName;
-                        texPng = rig.Images[imgIdx].PngBytes;
-                    }
-                }
+                Texture alphaTex = (isCheek && mat.HasProperty("_MainTexAlpha")) ? mat.GetTexture("_MainTexAlpha") : null;
+                int mainIdx = (isCheek && alphaTex != null)
+                    ? RegisterSplitAlphaTexture(mat.mainTexture, alphaTex)
+                    : RegisterTexture(mat.mainTexture, "diffuse");
+
+                Texture ctrlTex = (mat.HasProperty("_HasControlMap") && mat.GetFloat("_HasControlMap") > 0.5f && mat.HasProperty("_ControlMap"))
+                    ? mat.GetTexture("_ControlMap") : null;
+                Texture specTex = (mat.HasProperty("_HasSpecTex") && mat.GetFloat("_HasSpecTex") > 0.5f && mat.HasProperty("_SpecTex"))
+                    ? mat.GetTexture("_SpecTex") : null;
+                Texture envTex = (mat.HasProperty("_HasEnvTex") && mat.GetFloat("_HasEnvTex") > 0.5f && mat.HasProperty("_GlobalEnvTex"))
+                    ? mat.GetTexture("_GlobalEnvTex") : null;
+                Texture outlineTex = (mat.HasProperty("_HasOutlineTex") && mat.GetFloat("_HasOutlineTex") > 0.5f && mat.HasProperty("_OutlineTex"))
+                    ? mat.GetTexture("_OutlineTex") : null;
+
+                int ctrlIdx = RegisterTexture(ctrlTex, "control");
+                int specIdx = RegisterTexture(specTex, "spec");
+                int envIdx = RegisterTexture(envTex, "env");
+                int outlineIdx = RegisterTexture(outlineTex, "outline");
+
+                string texFile = mainIdx >= 0 ? rig.Images[mainIdx].FileName : null;
+                byte[] texPng = mainIdx >= 0 ? rig.Images[mainIdx].PngBytes : null;
+
+                bool isRich = mat.HasProperty("_IsRich") ? mat.GetFloat("_IsRich") > 0.5f : !isBlend;
+                bool useTanNormal = mat.HasProperty("_UseTangentNormal") ? mat.GetFloat("_UseTangentNormal") > 0.5f : true;
+                float outW = mat.HasProperty("_OutlineWidth") ? mat.GetFloat("_OutlineWidth") : (isBlend ? 0f : 1f);
+
+                string shaderKind = isCheek ? "cheek"
+                    : isAdditive ? "additive"
+                    : isBlend ? "transparent"
+                    : (!isRich && outW <= 0.001f ? "mayu" : (isRich ? "rich" : "sd"));
 
                 int mIdx = rig.Materials.Count;
                 string texHint = !string.IsNullOrEmpty(texFile) ? Path.GetFileNameWithoutExtension(texFile) : null;
-                rig.Materials.Add(new RigMaterial
+                var rm = new RigMaterial
                 {
                     Name = UniqueMatName(mat.name, texHint, mIdx, usedMatNames),
+                    ShaderKind = shaderKind,
                     IsBlend = isBlend,
+                    IsCheek = isCheek,
+                    CheekInitiallyHidden = isCheek && !rendererInitiallyVisible,
                     TextureFile = texFile,
                     TexturePng = texPng,
-                    ImageIndex = imgIdx,
-                });
+                    ImageIndex = mainIdx,
+                    ControlMapFile = ctrlIdx >= 0 ? rig.Images[ctrlIdx].FileName : null,
+                    ControlMapIndex = ctrlIdx,
+                    SpecTexFile = specIdx >= 0 ? rig.Images[specIdx].FileName : null,
+                    SpecTexIndex = specIdx,
+                    EnvTexFile = envIdx >= 0 ? rig.Images[envIdx].FileName : null,
+                    EnvTexIndex = envIdx,
+                    OutlineTexFile = outlineIdx >= 0 ? rig.Images[outlineIdx].FileName : null,
+                    OutlineTexIndex = outlineIdx,
+
+                    IsRich = isRich,
+                    UseTangentNormal = useTanNormal,
+                    Tint = mat.HasProperty("_Color") ? mat.GetColor("_Color") : Color.white,
+                    CharaColor = mat.HasProperty("_CharaColor") ? mat.GetColor("_CharaColor") : Color.white,
+                    Cutoff = mat.HasProperty("_Cutoff") ? mat.GetFloat("_Cutoff") : 0f,
+
+                    DisableSpecular = mat.HasProperty("_bSpecular") && mat.GetFloat("_bSpecular") > 0.5f,
+                    SpecColor = mat.HasProperty("_SpecColor") ? mat.GetColor("_SpecColor") : Color.white,
+                    SpecPower = mat.HasProperty("_SpecPower") ? mat.GetFloat("_SpecPower") : 32f,
+                    SpecRate = mat.HasProperty("_SpecRate") ? mat.GetFloat("_SpecRate") : 1f,
+
+                    RimNormalAdjust = mat.HasProperty("_RimNormalAdjust") ? mat.GetFloat("_RimNormalAdjust") : 0f,
+                    RimPower = mat.HasProperty("_RimPower") ? mat.GetFloat("_RimPower") : 3f,
+                    RimRate = mat.HasProperty("_RimRate") ? mat.GetFloat("_RimRate") : 1f,
+                    RimColor = mat.HasProperty("_RimColor") ? mat.GetColor("_RimColor") : Color.white,
+                    RimColorMulti = mat.HasProperty("_RimColorMulti") ? mat.GetColor("_RimColorMulti") : Color.white,
+                    RimShadow = mat.HasProperty("_RimShadow") ? mat.GetFloat("_RimShadow") : 0f,
+                    RimSpecRate = mat.HasProperty("_RimSpecRate") ? mat.GetFloat("_RimSpecRate") : 0f,
+                    DefaultRimMask = mat.HasProperty("_DefaultRimMask") ? mat.GetFloat("_DefaultRimMask") : 0f,
+
+                    EnvRate = mat.HasProperty("_EnvRate") ? mat.GetFloat("_EnvRate") : 0.5f,
+                    EnvBias = mat.HasProperty("_EnvBias") ? mat.GetFloat("_EnvBias") : 1.5f,
+                    GlobalEnvColor = mat.HasProperty("_GlobalEnvColor") ? mat.GetColor("_GlobalEnvColor") : Color.white,
+
+                    OutlineWidth = outW,
+                    OutlineDarkness = mat.HasProperty("_OutlineDarkness") ? mat.GetFloat("_OutlineDarkness") : 0.65f,
+                    OutlineZOffset = mat.HasProperty("_outlineZOffset") ? mat.GetFloat("_outlineZOffset") : 0.0015f,
+
+                    IsFlake = mat.HasProperty("_IsFlake") && mat.GetFloat("_IsFlake") > 0.5f,
+                    FlakeDecrease = mat.HasProperty("_FlakeDecrease") ? mat.GetFloat("_FlakeDecrease") : 0.2f,
+                    FlakePower = mat.HasProperty("_FlakePower") ? mat.GetFloat("_FlakePower") : 2f,
+                    FlakeCalcedColor = mat.HasProperty("_FlakeCalcedColor") ? mat.GetColor("_FlakeCalcedColor") : Color.white,
+
+                    IsLuminous = mat.HasProperty("_IsLuminous") && mat.GetFloat("_IsLuminous") > 0.5f,
+                    LumBaseColor = mat.HasProperty("_LumBaseColor") ? mat.GetColor("_LumBaseColor") : Color.black,
+                    LumChGColor = mat.HasProperty("_LumChGColor") ? mat.GetColor("_LumChGColor") : Color.white,
+                    LumRange = mat.HasProperty("_LumRange") ? mat.GetFloat("_LumRange") : 0.5f,
+                    LumHighLight = mat.HasProperty("_LumHighLight") ? mat.GetFloat("_LumHighLight") : 0f,
+                    LumScrPos = mat.HasProperty("_LumScrPos") ? mat.GetFloat("_LumScrPos") : 0f,
+                    LumScrollAxis = mat.HasProperty("_LumScrollAxis") ? mat.GetFloat("_LumScrollAxis") : 0f,
+                };
+
+                if (rm.IsLuminous && lumAnims != null)
+                {
+                    for (int a = 0; a < lumAnims.Length; a++)
+                    {
+                        if (lumAnims[a] != null && lumAnims[a].TryGetInfo(mat, out var lumInfo))
+                        {
+                            rm.HasLumAnim = true;
+                            rm.LumScrSpd = lumInfo.LumScrSpd;
+                            rm.LumScrRev = lumInfo.LumScrRev > 0.5f;
+                            rm.LumCurvePtCnt = Mathf.Clamp(lumInfo.LumCurveCtrlPtCnt, 0, 4);
+                            rm.LumCurvePts = new[] { lumInfo.LumCurvePt1, lumInfo.LumCurvePt2, lumInfo.LumCurvePt3, lumInfo.LumCurvePt4 };
+                            break;
+                        }
+                    }
+                }
+
+                rig.Materials.Add(rm);
                 matToIdx[mat] = mIdx;
                 return mIdx;
             }
 
-            // 7. Extract every visible SkinnedMeshRenderer into world-space meters + unified skin weights
+            // 7. Extract every visible SkinnedMeshRenderer (+ optional M_Cheek) into world-space meters + unified skin weights + full CGSS channels
             var usedPartNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var smr in skinned)
             {
-                var part = ExtractSkinnedPart(smr, invRootNoScale, MapTransformToBone, RegisterMaterial, usedPartNames);
-                if (part != null) rig.Parts.Add(part);
+                bool isCheek = IsCheekRenderer(smr);
+                bool initVis = smr.enabled && smr.gameObject.activeInHierarchy;
+                var part = ExtractSkinnedPart(smr, invRootNoScale, MapTransformToBone,
+                                              m => RegisterMaterial(m, isCheek, initVis), usedPartNames);
+                if (part != null)
+                {
+                    part.IsCheek = isCheek;
+                    part.InitiallyVisible = initVis;
+                    rig.Parts.Add(part);
+                }
             }
 
             // 8. Extract static MeshRenderer accessories, rigidly skinned (weight 1.0) to their parent bone
             foreach (var st in statics)
             {
                 int anchorBone = MapTransformToBone(st.Renderer.transform.parent ?? st.Renderer.transform);
-                var part = ExtractStaticPart(st.Renderer, st.Filter.sharedMesh, invRootNoScale, anchorBone, RegisterMaterial, usedPartNames);
+                var part = ExtractStaticPart(st.Renderer, st.Filter.sharedMesh, invRootNoScale, anchorBone,
+                                             m => RegisterMaterial(m, false, true), usedPartNames);
                 if (part != null) rig.Parts.Add(part);
             }
 
@@ -405,7 +598,116 @@ namespace CGSSViewer.App
             if (rig.Materials.Count == 0)
                 rig.Materials.Add(new RigMaterial { Name = "default", ImageIndex = -1 });
 
+            // 9. Snapshot all in-game facial expression bone presets (non-destructive)
+            if (faceSet != null && faceSet.Count > 0)
+                CaptureFacialPresets(rig, faceSet, invRootNoScale, invRootRot);
+
             return rig;
+        }
+
+        static bool IsCheekRenderer(Renderer r)
+        {
+            if (r == null) return false;
+            if (r.name.IndexOf("cheek", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            var mats = r.sharedMaterials;
+            if (mats != null)
+            {
+                for (int i = 0; i < mats.Length; i++)
+                {
+                    if (mats[i] != null && mats[i].shader != null &&
+                        mats[i].shader.name.IndexOf("Cheek", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        static void CaptureFacialPresets(ExportRig rig, FaceSet faceSet, Matrix4x4 invRootNoScale, Quaternion invRootRot)
+        {
+            int n = rig.Bones.Count;
+            if (n == 0) return;
+
+            // Save original Unity local TRS on all source transforms
+            var savedPos = new Vector3[n];
+            var savedRot = new Quaternion[n];
+            for (int i = 0; i < n; i++)
+            {
+                var src = rig.Bones[i].Source;
+                if (src != null)
+                {
+                    savedPos[i] = src.localPosition;
+                    savedRot[i] = src.localRotation;
+                }
+            }
+            var prevKeys = faceSet.CurrentKeys;
+
+            try
+            {
+                var worldMats = new Matrix4x4[n];
+                foreach (var preset in FaceSet.Presets)
+                {
+                    if (!faceSet.HasClip(preset.Left) && !faceSet.HasClip(preset.Right) && !faceSet.HasClip(preset.Mouth))
+                        continue;
+
+                    string l = faceSet.HasClip(preset.Left) ? preset.Left : null;
+                    string r = faceSet.HasClip(preset.Right) ? preset.Right : null;
+                    string m = faceSet.HasClip(preset.Mouth) ? preset.Mouth : null;
+                    if (!faceSet.Apply(l, r, m)) continue;
+
+                    var data = new FacialPresetData { Name = preset.Name };
+                    for (int i = 0; i < n; i++)
+                    {
+                        var b = rig.Bones[i];
+                        if (b.Source == null)
+                        {
+                            worldMats[i] = b.WorldMat;
+                            continue;
+                        }
+                        Vector3 wp = ConvertPos(invRootNoScale.MultiplyPoint3x4(b.Source.position));
+                        Quaternion wr = ConvertRot(invRootRot * b.Source.rotation);
+                        Matrix4x4 wm = Matrix4x4.TRS(wp, wr, Vector3.one);
+                        worldMats[i] = wm;
+
+                        Matrix4x4 lm = b.Parent >= 0 ? worldMats[b.Parent].inverse * wm : wm;
+                        Vector3 lp = new Vector3(lm.m03, lm.m13, lm.m23);
+                        Quaternion lr = NormalizeQuat(lm.rotation);
+
+                        if ((lp - b.LocalPos).sqrMagnitude > 1e-10f || Quaternion.Angle(lr, b.LocalRot) > 0.05f)
+                        {
+                            data.Bones.Add(new BoneDelta
+                            {
+                                BoneName = b.Name,
+                                LocalPos = lp,
+                                LocalRot = lr,
+                            });
+                        }
+                    }
+
+                    // Always include "normal" even if delta list is empty (represents rest pose)
+                    if (data.Bones.Count > 0 || string.Equals(preset.Name, "normal", StringComparison.OrdinalIgnoreCase))
+                        rig.FacialPresets.Add(data);
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[export] facial preset capture skipped: {e.Message}");
+            }
+            finally
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    var src = rig.Bones[i].Source;
+                    if (src != null)
+                    {
+                        src.localPosition = savedPos[i];
+                        src.localRotation = savedRot[i];
+                    }
+                }
+                if (!string.IsNullOrEmpty(prevKeys.Left) || !string.IsNullOrEmpty(prevKeys.Right) || !string.IsNullOrEmpty(prevKeys.Mouth))
+                    faceSet.Apply(prevKeys.Left, prevKeys.Right, prevKeys.Mouth);
+                else
+                    faceSet.ApplyPreset("normal");
+            }
         }
 
         static RigPart ExtractSkinnedPart(
@@ -439,10 +741,16 @@ namespace CGSSViewer.App
 
             int vc = rawVerts.Length;
             Vector3[] rawNorms = src.normals;
+            Vector4[] rawTans = src.tangents;
+            Color32[] rawColors = src.colors32;
             Vector2[] rawUvs = src.uv;
             BoneWeight[] rawWeights = src.boneWeights;
             Transform[] smrBones = smr.bones ?? Array.Empty<Transform>();
             Matrix4x4[] bindposes = src.bindposes ?? Array.Empty<Matrix4x4>();
+
+            bool useRichTangentNormals = HasRichTangentMaterial(smr.sharedMaterials) &&
+                                         rawTans != null && rawTans.Length == vc;
+            bool hasVertexColors = rawColors != null && rawColors.Length == vc;
 
             bool hasBones = smrBones.Length > 0 && rawWeights != null && rawWeights.Length == vc;
             int[] localToUnified = hasBones ? new int[smrBones.Length] : null;
@@ -468,6 +776,8 @@ namespace CGSSViewer.App
 
             var positions = new Vector3[vc];
             var normals = new Vector3[vc];
+            var outlineNormals = new Vector3[vc];
+            var colors = new Color[vc];
             var uvs = new Vector2[vc];
             var joints = new ushort[vc * 4];
             var weights = new float[vc * 4];
@@ -475,7 +785,17 @@ namespace CGSSViewer.App
             for (int i = 0; i < vc; i++)
             {
                 Vector3 vIn = SanitizeVec3(rawVerts[i]);
-                Vector3 nIn = (rawNorms != null && rawNorms.Length == vc) ? SanitizeVec3(rawNorms[i]) : Vector3.up;
+                Vector3 nOutlineIn = (rawNorms != null && rawNorms.Length == vc) ? SanitizeVec3(rawNorms[i]) : Vector3.up;
+                float origOutlineLen = nOutlineIn.magnitude;
+
+                // In CGSS Rich (_hq) meshes, v.tangent.xyz holds the true sharp surface lighting normal,
+                // while v.normal holds the welded outline extrusion normal (with baked crease-weight length).
+                Vector3 nSurfIn = nOutlineIn;
+                if (useRichTangentNormals)
+                {
+                    Vector3 tVec = SanitizeVec3(new Vector3(rawTans[i].x, rawTans[i].y, rawTans[i].z));
+                    if (tVec.sqrMagnitude > 0.01f) nSurfIn = tVec;
+                }
 
                 if (hasBones)
                 {
@@ -502,14 +822,16 @@ namespace CGSSViewer.App
                         w0 *= inv; w1 *= inv; w2 *= inv; w3 *= inv;
 
                         Vector3 pU = Vector3.zero;
-                        Vector3 nU = Vector3.zero;
-                        if (b0 >= 0) { pU += skinMats[b0].MultiplyPoint3x4(vIn) * w0; nU += normMats[b0].MultiplyVector(nIn) * w0; }
-                        if (b1 >= 0) { pU += skinMats[b1].MultiplyPoint3x4(vIn) * w1; nU += normMats[b1].MultiplyVector(nIn) * w1; }
-                        if (b2 >= 0) { pU += skinMats[b2].MultiplyPoint3x4(vIn) * w2; nU += normMats[b2].MultiplyVector(nIn) * w2; }
-                        if (b3 >= 0) { pU += skinMats[b3].MultiplyPoint3x4(vIn) * w3; nU += normMats[b3].MultiplyVector(nIn) * w3; }
+                        Vector3 nSurfU = Vector3.zero;
+                        Vector3 nOutU = Vector3.zero;
+                        if (b0 >= 0) { pU += skinMats[b0].MultiplyPoint3x4(vIn) * w0; nSurfU += normMats[b0].MultiplyVector(nSurfIn) * w0; nOutU += normMats[b0].MultiplyVector(nOutlineIn) * w0; }
+                        if (b1 >= 0) { pU += skinMats[b1].MultiplyPoint3x4(vIn) * w1; nSurfU += normMats[b1].MultiplyVector(nSurfIn) * w1; nOutU += normMats[b1].MultiplyVector(nOutlineIn) * w1; }
+                        if (b2 >= 0) { pU += skinMats[b2].MultiplyPoint3x4(vIn) * w2; nSurfU += normMats[b2].MultiplyVector(nSurfIn) * w2; nOutU += normMats[b2].MultiplyVector(nOutlineIn) * w2; }
+                        if (b3 >= 0) { pU += skinMats[b3].MultiplyPoint3x4(vIn) * w3; nSurfU += normMats[b3].MultiplyVector(nSurfIn) * w3; nOutU += normMats[b3].MultiplyVector(nOutlineIn) * w3; }
 
                         positions[i] = ConvertPos(pU);
-                        normals[i] = ConvertNormal(nU);
+                        normals[i] = ConvertNormal(nSurfU);
+                        outlineNormals[i] = origOutlineLen > 1e-6f ? ConvertNormal(nOutU) * origOutlineLen : Vector3.zero;
 
                         // Merge duplicate unified bone indices (if two merged bones both influenced this vertex)
                         WriteMergedBoneWeights(
@@ -522,7 +844,8 @@ namespace CGSSViewer.App
                     else
                     {
                         positions[i] = ConvertPos(fallbackToRoot.MultiplyPoint3x4(vIn));
-                        normals[i] = ConvertNormal(fallbackNorm.MultiplyVector(nIn));
+                        normals[i] = ConvertNormal(fallbackNorm.MultiplyVector(nSurfIn));
+                        outlineNormals[i] = origOutlineLen > 1e-6f ? ConvertNormal(fallbackNorm.MultiplyVector(nOutlineIn)) * origOutlineLen : Vector3.zero;
                         joints[i * 4] = (ushort)fallbackAnchor;
                         weights[i * 4] = 1f;
                     }
@@ -530,9 +853,20 @@ namespace CGSSViewer.App
                 else
                 {
                     positions[i] = ConvertPos(fallbackToRoot.MultiplyPoint3x4(vIn));
-                    normals[i] = ConvertNormal(fallbackNorm.MultiplyVector(nIn));
+                    normals[i] = ConvertNormal(fallbackNorm.MultiplyVector(nSurfIn));
+                    outlineNormals[i] = origOutlineLen > 1e-6f ? ConvertNormal(fallbackNorm.MultiplyVector(nOutlineIn)) * origOutlineLen : Vector3.zero;
                     joints[i * 4] = (ushort)fallbackAnchor;
                     weights[i * 4] = 1f;
+                }
+
+                if (hasVertexColors)
+                {
+                    Color32 c = rawColors[i];
+                    colors[i] = new Color(c.r / 255f, c.g / 255f, c.b / 255f, c.a / 255f);
+                }
+                else
+                {
+                    colors[i] = new Color(1f, 0f, 0f, 1f);
                 }
 
                 if (rawUvs != null && rawUvs.Length == vc)
@@ -549,6 +883,9 @@ namespace CGSSViewer.App
                 Name = UniqueToken(smr.name, "Mesh", usedPartNames),
                 Positions = positions,
                 Normals = normals,
+                OutlineNormals = outlineNormals,
+                Colors = colors,
+                HasVertexColors = hasVertexColors,
                 Uvs = uvs,
                 Joints = joints,
                 Weights = weights,
@@ -556,6 +893,18 @@ namespace CGSSViewer.App
 
             CollectSubMeshes(src, smr.sharedMaterials, registerMat, part);
             return part.SubTriangles.Count > 0 ? part : null;
+        }
+
+        static bool HasRichTangentMaterial(Material[] mats)
+        {
+            if (mats == null) return false;
+            for (int i = 0; i < mats.Length; i++)
+            {
+                var m = mats[i];
+                if (m != null && m.HasProperty("_UseTangentNormal") && m.GetFloat("_UseTangentNormal") > 0.5f)
+                    return true;
+            }
+            return false;
         }
 
         static RigPart ExtractStaticPart(
@@ -575,11 +924,17 @@ namespace CGSSViewer.App
             if (rawVerts == null || rawVerts.Length == 0) return null;
             int vc = rawVerts.Length;
             var rawNorms = mesh.normals;
+            var rawTans = mesh.tangents;
+            var rawColors = mesh.colors32;
             var rawUvs = mesh.uv;
+            bool useRichTan = HasRichTangentMaterial(sharedMats) && rawTans != null && rawTans.Length == vc;
+            bool hasColors = rawColors != null && rawColors.Length == vc;
             Matrix4x4 normMat = toRoot.inverse.transpose;
 
             var positions = new Vector3[vc];
             var normals = new Vector3[vc];
+            var outlineNormals = new Vector3[vc];
+            var colors = new Color[vc];
             var uvs = new Vector2[vc];
             var joints = new ushort[vc * 4];
             var weights = new float[vc * 4];
@@ -587,8 +942,25 @@ namespace CGSSViewer.App
             for (int i = 0; i < vc; i++)
             {
                 positions[i] = ConvertPos(toRoot.MultiplyPoint3x4(SanitizeVec3(rawVerts[i])));
-                Vector3 n = (rawNorms != null && rawNorms.Length == vc) ? SanitizeVec3(rawNorms[i]) : Vector3.up;
-                normals[i] = ConvertNormal(normMat.MultiplyVector(n));
+                Vector3 nOut = (rawNorms != null && rawNorms.Length == vc) ? SanitizeVec3(rawNorms[i]) : Vector3.up;
+                float origLen = nOut.magnitude;
+                Vector3 nSurf = nOut;
+                if (useRichTan)
+                {
+                    Vector3 tVec = SanitizeVec3(new Vector3(rawTans[i].x, rawTans[i].y, rawTans[i].z));
+                    if (tVec.sqrMagnitude > 0.01f) nSurf = tVec;
+                }
+                normals[i] = ConvertNormal(normMat.MultiplyVector(nSurf));
+                outlineNormals[i] = origLen > 1e-6f ? ConvertNormal(normMat.MultiplyVector(nOut)) * origLen : Vector3.zero;
+                if (hasColors)
+                {
+                    Color32 c = rawColors[i];
+                    colors[i] = new Color(c.r / 255f, c.g / 255f, c.b / 255f, c.a / 255f);
+                }
+                else
+                {
+                    colors[i] = new Color(1f, 0f, 0f, 1f);
+                }
                 if (rawUvs != null && rawUvs.Length == vc)
                 {
                     Vector2 uv = rawUvs[i];
@@ -605,6 +977,9 @@ namespace CGSSViewer.App
                 Name = partName,
                 Positions = positions,
                 Normals = normals,
+                OutlineNormals = outlineNormals,
+                Colors = colors,
+                HasVertexColors = hasColors,
                 Uvs = uvs,
                 Joints = joints,
                 Weights = weights,
@@ -672,14 +1047,14 @@ namespace CGSSViewer.App
         // ====================================================================
 
         static bool ExportGltfInternal(GameObject root, string outDir, string stem, bool binaryGlb,
-                                       out string outPath, out string error)
+                                       FaceSet faceSet, out string outPath, out string error)
         {
             outPath = null;
             error = null;
             string stage = "rig";
             try
             {
-                var rig = BuildExportRig(root, out error);
+                var rig = BuildExportRig(root, faceSet, out error);
                 if (rig == null) return false;
                 Directory.CreateDirectory(outDir);
 
@@ -692,7 +1067,7 @@ namespace CGSSViewer.App
                 var texturesJson = new List<string>();
                 var imagesJson = new List<string>();
 
-                // 1. Images & Materials
+                // 1. Images & Materials (including _MainTex, _ControlMap lightmap, _SpecTex, _GlobalEnvTex, _OutlineTex)
                 stage = "materials";
                 foreach (var img in rig.Images)
                 {
@@ -709,24 +1084,41 @@ namespace CGSSViewer.App
                 }
 
                 var imgToTex = new Dictionary<int, int>();
+                int EnsureTex(int imgIdx)
+                {
+                    if (imgIdx < 0) return -1;
+                    if (!imgToTex.TryGetValue(imgIdx, out int texIdx))
+                    {
+                        texIdx = texturesJson.Count;
+                        texturesJson.Add($"{{\"sampler\":0,\"source\":{imgIdx}}}");
+                        imgToTex[imgIdx] = texIdx;
+                    }
+                    return texIdx;
+                }
+
                 foreach (var mat in rig.Materials)
                 {
+                    int mainTex = EnsureTex(mat.ImageIndex);
+                    int ctrlTex = EnsureTex(mat.ControlMapIndex);
+                    int specTex = EnsureTex(mat.SpecTexIndex);
+                    int envTex = EnsureTex(mat.EnvTexIndex);
+                    int outTex = EnsureTex(mat.OutlineTexIndex);
+
                     string alphaExtra = mat.IsBlend ? ",\"alphaMode\":\"BLEND\",\"doubleSided\":true" : "";
-                    if (mat.ImageIndex >= 0)
+                    string baseFactor = mat.CheekInitiallyHidden
+                        ? ",\"baseColorFactor\":[1,1,1,0]"
+                        : (mat.Tint != Color.white ? $",\"baseColorFactor\":[{F(mat.Tint.r)},{F(mat.Tint.g)},{F(mat.Tint.b)},{F(mat.Tint.a)}]" : "");
+                    string extrasJson = BuildCgssMaterialJson(mat, ctrlTex, specTex, envTex, outTex);
+
+                    if (mainTex >= 0)
                     {
-                        if (!imgToTex.TryGetValue(mat.ImageIndex, out int texIdx))
-                        {
-                            texIdx = texturesJson.Count;
-                            texturesJson.Add($"{{\"sampler\":0,\"source\":{mat.ImageIndex}}}");
-                            imgToTex[mat.ImageIndex] = texIdx;
-                        }
                         materialsJson.Add(
-                            $"{{\"name\":\"{Escape(mat.Name)}\",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{texIdx}}},\"metallicFactor\":0,\"roughnessFactor\":0.9}}{alphaExtra}}}");
+                            $"{{\"name\":\"{Escape(mat.Name)}\",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{mainTex}}}{baseFactor},\"metallicFactor\":0,\"roughnessFactor\":0.9}}{alphaExtra},\"extras\":{{\"cgss\":{extrasJson}}}}}");
                     }
                     else
                     {
                         materialsJson.Add(
-                            $"{{\"name\":\"{Escape(mat.Name)}\",\"pbrMetallicRoughness\":{{\"metallicFactor\":0,\"roughnessFactor\":0.9}}{alphaExtra}}}");
+                            $"{{\"name\":\"{Escape(mat.Name)}\",\"pbrMetallicRoughness\":{{\"metallicFactor\":0,\"roughnessFactor\":0.9{baseFactor}}}{alphaExtra},\"extras\":{{\"cgss\":{extrasJson}}}}}");
                     }
                 }
 
@@ -780,6 +1172,8 @@ namespace CGSSViewer.App
 
                     int posAcc = AddAccessor(accessors, AddBufferView(bin, bufferViews, WriteVec3(part.Positions), 34962), 5126, vc, "VEC3", min, max);
                     int nrmAcc = AddAccessor(accessors, AddBufferView(bin, bufferViews, WriteVec3(part.Normals), 34962), 5126, vc, "VEC3");
+                    int outNrmAcc = AddAccessor(accessors, AddBufferView(bin, bufferViews, WriteVec3(part.OutlineNormals ?? part.Normals), 34962), 5126, vc, "VEC3");
+                    int colAcc = AddAccessor(accessors, AddBufferView(bin, bufferViews, WriteColor4(part.Colors, vc), 34962), 5126, vc, "VEC4");
 
                     var gltfUvs = new Vector2[vc];
                     for (int i = 0; i < vc; i++)
@@ -801,25 +1195,29 @@ namespace CGSSViewer.App
                     {
                         int idxAcc = AddAccessor(accessors, AddBufferView(bin, bufferViews, WriteU32(part.SubTriangles[s]), 34963), 5125, part.SubTriangles[s].Length, "SCALAR");
                         prims.Add(
-                            $"{{\"attributes\":{{\"POSITION\":{posAcc},\"NORMAL\":{nrmAcc},\"TEXCOORD_0\":{uvAcc},\"JOINTS_0\":{jntAcc},\"WEIGHTS_0\":{wtAcc}}},\"indices\":{idxAcc},\"material\":{part.SubMaterials[s]}}}");
+                            $"{{\"attributes\":{{\"POSITION\":{posAcc},\"NORMAL\":{nrmAcc},\"_CGSS_OUTLINE_NORMAL\":{outNrmAcc},\"COLOR_0\":{colAcc},\"TEXCOORD_0\":{uvAcc},\"JOINTS_0\":{jntAcc},\"WEIGHTS_0\":{wtAcc}}},\"indices\":{idxAcc},\"material\":{part.SubMaterials[s]}}}");
                     }
 
                     int meshIdx = meshesJson.Count;
                     meshesJson.Add($"{{\"name\":\"{Escape(part.Name)}\",\"primitives\":[{string.Join(",", prims)}]}}");
 
                     int meshNodeIdx = nodesJson.Count;
-                    nodesJson.Add($"{{\"name\":\"{Escape(part.Name)}\",\"mesh\":{meshIdx},\"skin\":0}}");
+                    string partExtras = part.IsCheek || !part.InitiallyVisible
+                        ? $",\"extras\":{{\"cgssCheek\":{(part.IsCheek ? "true" : "false")},\"initiallyVisible\":{(part.InitiallyVisible ? "true" : "false")}}}"
+                        : "";
+                    nodesJson.Add($"{{\"name\":\"{Escape(part.Name)}\",\"mesh\":{meshIdx},\"skin\":0{partExtras}}}");
                     sceneRoots.Add(meshNodeIdx);
                 }
 
                 while ((bin.Length & 3) != 0) bin.WriteByte(0);
                 byte[] binBytes = bin.ToArray();
 
-                // 4. Write GLB or glTF + .bin
+                // 4. Write GLB or glTF + .bin + CGSS sidecar metadata
                 stage = "write";
                 string safeStem = Sanitize(stem);
+                string facialJson = BuildFacialPresetsJson(rig);
                 var gltf = new StringBuilder();
-                gltf.Append("{\n  \"asset\": {\"version\": \"2.0\", \"generator\": \"CGSSViewer\"},\n");
+                gltf.Append($"{{\n  \"asset\": {{\"version\": \"2.0\", \"generator\": \"CGSSViewer\", \"extras\": {{\"cgss\": {{\"facialPresets\": {facialJson}}}}}}},\n");
                 gltf.Append($"  \"scene\": 0,\n  \"scenes\": [{{\"nodes\": [{string.Join(",", sceneRoots)}]}}],\n");
                 gltf.Append($"  \"nodes\": [{string.Join(",", nodesJson)}],\n");
                 gltf.Append($"  \"skins\": [{skinJson}],\n");
@@ -877,7 +1275,8 @@ namespace CGSSViewer.App
                     File.WriteAllText(outPath, gltf.ToString(), new UTF8Encoding(false));
                 }
 
-                Debug.Log($"[export] wrote {outPath} ({rig.Parts.Count} meshes, {rig.Bones.Count} bones, {rig.Images.Count} textures)");
+                WriteCgssSidecar(rig, outDir, safeStem);
+                Debug.Log($"[export] wrote {outPath} ({rig.Parts.Count} meshes, {rig.Bones.Count} bones, {rig.Images.Count} textures, {rig.FacialPresets.Count} face presets)");
                 return true;
             }
             catch (Exception e)
@@ -947,13 +1346,13 @@ namespace CGSSViewer.App
             }
         }
 
-        static bool ExportFbxBinaryInternal(GameObject root, string outDir, string stem, out string outPath, out string error)
+        static bool ExportFbxBinaryInternal(GameObject root, string outDir, string stem, FaceSet faceSet, out string outPath, out string error)
         {
             outPath = null;
             error = null;
             try
             {
-                var rig = BuildExportRig(root, out error);
+                var rig = BuildExportRig(root, faceSet, out error);
                 if (rig == null) return false;
                 Directory.CreateDirectory(outDir);
 
@@ -1151,7 +1550,7 @@ namespace CGSSViewer.App
                     conns.Add("C", "OO", vidIds[i], texIds[i]);
                 }
 
-                // 5c. Materials
+                // 5c. Materials (with real CGSS params + companion Lightmap/ControlMap, SpecTex, EnvMatcap & OutlineTex links)
                 for (int i = 0; i < rig.Materials.Count; i++)
                 {
                     var m = rig.Materials[i];
@@ -1160,16 +1559,48 @@ namespace CGSSViewer.App
                     mat.Add("ShadingModel", "phong");
                     mat.Add("MultiLayer", 0);
                     var mp = mat.AddBlock("Properties70");
-                    mp.Add("P", "DiffuseColor", "Color", "", "A", 1.0, 1.0, 1.0);
+                    mp.Add("P", "DiffuseColor", "Color", "", "A", (double)m.Tint.r, (double)m.Tint.g, (double)m.Tint.b);
                     mp.Add("P", "DiffuseFactor", "Number", "", "A", 1.0);
-                    mp.Add("P", "AmbientColor", "Color", "", "A", 0.2, 0.2, 0.2);
-                    mp.Add("P", "SpecularColor", "Color", "", "A", 0.05, 0.05, 0.05);
-                    mp.Add("P", "SpecularFactor", "Number", "", "A", 0.05);
-                    mp.Add("P", "Shininess", "Number", "", "A", 8.0);
-                    mp.Add("P", "Opacity", "Number", "", "A", 1.0);
+                    mp.Add("P", "AmbientColor", "Color", "", "A", 0.25, 0.25, 0.25);
+                    mp.Add("P", "SpecularColor", "Color", "", "A",
+                           (double)m.SpecColor.r, (double)m.SpecColor.g, (double)m.SpecColor.b);
+                    mp.Add("P", "SpecularFactor", "Number", "", "A", m.DisableSpecular ? 0.0 : (double)m.SpecRate);
+                    mp.Add("P", "Shininess", "Number", "", "A", (double)Mathf.Max(1f, m.SpecPower));
+                    mp.Add("P", "ReflectionFactor", "Number", "", "A", (double)m.EnvRate);
+                    mp.Add("P", "Opacity", "Number", "", "A", m.CheekInitiallyHidden ? 0.0 : (double)m.Tint.a);
+
+                    // CGSS shader user properties embedded directly inside FBX Material
+                    mp.Add("P", "CGSS_ShaderKind", "KString", "", "U", m.ShaderKind ?? "rich");
+                    mp.Add("P", "CGSS_IsRich", "double", "Number", "U", m.IsRich ? 1.0 : 0.0);
+                    mp.Add("P", "CGSS_RimPower", "double", "Number", "U", (double)m.RimPower);
+                    mp.Add("P", "CGSS_RimRate", "double", "Number", "U", (double)m.RimRate);
+                    mp.Add("P", "CGSS_RimNormalAdjust", "double", "Number", "U", (double)m.RimNormalAdjust);
+                    mp.Add("P", "CGSS_RimShadow", "double", "Number", "U", (double)m.RimShadow);
+                    mp.Add("P", "CGSS_RimSpecRate", "double", "Number", "U", (double)m.RimSpecRate);
+                    mp.Add("P", "CGSS_EnvRate", "double", "Number", "U", (double)m.EnvRate);
+                    mp.Add("P", "CGSS_EnvBias", "double", "Number", "U", (double)m.EnvBias);
+                    mp.Add("P", "CGSS_OutlineWidth", "double", "Number", "U", (double)m.OutlineWidth);
+                    mp.Add("P", "CGSS_OutlineDarkness", "double", "Number", "U", (double)m.OutlineDarkness);
+                    mp.Add("P", "CGSS_OutlineZOffset", "double", "Number", "U", (double)m.OutlineZOffset);
+                    mp.Add("P", "CGSS_IsFlake", "double", "Number", "U", m.IsFlake ? 1.0 : 0.0);
+                    mp.Add("P", "CGSS_IsLuminous", "double", "Number", "U", m.IsLuminous ? 1.0 : 0.0);
+                    if (!string.IsNullOrEmpty(m.ControlMapFile))
+                        mp.Add("P", "CGSS_ControlMapFile", "KString", "", "U", m.ControlMapFile);
+                    if (!string.IsNullOrEmpty(m.SpecTexFile))
+                        mp.Add("P", "CGSS_SpecTexFile", "KString", "", "U", m.SpecTexFile);
+                    if (!string.IsNullOrEmpty(m.EnvTexFile))
+                        mp.Add("P", "CGSS_EnvTexFile", "KString", "", "U", m.EnvTexFile);
 
                     if (m.ImageIndex >= 0 && m.ImageIndex < texIds.Length)
                         conns.Add("C", "OP", texIds[m.ImageIndex], matIds[i], "DiffuseColor");
+                    if (m.ControlMapIndex >= 0 && m.ControlMapIndex < texIds.Length)
+                        conns.Add("C", "OP", texIds[m.ControlMapIndex], matIds[i], "Maya|TEX_ao_map");
+                    if (m.SpecTexIndex >= 0 && m.SpecTexIndex < texIds.Length)
+                        conns.Add("C", "OP", texIds[m.SpecTexIndex], matIds[i], "SpecularColor");
+                    if (m.EnvTexIndex >= 0 && m.EnvTexIndex < texIds.Length)
+                        conns.Add("C", "OP", texIds[m.EnvTexIndex], matIds[i], "ReflectionColor");
+                    if (m.OutlineTexIndex >= 0 && m.OutlineTexIndex < texIds.Length && m.OutlineTexIndex != m.ImageIndex)
+                        conns.Add("C", "OP", texIds[m.OutlineTexIndex], matIds[i], "EmissiveColor");
                 }
 
                 // 5d. Geometries, Mesh Models & Skinning Deformers
@@ -1186,6 +1617,8 @@ namespace CGSSViewer.App
                     int vc = part.Positions.Length;
                     var vArr = new double[vc * 3];
                     var nArr = new double[vc * 3];
+                    var tArr = new double[vc * 3];
+                    var cArr = new double[vc * 4];
                     var uvArr = new double[vc * 2];
                     for (int i = 0; i < vc; i++)
                     {
@@ -1195,6 +1628,17 @@ namespace CGSSViewer.App
                         nArr[i * 3 + 0] = part.Normals[i].x;
                         nArr[i * 3 + 1] = part.Normals[i].y;
                         nArr[i * 3 + 2] = part.Normals[i].z;
+                        Vector3 on = (part.OutlineNormals != null && i < part.OutlineNormals.Length)
+                            ? part.OutlineNormals[i] : part.Normals[i];
+                        tArr[i * 3 + 0] = on.x;
+                        tArr[i * 3 + 1] = on.y;
+                        tArr[i * 3 + 2] = on.z;
+                        Color col = (part.Colors != null && i < part.Colors.Length)
+                            ? part.Colors[i] : new Color(1f, 0f, 0f, 1f);
+                        cArr[i * 4 + 0] = col.r;
+                        cArr[i * 4 + 1] = col.g;
+                        cArr[i * 4 + 2] = col.b;
+                        cArr[i * 4 + 3] = col.a;
                         uvArr[i * 2 + 0] = part.Uvs[i].x;
                         uvArr[i * 2 + 1] = part.Uvs[i].y;
                     }
@@ -1247,6 +1691,23 @@ namespace CGSSViewer.App
                     ln.Add("ReferenceInformationType", "Direct");
                     ln.Add("Normals", nArr);
 
+                    // Exact unnormalized CGSS welded outline extrusion normal (baked crease-weight length preserved)
+                    var lt = geo.Add("LayerElementTangent", 0);
+                    lt.Add("Version", 101);
+                    lt.Add("Name", "CGSS_OutlineNormal");
+                    lt.Add("MappingInformationType", "ByVertice");
+                    lt.Add("ReferenceInformationType", "Direct");
+                    lt.Add("Tangents", tArr);
+
+                    // Per-vertex RGBA color (R = outline width mask, G = outline Z-offset scale)
+                    var lc = geo.Add("LayerElementColor", 0);
+                    lc.Add("Version", 101);
+                    lc.Add("Name", "CGSS_OutlineMask");
+                    lc.Add("MappingInformationType", "ByPolygonVertex");
+                    lc.Add("ReferenceInformationType", "IndexToDirect");
+                    lc.Add("Colors", cArr);
+                    lc.Add("ColorIndex", uvIdx);
+
                     var luv = geo.Add("LayerElementUV", 0);
                     luv.Add("Version", 101);
                     luv.Add("Name", "UVMap");
@@ -1265,6 +1726,8 @@ namespace CGSSViewer.App
                     var layer = geo.Add("Layer", 0);
                     layer.Add("Version", 100);
                     var leN = layer.Add("LayerElement"); leN.Add("Type", "LayerElementNormal"); leN.Add("TypedIndex", 0);
+                    var leT = layer.Add("LayerElement"); leT.Add("Type", "LayerElementTangent"); leT.Add("TypedIndex", 0);
+                    var leC = layer.Add("LayerElement"); leC.Add("Type", "LayerElementColor"); leC.Add("TypedIndex", 0);
                     var leU = layer.Add("LayerElement"); leU.Add("Type", "LayerElementUV"); leU.Add("TypedIndex", 0);
                     var leM = layer.Add("LayerElement"); leM.Add("Type", "LayerElementMaterial"); leM.Add("TypedIndex", 0);
 
@@ -1274,6 +1737,7 @@ namespace CGSSViewer.App
                     mp.Add("P", "Lcl Translation", "Lcl Translation", "", "A", 0.0, 0.0, 0.0);
                     mp.Add("P", "Lcl Rotation", "Lcl Rotation", "", "A", 0.0, 0.0, 0.0);
                     mp.Add("P", "Lcl Scaling", "Lcl Scaling", "", "A", 1.0, 1.0, 1.0);
+                    mp.Add("P", "Visibility", "Visibility", "", "A", part.InitiallyVisible ? 1.0 : 0.0);
                     mdl.Add("Shading", true);
                     mdl.Add("Culling", "CullingOff");
 
@@ -1361,7 +1825,9 @@ namespace CGSSViewer.App
                     bw.Write(FbxFooterTail);
                 }
 
-                Debug.Log($"[export] wrote {outPath} (Binary FBX 7.4: {rig.Parts.Count} meshes, {boneCount} bones, {totalDeformers} deformers, {rig.Images.Count} textures)");
+                string safeStem = Sanitize(stem);
+                WriteCgssSidecar(rig, outDir, safeStem);
+                Debug.Log($"[export] wrote {outPath} (Binary FBX 7.4: {rig.Parts.Count} meshes, {boneCount} bones, {totalDeformers} deformers, {rig.Images.Count} textures, {rig.FacialPresets.Count} face presets)");
                 return true;
             }
             catch (Exception e)
@@ -1525,7 +1991,7 @@ namespace CGSSViewer.App
             error = null;
             try
             {
-                var rig = BuildExportRig(root, out error);
+                var rig = BuildExportRig(root, null, out error);
                 if (rig == null) return false;
                 Directory.CreateDirectory(outDir);
 
@@ -1539,12 +2005,19 @@ namespace CGSSViewer.App
                 foreach (var m in rig.Materials)
                 {
                     mtl.AppendLine($"newmtl {SanitizeObjToken(m.Name)}");
-                    mtl.AppendLine("Ka 0.2 0.2 0.2");
-                    mtl.AppendLine("Kd 1.0 1.0 1.0");
-                    mtl.AppendLine("Ks 0.05 0.05 0.05");
+                    mtl.AppendLine("Ka 0.25 0.25 0.25");
+                    mtl.AppendLine($"Kd {F(m.Tint.r)} {F(m.Tint.g)} {F(m.Tint.b)}");
+                    mtl.AppendLine($"Ks {F(m.SpecColor.r)} {F(m.SpecColor.g)} {F(m.SpecColor.b)}");
+                    mtl.AppendLine($"Ns {F(Mathf.Max(1f, m.SpecPower))}");
                     mtl.AppendLine("d 1.0");
                     if (!string.IsNullOrEmpty(m.TextureFile))
                         mtl.AppendLine($"map_Kd {m.TextureFile}");
+                    if (!string.IsNullOrEmpty(m.SpecTexFile))
+                        mtl.AppendLine($"map_Ks {m.SpecTexFile}");
+                    if (!string.IsNullOrEmpty(m.ControlMapFile))
+                        mtl.AppendLine($"# CGSS_ControlMap {m.ControlMapFile}");
+                    if (!string.IsNullOrEmpty(m.EnvTexFile))
+                        mtl.AppendLine($"# CGSS_EnvMap {m.EnvTexFile}");
                     mtl.AppendLine();
                 }
                 File.WriteAllText(Path.Combine(outDir, mtlFile), mtl.ToString(), new UTF8Encoding(false));
@@ -1556,6 +2029,7 @@ namespace CGSSViewer.App
                 int baseIndex = 1;
                 foreach (var part in rig.Parts)
                 {
+                    if (!part.InitiallyVisible) continue;
                     obj.AppendLine($"o {SanitizeObjToken(part.Name)}");
                     for (int i = 0; i < part.Positions.Length; i++)
                     {
@@ -1703,6 +2177,229 @@ namespace CGSSViewer.App
             }
         }
 
+        static Color32[] ReadTexturePixels(Texture source, out int width, out int height)
+        {
+            width = 0; height = 0;
+            if (source == null) return null;
+            if (source is Texture2D t2d && t2d.isReadable)
+            {
+                try
+                {
+                    width = t2d.width; height = t2d.height;
+                    return t2d.GetPixels32();
+                }
+                catch (Exception) { }
+            }
+
+            RenderTexture prev = RenderTexture.active;
+            RenderTexture rt = null;
+            Texture2D copy = null;
+            try
+            {
+                width = Mathf.Max(1, source.width);
+                height = Mathf.Max(1, source.height);
+                rt = RenderTexture.GetTemporary(width, height, 0, RenderTextureFormat.ARGB32);
+                RenderTexture.active = rt;
+                Graphics.Blit(source, rt);
+                copy = new Texture2D(width, height, TextureFormat.RGBA32, false);
+                copy.ReadPixels(new Rect(0, 0, width, height), 0, 0);
+                copy.Apply();
+                return copy.GetPixels32();
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[export] pixel readback '{source.name}' failed: {e.Message}");
+                return null;
+            }
+            finally
+            {
+                RenderTexture.active = prev;
+                if (rt != null) RenderTexture.ReleaseTemporary(rt);
+                if (copy != null) UnityEngine.Object.DestroyImmediate(copy);
+            }
+        }
+
+        /// <summary>Composites Cygames split-alpha RGB + Alpha textures (e.g. M_Cheek) into one RGBA PNG.</summary>
+        static byte[] EncodeSplitAlphaTextureToPng(Texture rgbTex, Texture alphaTex)
+        {
+            var rgb = ReadTexturePixels(rgbTex, out int rw, out int rh);
+            var alp = ReadTexturePixels(alphaTex, out int aw, out int ah);
+            if (rgb == null || alp == null || rw <= 0 || rh <= 0 || aw <= 0 || ah <= 0) return null;
+
+            Texture2D merged = null;
+            try
+            {
+                var outPx = new Color32[rw * rh];
+                for (int y = 0; y < rh; y++)
+                {
+                    int ay = Mathf.Clamp((y * ah) / rh, 0, ah - 1);
+                    for (int x = 0; x < rw; x++)
+                    {
+                        int ax = Mathf.Clamp((x * aw) / rw, 0, aw - 1);
+                        Color32 c = rgb[y * rw + x];
+                        byte a = alp[ay * aw + ax].r;
+                        outPx[y * rw + x] = new Color32(c.r, c.g, c.b, a);
+                    }
+                }
+                merged = new Texture2D(rw, rh, TextureFormat.RGBA32, false);
+                merged.SetPixels32(outPx);
+                merged.Apply();
+                return merged.EncodeToPNG();
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[export] split-alpha composite failed: {e.Message}");
+                return null;
+            }
+            finally
+            {
+                if (merged != null) UnityEngine.Object.DestroyImmediate(merged);
+            }
+        }
+
+        static string ColorJson(Color c) => $"[{F(c.r)},{F(c.g)},{F(c.b)},{F(c.a)}]";
+
+        static string BuildCgssMaterialJson(RigMaterial m, int ctrlTexIdx, int specTexIdx, int envTexIdx, int outTexIdx)
+        {
+            var sb = new StringBuilder(512);
+            sb.Append('{');
+            sb.Append($"\"name\":\"{Escape(m.Name)}\"");
+            sb.Append($",\"shaderKind\":\"{Escape(m.ShaderKind)}\"");
+            sb.Append($",\"isBlend\":{(m.IsBlend ? "true" : "false")}");
+            sb.Append($",\"isCheek\":{(m.IsCheek ? "true" : "false")}");
+            sb.Append($",\"cheekInitiallyHidden\":{(m.CheekInitiallyHidden ? "true" : "false")}");
+            sb.Append($",\"isRich\":{(m.IsRich ? "true" : "false")}");
+            sb.Append($",\"useTangentNormal\":{(m.UseTangentNormal ? "true" : "false")}");
+            if (!string.IsNullOrEmpty(m.TextureFile)) sb.Append($",\"mainTex\":\"{Escape(m.TextureFile)}\"");
+            if (!string.IsNullOrEmpty(m.ControlMapFile)) sb.Append($",\"controlMap\":\"{Escape(m.ControlMapFile)}\"");
+            if (!string.IsNullOrEmpty(m.SpecTexFile)) sb.Append($",\"specTex\":\"{Escape(m.SpecTexFile)}\"");
+            if (!string.IsNullOrEmpty(m.EnvTexFile)) sb.Append($",\"envTex\":\"{Escape(m.EnvTexFile)}\"");
+            if (!string.IsNullOrEmpty(m.OutlineTexFile)) sb.Append($",\"outlineTex\":\"{Escape(m.OutlineTexFile)}\"");
+            if (ctrlTexIdx >= 0) sb.Append($",\"controlMapTextureIndex\":{ctrlTexIdx}");
+            if (specTexIdx >= 0) sb.Append($",\"specTexTextureIndex\":{specTexIdx}");
+            if (envTexIdx >= 0) sb.Append($",\"envTexTextureIndex\":{envTexIdx}");
+            if (outTexIdx >= 0) sb.Append($",\"outlineTexTextureIndex\":{outTexIdx}");
+
+            sb.Append($",\"tint\":{ColorJson(m.Tint)}");
+            sb.Append($",\"charaColor\":{ColorJson(m.CharaColor)}");
+            sb.Append($",\"cutoff\":{F(m.Cutoff)}");
+
+            sb.Append($",\"disableSpecular\":{(m.DisableSpecular ? "true" : "false")}");
+            sb.Append($",\"specColor\":{ColorJson(m.SpecColor)}");
+            sb.Append($",\"specPower\":{F(m.SpecPower)}");
+            sb.Append($",\"specRate\":{F(m.SpecRate)}");
+
+            sb.Append($",\"rimNormalAdjust\":{F(m.RimNormalAdjust)}");
+            sb.Append($",\"rimPower\":{F(m.RimPower)}");
+            sb.Append($",\"rimRate\":{F(m.RimRate)}");
+            sb.Append($",\"rimColor\":{ColorJson(m.RimColor)}");
+            sb.Append($",\"rimColorMulti\":{ColorJson(m.RimColorMulti)}");
+            sb.Append($",\"rimShadow\":{F(m.RimShadow)}");
+            sb.Append($",\"rimSpecRate\":{F(m.RimSpecRate)}");
+            sb.Append($",\"defaultRimMask\":{F(m.DefaultRimMask)}");
+
+            sb.Append($",\"envRate\":{F(m.EnvRate)}");
+            sb.Append($",\"envBias\":{F(m.EnvBias)}");
+            sb.Append($",\"globalEnvColor\":{ColorJson(m.GlobalEnvColor)}");
+
+            sb.Append($",\"outlineWidth\":{F(m.OutlineWidth)}");
+            sb.Append($",\"outlineDarkness\":{F(m.OutlineDarkness)}");
+            sb.Append($",\"outlineZOffset\":{F(m.OutlineZOffset)}");
+
+            sb.Append($",\"isFlake\":{(m.IsFlake ? "true" : "false")}");
+            if (m.IsFlake)
+            {
+                sb.Append($",\"flakeDecrease\":{F(m.FlakeDecrease)}");
+                sb.Append($",\"flakePower\":{F(m.FlakePower)}");
+                sb.Append($",\"flakeCalcedColor\":{ColorJson(m.FlakeCalcedColor)}");
+            }
+
+            sb.Append($",\"isLuminous\":{(m.IsLuminous ? "true" : "false")}");
+            if (m.IsLuminous)
+            {
+                sb.Append($",\"lumBaseColor\":{ColorJson(m.LumBaseColor)}");
+                sb.Append($",\"lumChGColor\":{ColorJson(m.LumChGColor)}");
+                sb.Append($",\"lumRange\":{F(m.LumRange)}");
+                sb.Append($",\"lumHighLight\":{F(m.LumHighLight)}");
+                sb.Append($",\"lumScrPos\":{F(m.LumScrPos)}");
+                sb.Append($",\"lumScrollAxis\":{F(m.LumScrollAxis)}");
+                if (m.HasLumAnim)
+                {
+                    sb.Append($",\"lumScrSpd\":{F(m.LumScrSpd)}");
+                    sb.Append($",\"lumScrRev\":{(m.LumScrRev ? "true" : "false")}");
+                    sb.Append(",\"lumCurve\":[");
+                    for (int k = 0; k < m.LumCurvePtCnt && m.LumCurvePts != null && k < m.LumCurvePts.Length; k++)
+                    {
+                        if (k > 0) sb.Append(',');
+                        var p = m.LumCurvePts[k];
+                        sb.Append($"[{F(p.x)},{F(p.y)},{F(p.z)},{F(p.w)}]");
+                    }
+                    sb.Append(']');
+                }
+            }
+
+            sb.Append('}');
+            return sb.ToString();
+        }
+
+        static string BuildFacialPresetsJson(ExportRig rig)
+        {
+            var sb = new StringBuilder();
+            sb.Append('{');
+            for (int i = 0; i < rig.FacialPresets.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                var p = rig.FacialPresets[i];
+                sb.Append($"\"{Escape(p.Name)}\":{{");
+                for (int j = 0; j < p.Bones.Count; j++)
+                {
+                    if (j > 0) sb.Append(',');
+                    var bd = p.Bones[j];
+                    sb.Append($"\"{Escape(bd.BoneName)}\":{{\"pos\":[{F(bd.LocalPos.x)},{F(bd.LocalPos.y)},{F(bd.LocalPos.z)}],\"rot\":[{F(bd.LocalRot.x)},{F(bd.LocalRot.y)},{F(bd.LocalRot.z)},{F(bd.LocalRot.w)}]}}");
+                }
+                sb.Append('}');
+            }
+            sb.Append('}');
+            return sb.ToString();
+        }
+
+        static void WriteCgssSidecar(ExportRig rig, string outDir, string safeStem)
+        {
+            try
+            {
+                var sb = new StringBuilder(1 << 14);
+                sb.Append("{\n");
+                sb.Append($"  \"schema\": \"cgss-model-metadata-v1\",\n");
+                sb.Append($"  \"stem\": \"{Escape(safeStem)}\",\n");
+                sb.Append($"  \"boneCount\": {rig.Bones.Count},\n");
+                sb.Append($"  \"imageCount\": {rig.Images.Count},\n");
+                sb.Append("  \"parts\": [\n");
+                for (int i = 0; i < rig.Parts.Count; i++)
+                {
+                    var p = rig.Parts[i];
+                    sb.Append($"    {{\"name\":\"{Escape(p.Name)}\",\"vertices\":{p.Positions.Length},\"initiallyVisible\":{(p.InitiallyVisible ? "true" : "false")},\"isCheek\":{(p.IsCheek ? "true" : "false")},\"hasVertexColors\":{(p.HasVertexColors ? "true" : "false")}}}");
+                    sb.Append(i + 1 < rig.Parts.Count ? ",\n" : "\n");
+                }
+                sb.Append("  ],\n");
+                sb.Append("  \"materials\": [\n");
+                for (int i = 0; i < rig.Materials.Count; i++)
+                {
+                    sb.Append("    ");
+                    sb.Append(BuildCgssMaterialJson(rig.Materials[i], -1, -1, -1, -1));
+                    sb.Append(i + 1 < rig.Materials.Count ? ",\n" : "\n");
+                }
+                sb.Append("  ],\n");
+                sb.Append($"  \"facialPresets\": {BuildFacialPresetsJson(rig)}\n");
+                sb.Append("}\n");
+
+                File.WriteAllText(Path.Combine(outDir, safeStem + ".cgss.json"), sb.ToString(), new UTF8Encoding(false));
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[export] sidecar write failed: {e.Message}");
+            }
+        }
+
         static string UniqueToken(string raw, string fallback, HashSet<string> used)
         {
             string baseName = SanitizeObjToken(string.IsNullOrWhiteSpace(raw) ? fallback : raw);
@@ -1794,6 +2491,20 @@ namespace CGSSViewer.App
             {
                 WriteF32(b, i * 8 + 0, arr[i].x);
                 WriteF32(b, i * 8 + 4, arr[i].y);
+            }
+            return b;
+        }
+
+        static byte[] WriteColor4(Color[] arr, int count)
+        {
+            var b = new byte[count * 16];
+            for (int i = 0; i < count; i++)
+            {
+                Color c = (arr != null && i < arr.Length) ? arr[i] : new Color(1f, 0f, 0f, 1f);
+                WriteF32(b, i * 16 + 0, c.r);
+                WriteF32(b, i * 16 + 4, c.g);
+                WriteF32(b, i * 16 + 8, c.b);
+                WriteF32(b, i * 16 + 12, c.a);
             }
             return b;
         }

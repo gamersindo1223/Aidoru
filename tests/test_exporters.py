@@ -83,7 +83,8 @@ class TestExporters(unittest.TestCase):
             with Image.open(gltf_dir / doc["images"][0]["uri"]) as img:
                 self.assertGreater(img.width, 0)
 
-            # Binary FBX 7.4 must match bone count, have Skin+Cluster deformers, and deform Head on pose
+            # Binary FBX 7.4 must match bone count, have Skin+Cluster deformers, deform Head on pose,
+            # and embed full CGSS lightmap/control, spec, env matcap, outline normal, vertex color & facial preset data
             fbx_stats = reports["fbx"].stats
             self.assertEqual(fbx_stats["fbx_format"], "binary_7400")
             self.assertEqual(fbx_stats["bones"], reports["glb"].stats["bones"])
@@ -91,6 +92,13 @@ class TestExporters(unittest.TestCase):
             self.assertGreater(fbx_stats["clusters"], 50)
             self.assertGreater(fbx_stats["head_pose_disp_m"], 0.02)
             self.assertGreater(reports["glb"].stats["head_pose_disp_m"], 0.02)
+            self.assertGreaterEqual(fbx_stats["outline_normal_geos"], 2)
+            self.assertGreaterEqual(fbx_stats["vertex_color_geos"], 2)
+            self.assertGreaterEqual(fbx_stats["env_maps"], 2)
+            self.assertGreaterEqual(fbx_stats["facial_presets"], 5)
+            if chara == "0234":
+                self.assertGreaterEqual(fbx_stats["control_maps"], 3)
+                self.assertGreaterEqual(fbx_stats["spec_maps"], 3)
 
             # All 4 formats must produce identical world bounding height
             heights = [rep.stats["height_m"] for rep in reports.values()]
