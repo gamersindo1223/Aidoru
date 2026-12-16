@@ -118,6 +118,7 @@
     <span id="statusText" class="sub">Loading exported models...</span>
     <span class="spacer"></span>
     <button id="btnCompare">Side-by-Side In-Game Ref</button>
+    <button id="btnFaceCam">Face Close-Up</button>
     <button id="btnMatchCam">Match In-Game Cam</button>
     <button id="btnResetCam">Reset Cam</button>
     <button id="btnHidePanels">Hide UI</button>
@@ -709,12 +710,11 @@ function loadRawTex(url) {
 function getKeyLightDir() {
   const elev = Number(document.getElementById('rngElev').value) * Math.PI / 180;
   const azim = Number(document.getElementById('rngAzim').value) * Math.PI / 180;
-  // Convert Unity Euler(elev, azim, 0) forward vector -> light direction (source pos) in right-handed space
-  // Unity Light dir (to light) = -(R_y(azim)*R_x(elev)*(0,0,1)) reflected X -> right-handed
-  const fx = Math.sin(azim) * Math.cos(elev);
-  const fy = -Math.sin(elev);
-  const fz = Math.cos(azim) * Math.cos(elev);
-  return new THREE.Vector3(fx, -fy, -fz).normalize();
+  // CGSS idols face +Z; place key light in front (+Z), elevated (+Y), offset by azimuth (X)
+  const lx = Math.sin(azim) * Math.cos(elev);
+  const ly = Math.sin(elev);
+  const lz = Math.cos(azim) * Math.cos(elev);
+  return new THREE.Vector3(lx, ly, lz).normalize();
 }
 
 function updateLightingAndUniforms() {
@@ -1356,6 +1356,22 @@ for (const [id] of BONE_SLIDERS) {
   document.getElementById(id).addEventListener('input', applyManualBoneOffsets);
 }
 document.getElementById('btnResetPose').onclick = resetBonePoser;
+function focusFaceCamera() {
+  const head = boneByName.get('Head');
+  const pos = new THREE.Vector3(0, 1.48, 0);
+  if (head) {
+    head.getWorldPosition(pos);
+    pos.y += 0.08;
+  }
+  controls.target.copy(pos);
+  camera.position.set(pos.x, pos.y + 0.03, pos.z + 0.78);
+  camera.fov = 26;
+  document.getElementById('rngFov').value = '26';
+  camera.updateProjectionMatrix();
+  controls.update();
+}
+
+document.getElementById('btnFaceCam').onclick = focusFaceCamera;
 document.getElementById('btnMatchCam').onclick = () => {
   if (!loadedRoot) return;
   const b = new THREE.Box3().setFromObject(loadedRoot);
@@ -1473,6 +1489,9 @@ animate();
     if (params.get('mode')) {
       document.getElementById('selRenderMode').value = params.get('mode');
       updateLightingAndUniforms();
+    }
+    if (params.get('closeup') === '1') {
+      focusFaceCamera();
     }
     if (params.get('face')) {
       applyFacialPreset(params.get('face'));

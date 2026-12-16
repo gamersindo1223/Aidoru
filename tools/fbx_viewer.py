@@ -50,7 +50,7 @@ def discover_exports(export_root: Path) -> List[Dict[str, Any]]:
             list(sub.glob("*.fbx")) + list(sub.glob("*.glb")) + list(sub.glob("*.gltf"))
         ):
             size_bytes = model_file.stat().st_size
-            if size_bytes < 128:
+            if size_bytes < 4096:
                 continue
             sidecar = model_file.with_suffix(".cgss.json")
             rel = f"{sub.name}/{model_file.name}"
