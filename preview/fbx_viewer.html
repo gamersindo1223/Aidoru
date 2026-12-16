@@ -990,9 +990,12 @@ async function finalizeLoadedModel(root, format, sidecar, baseUrl, fbxOutlineMap
     return null;
   }
 
-  // Index bones & rest transforms
+  // Index bones & rest transforms.
+  // Note: Three.js FBXLoader duplicates bones shared across multiple SkinnedMeshes
+  // as nested children with identical names; keeping the OUTERMOST (first-visited)
+  // bone guarantees rotating it drives ALL meshes, cheek overlays, and child bones!
   root.traverse(obj => {
-    if (obj.isBone) {
+    if (obj.isBone && !boneByName.has(obj.name)) {
       boneByName.set(obj.name, obj);
       boneRest.set(obj.name, {
         pos: obj.position.clone(),
@@ -1242,8 +1245,8 @@ const BONE_SLIDERS = [
   ['boneHeadX', 'valHeadX', 'Head', 'x'],
   ['boneNeckY', 'valNeckY', 'Neck', 'y'],
   ['boneChestY', 'valChestY', 'Chest', 'y'],
-  ['boneArmL', 'valArmL', 'Shoulder_L', 'z'],
-  ['boneArmR', 'valArmR', 'Shoulder_R', 'z'],
+  ['boneArmL', 'valArmL', 'Arm_L', 'z'],
+  ['boneArmR', 'valArmR', 'Arm_R', 'z'],
 ];
 
 function applyManualBoneOffsets() {
