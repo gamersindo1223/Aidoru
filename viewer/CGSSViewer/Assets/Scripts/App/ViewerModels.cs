@@ -300,7 +300,7 @@ namespace CGSSViewer.App
             }
 
             int gen = NextGen("uma");
-            _gameStatusText["uma"] = "Scanning protected Uma Musume data...";
+            _gameStatusText["uma"] = "Scanning umamusume db...";
             if (_activeGameKey == "uma") _modelMessage = _gameStatusText["uma"];
 
             UmaModels.Entry[] entries = null;
@@ -1166,7 +1166,7 @@ namespace CGSSViewer.App
                 if (GUI.Button(new Rect(impRow.xMax - 52f, impRow.y, 52f, 19), "Cancel", UiTheme.Button))
                     CancelModelImport();
             }
-            else if (!string.IsNullOrEmpty(_modelMessage))
+            else if (!string.IsNullOrEmpty(_modelMessage) && !IsGameScanning(_activeGameKey))
             {
                 GUI.Label(Row(17), new GUIContent(_modelMessage, _modelMessage), UiTheme.Hint);
             }
@@ -1187,7 +1187,7 @@ namespace CGSSViewer.App
             _filter = _outfitFilter = "";
             _selectedUmaChara = null;
             _modelScroll = _outfitScroll = Vector2.zero;
-            if (IsGameScanning(key)) _modelMessage = $"Scanning {GameTitle(key)}...";
+            if (IsGameScanning(key)) _modelMessage = key == "uma" ? "Scanning umamusume db..." : $"Scanning {GameTitle(key)}...";
             else if (key == "uma" && _umaGroups.Length > 0)
                 _modelMessage = $"Uma: {_umaGroups.Length} chars · {_umaEntries.Length} outfits";
             else if (key == "pjsk" && _sekaiEntries.Length > 0)
@@ -1332,7 +1332,7 @@ namespace CGSSViewer.App
                 }
 
                 ry += 6f;
-                if (GUI.Button(RRow(30f), IsGameScanning("uma") ? "Scanning Uma Musume…" : "Save & Load Uma Musume Models", UiTheme.ButtonActive))
+                if (GUI.Button(RRow(30f), IsGameScanning("uma") ? "Scanning umamusume db..." : "Save & Load Uma Musume Models", UiTheme.ButtonActive))
                 {
                     _activeGameKey = "uma";
                     StartUmaScanAsync(refresh: true, savePrefs: true);
@@ -1419,7 +1419,7 @@ namespace CGSSViewer.App
 
             if (IsGameScanning("uma"))
             {
-                GUI.Label(Row(36), "Scanning Uma Musume protected database in background…", UiTheme.Subtitle);
+                GUI.Label(Row(36), "Scanning umamusume db...", UiTheme.Subtitle);
                 return;
             }
             if (_umaGroups.Length == 0)
