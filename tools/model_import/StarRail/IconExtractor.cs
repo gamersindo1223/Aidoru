@@ -121,6 +121,104 @@ internal static class IconExtractor
         ["8008"] = new[] { "playergirl" },
     };
 
+    internal static void ExtractPjskIcons(string dataDir, string outDir)
+    {
+        var sw = Stopwatch.StartNew();
+        Directory.CreateDirectory(outDir);
+
+        var portraitKeys = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["profile_chr_icon_ichika"] = 1, ["profile_chr_icon_saki"] = 2, ["profile_chr_icon_honami"] = 3,
+            ["profile_chr_icon_shiho"] = 4, ["profile_chr_icon_minori"] = 5, ["profile_chr_icon_haruka"] = 6,
+            ["profile_chr_icon_airi"] = 7, ["profile_chr_icon_shizuku"] = 8, ["profile_chr_icon_kohane"] = 9,
+            ["profile_chr_icon_an"] = 10, ["profile_chr_icon_akito"] = 11, ["profile_chr_icon_touya"] = 12,
+            ["profile_chr_icon_tsukasa"] = 13, ["profile_chr_icon_emu"] = 14, ["profile_chr_icon_nene"] = 15,
+            ["profile_chr_icon_rui"] = 16, ["profile_chr_icon_kanade"] = 17, ["profile_chr_icon_mafuyu"] = 18,
+            ["profile_chr_icon_ena"] = 19, ["profile_chr_icon_mizuki"] = 20, ["profile_chr_icon_miku"] = 21,
+            ["profile_chr_icon_rin"] = 22, ["profile_chr_icon_len"] = 23, ["profile_chr_icon_luka"] = 24,
+            ["profile_chr_icon_meiko"] = 25, ["profile_chr_icon_kaito"] = 26,
+        };
+
+        const string bundleName = "custom_profile/character_icon";
+        string d4, h;
+        using (var md5 = MD5.Create())
+        {
+            d4 = Convert.ToHexString(md5.ComputeHash(Encoding.UTF8.GetBytes("custom_profile"))).ToLowerInvariant()[..4];
+            h = Convert.ToHexString(md5.ComputeHash(Encoding.UTF8.GetBytes(bundleName))).ToLowerInvariant();
+        }
+
+        string fullData = Path.GetFullPath(dataDir);
+        string[] candidates =
+        {
+            Path.Combine(fullData, d4, h),
+            Path.GetFullPath(Path.Combine(fullData, "..", "..", "data", d4, h)),
+            Path.GetFullPath(Path.Combine(fullData, "cache", "data", d4, h)),
+        };
+        string srcFile = candidates.FirstOrDefault(File.Exists);
+        if (srcFile == null)
+            throw new FileNotFoundException("ProSek custom_profile/character_icon bundle not found.");
+
+        byte[] raw = File.ReadAllBytes(srcFile);
+        byte[] payload;
+        if (raw.Length > 8 && raw[0] == (byte)'U' && raw[1] == (byte)'n' && raw[2] == (byte)'i' && raw[3] == (byte)'t' && raw[4] == (byte)'y')
+        {
+            payload = raw;
+        }
+        else
+        {
+            int flags = BitConverter.ToInt32(raw, 0);
+            if (flags != 0x10 && flags != 0x00)
+                throw new InvalidDataException("Unexpected ProSek bundle header.");
+            payload = new byte[raw.Length - 4];
+            Buffer.BlockCopy(raw, 4, payload, 0, payload.Length);
+            if (flags == 0x10)
+            {
+                int lim = Math.Min(128, payload.Length);
+                for (int i = 0; i < lim; i++)
+                    if ((i % 8) < 5) payload[i] ^= 0xFF;
+            }
+        }
+
+        string tmpBundle = Path.Combine(outDir, ".pjsk-icons-" + Guid.NewGuid().ToString("N") + ".unityfs");
+        try
+        {
+            File.WriteAllBytes(tmpBundle, payload);
+            Logger.Flags = LoggerEvent.None;
+            TypeFlags.SetTypes(new Dictionary<ClassIDType, (bool, bool)>
+            {
+                { ClassIDType.AssetBundle, (true, false) },
+                { ClassIDType.Texture2D, (true, false) },
+            });
+            var am = new AssetsManager
+            {
+                Game = GameManager.GetGame("Normal"),
+                Silent = true,
+                ResolveDependencies = false,
+                SpecifyUnityVersion = "2022.3.62f3",
+            };
+            int written = 0;
+            try
+            {
+                am.LoadFiles(new[] { tmpBundle }, mergeSplitAssets: false);
+                foreach (var tex in am.assetsFileList.SelectMany(af => af.Objects.OfType<Texture2D>()))
+                {
+                    if (string.IsNullOrEmpty(tex.m_Name) || !portraitKeys.TryGetValue(tex.m_Name, out int cid)) continue;
+                    string dest = Path.Combine(outDir, cid.ToString() + ".png");
+                    using var pngMs = tex.ConvertToStream(ImageFormat.Png, flip: true);
+                    if (pngMs == null) continue;
+                    File.WriteAllBytes(dest, pngMs.ToArray());
+                    written++;
+                }
+            }
+            finally { am.Clear(); }
+            Console.WriteLine($"[PJSK] Native icons extracted in {sw.Elapsed.TotalSeconds:F1}s: {written}/26 characters");
+        }
+        finally
+        {
+            try { if (File.Exists(tmpBundle)) File.Delete(tmpBundle); } catch { }
+        }
+    }
+
     internal static void ExtractHsrIcons(string gameDir, string catalogPath, string outDir)
     {
         var sw = Stopwatch.StartNew();

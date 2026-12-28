@@ -595,14 +595,45 @@ namespace CGSSViewer.App
             return result;
         }
 
+        public static string SekaiPortraitsDir()
+        {
+            string pRoot = PersistentDataRoot();
+            return string.IsNullOrEmpty(pRoot) ? "" : Path.Combine(pRoot, "models", "Sekai", "portraits");
+        }
+
         public static bool SupportsNativeIcons(string gameKey) =>
-            gameKey == "genshin" || gameKey == "honkai" || gameKey == "wuwa";
+            gameKey == "genshin" || gameKey == "honkai" || gameKey == "wuwa" || gameKey == "pjsk";
 
         public static void ExtractNativeIconsSync(string gameKey, GamePaths paths, string cacheDir, string catalogPath, CancellationToken token)
         {
             if (Environment.OSVersion.Platform != PlatformID.Win32NT) return;
             if (!SupportsNativeIcons(gameKey)) return;
-            if (paths == null || !IsValidInstallDir(gameKey, paths.DataDir)) return;
+            if (paths == null || string.IsNullOrWhiteSpace(paths.ToolsDir)) return;
+            if (gameKey == "pjsk")
+            {
+                if (string.IsNullOrWhiteSpace(paths.DataDir) || !Directory.Exists(paths.DataDir)) return;
+                string pjskOut = SekaiPortraitsDir();
+                if (string.IsNullOrWhiteSpace(pjskOut)) return;
+                string rt = Path.Combine(paths.ToolsDir, "dotnet", "dotnet.exe");
+                string rdr = FindReaderDll(paths.ToolsDir, "StarRail");
+                if (!File.Exists(rt) || rdr == null) return;
+                Directory.CreateDirectory(pjskOut);
+                string pjskArgs = QuoteArg(rdr) + " --extract-icons --game pjsk --game-dir " + QuoteArg(paths.DataDir) + " --out " + QuoteArg(pjskOut);
+                var pjskStart = new ProcessStartInfo(rt, pjskArgs) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = pjskOut };
+                pjskStart.EnvironmentVariables["DOTNET_ROOT"] = Path.GetDirectoryName(rt);
+                pjskStart.EnvironmentVariables["DOTNET_MULTILEVEL_LOOKUP"] = "0";
+                using var pjskProc = Process.Start(pjskStart);
+                if (pjskProc == null) return;
+                var pjskTimer = Stopwatch.StartNew();
+                while (!pjskProc.WaitForExit(200))
+                {
+                    if (!token.IsCancellationRequested && pjskTimer.Elapsed.TotalMinutes < 1.0) continue;
+                    SafeKill(pjskProc);
+                    return;
+                }
+                return;
+            }
+            if (!IsValidInstallDir(gameKey, paths.DataDir)) return;
             if (string.IsNullOrWhiteSpace(cacheDir) || string.IsNullOrWhiteSpace(catalogPath) || !File.Exists(catalogPath)) return;
 
             string project = ProjectName(gameKey);

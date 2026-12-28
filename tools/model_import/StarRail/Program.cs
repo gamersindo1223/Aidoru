@@ -176,16 +176,23 @@ internal static class Program
                 throw new ArgumentException(Usage);
         }
         if (!options.TryGetValue("--game", out var game) || !options.TryGetValue("--game-dir", out var rawGame) ||
-            !options.TryGetValue("--catalog", out var rawCatalog) || !options.TryGetValue("--out", out var rawOut))
+            !options.TryGetValue("--out", out var rawOut))
             throw new ArgumentException(Usage);
         Stage = "paths";
         string gameDir = LocalPath(rawGame);
-        string catalogPath = LocalPath(rawCatalog);
         string outDir = LocalPath(rawOut);
         CheckPath(gameDir);
-        CheckPath(catalogPath);
         if (Inside(outDir, gameDir))
             throw new IOException("--out must be outside the game directory.");
+        if (game.Equals("pjsk", StringComparison.OrdinalIgnoreCase) || game.Equals("sekai", StringComparison.OrdinalIgnoreCase))
+        {
+            IconExtractor.ExtractPjskIcons(gameDir, outDir);
+            return 0;
+        }
+        if (!options.TryGetValue("--catalog", out var rawCatalog))
+            throw new ArgumentException(Usage);
+        string catalogPath = LocalPath(rawCatalog);
+        CheckPath(catalogPath);
         if (game.Equals("starrail", StringComparison.OrdinalIgnoreCase) || game.Equals("honkai", StringComparison.OrdinalIgnoreCase))
         {
             IconExtractor.ExtractHsrIcons(gameDir, catalogPath, outDir);

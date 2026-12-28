@@ -653,8 +653,33 @@ namespace CGSSViewer.App
                         : "No cached characters found. " + GameHint("pjsk");
                     if (_activeGameKey == "pjsk")
                         _modelMessage = $"SEKAI: {_sekaiEntries.Length} characters";
+                    MaybeStartPjskIconExtract(data);
                 },
             };
+        }
+
+        void MaybeStartPjskIconExtract(string dataDir)
+        {
+            if (string.IsNullOrWhiteSpace(dataDir) || _sekaiEntries.Length == 0) return;
+            string pdir = ExternalModelCatalog.SekaiPortraitsDir();
+            if (string.IsNullOrEmpty(pdir)) return;
+            int existing = 0;
+            try { if (Directory.Exists(pdir)) existing = Directory.EnumerateFiles(pdir, "*.png").Count(); } catch { }
+            if (existing >= 20) return;
+            if (!_nativeIconExtractStarted.Add("pjsk")) return;
+
+            var paths = ExternalModelCatalog.ResolvePaths("pjsk", _umaConfigField, dataDir, _sekaiAssetsFolder);
+            _iconExtractCts ??= new CancellationTokenSource();
+            var token = _iconExtractCts.Token;
+            Task.Run(() =>
+            {
+                try
+                {
+                    ExternalModelCatalog.ExtractNativeIconsSync("pjsk", paths, null, null, token);
+                    if (!token.IsCancellationRequested) _nativeIconExtractDone.Enqueue("pjsk");
+                }
+                catch { }
+            }, token);
         }
 
         void StartCustomGmdlScanAsync(bool savePrefs)
@@ -844,7 +869,9 @@ namespace CGSSViewer.App
             PollModelImport();
             while (_nativeIconExtractDone.TryDequeue(out string doneGame))
             {
-                if (!IsGameScanning(doneGame))
+                if (doneGame == "pjsk")
+                    SekaiModels.ClearPortraitMisses();
+                else if (!IsGameScanning(doneGame))
                     StartGmdlScanAsync(doneGame, savePrefs: false);
             }
         }
@@ -1911,7 +1938,8 @@ namespace CGSSViewer.App
                     e.Id.IndexOf(_filter, StringComparison.OrdinalIgnoreCase) >= 0).ToArray();
 
             string currentId = _models[slot].Kind == GuestKind.Sekai ? _models[slot].Id : null;
-            bool anyPortrait = matches.Length > 0 && SekaiModels.GetPortrait(_sekaiDataFolder, matches[0].CharacterId) != null;
+            string pdir = ExternalModelCatalog.SekaiPortraitsDir();
+            bool anyPortrait = matches.Length > 0 && !string.IsNullOrEmpty(pdir) && SekaiModels.GetPortrait(pdir, matches[0].CharacterId) != null;
             float rowH = anyPortrait ? 38f : 26f;
             var area = new Rect(r.x, y, r.width, Mathf.Max(40f, r.yMax - y));
             float w = r.width - 18f;
@@ -1927,7 +1955,7 @@ namespace CGSSViewer.App
                 if (anyPortrait)
                 {
                     btnX = 38f;
-                    var ptex = SekaiModels.GetPortrait(_sekaiDataFolder, e.CharacterId);
+                    var ptex = SekaiModels.GetPortrait(pdir, e.CharacterId);
                     if (ptex) GUI.DrawTexture(new Rect(2f, rowRect.y + 1f, 34f, 34f), ptex, ScaleMode.ScaleToFit);
                 }
                 string txt = anyPortrait ? e.Name : $"[SEKAI] {e.Name}";

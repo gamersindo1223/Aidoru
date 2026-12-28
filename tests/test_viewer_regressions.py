@@ -87,9 +87,8 @@ class TestViewerRegressions(unittest.TestCase):
         self.assertIn("SekaiModels.GetPortrait(", vm_src)
 
         sekai_src = (APP_SCRIPTS / "SekaiModels.cs").read_text(encoding="utf-8")
-        self.assertIn("custom_profile/character_icon", sekai_src)
-        for cid in range(1, 27):
-            self.assertIn(f"[{cid}] =", sekai_src, f"Missing PJSK portrait key for character {cid}")
+        self.assertIn("ExternalModelCatalog.LoadPortrait(path)", sekai_src)
+        self.assertNotIn("TryLoadPortraitBundle", sekai_src, "Android PJSK portrait bundle cannot load directly on Windows Unity")
 
         wuwa_src = (MODEL_IMPORT / "WuWa" / "Program.cs").read_text(encoding="utf-8")
         self.assertIn("--extract-icons", wuwa_src)
@@ -100,16 +99,20 @@ class TestViewerRegressions(unittest.TestCase):
         icon_ext = (MODEL_IMPORT / "StarRail" / "IconExtractor.cs").read_text(encoding="utf-8")
         self.assertIn("ExtractHsrIcons", icon_ext)
         self.assertIn("ExtractGenshinIcons", icon_ext)
+        self.assertIn("ExtractPjskIcons", icon_ext)
+        self.assertIn("custom_profile/character_icon", icon_ext)
+        for cid in range(1, 27):
+            self.assertIn(f"= {cid}", icon_ext, f"Missing PJSK portrait key for character {cid}")
 
         # If local extracted portraits exist on this machine, verify they are valid PNGs.
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:
             models_root = Path(local_app_data).parent / "LocalLow" / "DefaultCompany" / "CGSSViewer" / "models"
-            for proj in ("Genshin", "StarRail", "WuWa"):
+            for proj, min_count in (("Genshin", 50), ("StarRail", 50), ("WuWa", 50), ("Sekai", 26)):
                 pdir = models_root / proj / "portraits"
                 if pdir.is_dir():
                     pngs = list(pdir.glob("*.png"))
-                    self.assertGreater(len(pngs), 50, f"Expected native PNG icons in {pdir}")
+                    self.assertGreaterEqual(len(pngs), min_count, f"Expected native PNG icons in {pdir}")
                     sample = pngs[0].read_bytes()[:8]
                     self.assertEqual(sample, b"\x89PNG\r\n\x1a\n", f"Invalid PNG header in {pngs[0]}")
 
