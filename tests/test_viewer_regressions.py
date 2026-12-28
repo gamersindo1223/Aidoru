@@ -150,6 +150,25 @@ class TestViewerRegressions(unittest.TestCase):
         self.assertIn("Scanning umamusume db...", vm_src)
         self.assertNotIn("Scanning Uma Musume protected database in background", vm_src)
 
+    def test_video_recording_async_realtime_and_explorer(self) -> None:
+        vr_src = (APP_SCRIPTS / "VideoRecorder.cs").read_text(encoding="utf-8")
+        va_src = (APP_SCRIPTS / "ViewerApp.cs").read_text(encoding="utf-8")
+
+        # Non-blocking capture + background writer + fast encode preset + always vflip.
+        self.assertIn("AsyncGPUReadback.Request", vr_src)
+        self.assertIn("VideoRecorderWriter", vr_src)
+        self.assertIn("-vf vflip -c:v libx264 -preset veryfast", vr_src)
+        # Interactive recording must not force Time.captureFramerate (causes speedup/slowdown).
+        self.assertIn("bool useFixedTimestep = false", vr_src)
+        self.assertIn("if (_useFixedTimestep)\n                    Time.captureFramerate = _fps;", vr_src)
+        self.assertIn("ComputeRealtimeRepeat(", vr_src)
+
+        # Interactive StartRecording must use realtime mode, and StopRecording must reveal output in Explorer.
+        self.assertIn("useFixedTimestep: false", va_src)
+        self.assertIn("RevealInExplorer(path);", va_src)
+        self.assertIn('FileName = "explorer.exe"', va_src)
+        self.assertIn('/select,\\"{winPath}\\"', va_src)
+
 
 if __name__ == "__main__":
     unittest.main()

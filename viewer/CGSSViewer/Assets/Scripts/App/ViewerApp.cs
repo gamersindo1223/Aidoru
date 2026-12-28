@@ -76,6 +76,7 @@ namespace CGSSViewer.App
         int _recordCliFps = 30;
         int _recordCliW = 1280;
         int _recordCliH = 720;
+        bool _recordCliRealtime;
         bool _cliRecordingActive;
         bool _recordingFullMv;
         bool _recSavedLoop = true;
@@ -1072,6 +1073,9 @@ namespace CGSSViewer.App
                     case "--record-res":
                         ParseResArg(Next(args, ref i));
                         break;
+                    case "--record-realtime":
+                        _recordCliRealtime = true;
+                        break;
                     case "--bench": _benchOut = Next(args, ref i); break;
                 }
             }
@@ -1919,8 +1923,13 @@ namespace CGSSViewer.App
 
             if (_recorder != null && _recorder.IsRecording && !_cliRecordingActive)
             {
-                _recorder.CaptureFrame();
-                if (_recordingFullMv)
+                if (!_recorder.CaptureFrame() && !_recorder.IsRecording)
+                {
+                    if (_recordingFullMv && _live != null) _live.Loop = _recSavedLoop;
+                    _recordingFullMv = false;
+                    _status = $"Recording failed: {_recorder.LastError}";
+                }
+                else if (_recordingFullMv)
                 {
                     if (_live?.Current == null || !_live.Playing ||
                         (_live.Length > 0.1f && _live.Time >= _live.Length - 0.02f))
@@ -3696,7 +3705,7 @@ namespace CGSSViewer.App
                 }
             }
 
-            if (_recorder.Start(_cam, outPath, w, h, fps, audioPath, audioOffset, useFixedTimestep: true))
+            if (_recorder.Start(_cam, outPath, w, h, fps, audioPath, audioOffset, useFixedTimestep: false))
             {
                 _recordingFullMv = fullMv;
                 _status = fullMv
@@ -3720,6 +3729,8 @@ namespace CGSSViewer.App
             _status = ok
                 ? $"Recorded {(wasFull ? "Full MV" : "Clip")} {_recorder.FrameCount}f ({_recorder.ElapsedSeconds:F1}s{(_recorder.HasMuxedAudio ? " +audio" : "")}) -> {path}"
                 : $"Recording failed: {err}";
+            if (ok && !_cliRecordingActive && !string.IsNullOrEmpty(path))
+                RevealInExplorer(path);
         }
 
         IEnumerator CaptureRecording()
@@ -3736,8 +3747,17 @@ namespace CGSSViewer.App
             if (isLive)
             {
                 _audio?.Stop();
-                _live.Pause();
-                _live.Seek(startTime);
+                if (_recordCliRealtime)
+                {
+                    _live.Speed = 1f;
+                    _live.Seek(startTime);
+                    _live.Resume();
+                }
+                else
+                {
+                    _live.Pause();
+                    _live.Seek(startTime);
+                }
                 _liveEffects?.Tick(startTime, true);
                 TickLiveFaces(startTime);
                 yield return null;
@@ -3752,7 +3772,8 @@ namespace CGSSViewer.App
                 if (File.Exists(cand)) audioPath = cand;
             }
 
-            if (!_recorder.Start(_cam, _recordPath, _recordCliW, _recordCliH, fps, audioPath, startTime, useFixedTimestep: true))
+            bool fixedStep = !_recordCliRealtime;
+            if (!_recorder.Start(_cam, _recordPath, _recordCliW, _recordCliH, fps, audioPath, startTime, useFixedTimestep: fixedStep))
             {
                 Debug.LogError($"[record-cli] start failed: {_recorder.LastError}");
                 _cliRecordingActive = false;
@@ -3760,27 +3781,45 @@ namespace CGSSViewer.App
                 yield break;
             }
 
-            float baseYaw = _yaw;
-            for (int f = 0; f < totalFrames; f++)
+            if (_recordCliRealtime)
             {
-                if (isLive)
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                int renderFrames = 0;
+                while (sw.Elapsed.TotalSeconds < _recordSecs)
                 {
-                    float t = startTime + (float)f / fps;
-                    _live.Seek(t);
-                    _liveEffects?.Tick(t, true);
-                    TickLiveFaces(t);
-                    yield return null;
-                    SyncLiveFrameVisuals(t);
+                    yield return new WaitForEndOfFrame();
+                    renderFrames++;
+                    if (!_recorder.CaptureFrame())
+                        break;
                 }
-                else
+                sw.Stop();
+                double measuredFps = renderFrames / Math.Max(0.001, sw.Elapsed.TotalSeconds);
+                Debug.Log($"[record-cli] realtime renderFrames={renderFrames} wall={sw.Elapsed.TotalSeconds:F2}s fps={measuredFps:F1}");
+            }
+            else
+            {
+                float baseYaw = _yaw;
+                for (int f = 0; f < totalFrames; f++)
                 {
-                    _yaw = baseYaw + (360f * f / Mathf.Max(1, totalFrames));
-                    PlaceCamera();
-                    yield return null;
-                }
+                    if (isLive)
+                    {
+                        float t = startTime + (float)f / fps;
+                        _live.Seek(t);
+                        _liveEffects?.Tick(t, true);
+                        TickLiveFaces(t);
+                        yield return null;
+                        SyncLiveFrameVisuals(t);
+                    }
+                    else
+                    {
+                        _yaw = baseYaw + (360f * f / Mathf.Max(1, totalFrames));
+                        PlaceCamera();
+                        yield return null;
+                    }
 
-                if (!_recorder.CaptureFrame())
-                    break;
+                    if (!_recorder.CaptureFrame())
+                        break;
+                }
             }
 
             bool ok = _recorder.Stop(out string finalPath, out string err);
@@ -3794,16 +3833,65 @@ namespace CGSSViewer.App
         {
             try
             {
+                if (string.IsNullOrEmpty(dir)) return;
                 Directory.CreateDirectory(dir);
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                string full = Path.GetFullPath(dir);
+                if (Path.DirectorySeparatorChar == '\\')
                 {
-                    FileName = Path.GetFullPath(dir),
-                    UseShellExecute = true,
-                });
+                    string winDir = full.Replace('/', '\\');
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = "explorer.exe",
+                        Arguments = $"\"{winDir}\"",
+                        UseShellExecute = false,
+                    });
+                }
+                else
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = full,
+                        UseShellExecute = true,
+                    });
+                }
             }
             catch (Exception e)
             {
                 Debug.LogWarning($"[viewer] open folder {dir}: {e.Message}");
+            }
+        }
+
+        static void RevealInExplorer(string fileOrDir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(fileOrDir)) return;
+                string full = Path.GetFullPath(fileOrDir);
+                if (File.Exists(full))
+                {
+                    if (Path.DirectorySeparatorChar == '\\')
+                    {
+                        string winPath = full.Replace('/', '\\');
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = "explorer.exe",
+                            Arguments = $"/select,\"{winPath}\"",
+                            UseShellExecute = false,
+                        });
+                    }
+                    else
+                    {
+                        OpenFolder(Path.GetDirectoryName(full));
+                    }
+                }
+                else
+                {
+                    OpenFolder(Directory.Exists(full) ? full : Path.GetDirectoryName(full));
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[viewer] reveal in explorer {fileOrDir}: {e.Message}");
             }
         }
 

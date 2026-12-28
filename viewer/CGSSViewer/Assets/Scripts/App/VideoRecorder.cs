@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 using Unity.Collections;
 using UnityEngine;
+using UnityEngine.Rendering;
 using Debug = UnityEngine.Debug;
 
 namespace CGSSViewer.App
@@ -12,21 +15,66 @@ namespace CGSSViewer.App
     /// <summary>
     /// Captures clean, HUD-free video frames directly from a Unity <see cref="Camera"/>.
     ///
-    /// Pipes raw RGB24 frames to <c>ffmpeg</c> (discovered dynamically via <c>PATH</c> or
-    /// <c>FFMPEG_PATH</c>) to encode H.264 <c>.mp4</c> (<c>yuv420p</c>, <c>+faststart</c>),
-    /// optionally muxing the active song's OGG audio track on stop with frame-accurate
-    /// start offset. Falls back cleanly to a PNG frame sequence when <c>ffmpeg</c> is absent.
+    /// Pipes raw RGBA32 frames to <c>ffmpeg</c> (discovered dynamically via <c>PATH</c> or
+    /// <c>FFMPEG_PATH</c>) on a dedicated background writer thread to encode H.264 <c>.mp4</c>
+    /// (<c>yuv420p</c>, <c>+faststart</c>), optionally muxing the active song's OGG audio track
+    /// on stop with frame-accurate start offset.
+    ///
+    /// Interactive recordings use wall-clock pacing + <see cref="AsyncGPUReadback"/> ring
+    /// buffers so preview and live audio stay at smooth 1x speed without GPU/CPU stalls.
+    /// Headless CLI recordings can pass <c>useFixedTimestep: true</c> for deterministic
+    /// frame-by-frame capture. Falls back cleanly to a PNG frame sequence when <c>ffmpeg</c>
+    /// is absent.
     /// </summary>
     public sealed class VideoRecorder : IDisposable
     {
+        const int ReadbackSlotCount = 4;
+        const int MaxBufferedFrames = 16;
+
+        struct PendingReadback
+        {
+            public AsyncGPUReadbackRequest Request;
+            public int SlotIndex;
+            public int RepeatCount;
+        }
+
+        struct QueuedFrame
+        {
+            public byte[] Data;
+            public int RepeatCount;
+        }
+
         static bool _ffmpegProbed;
         static string _ffmpegPath;
 
         Camera _cam;
         RenderTexture _hdrRt;
-        RenderTexture _ldrRt;
+        RenderTexture[] _ldrSlots;
+        bool[] _slotInUse;
         Texture2D _readTex;
-        byte[] _frameBytes;
+
+        bool _useAsyncReadback;
+        bool _useFixedTimestep;
+        int _frameByteCount;
+
+        readonly Queue<PendingReadback> _pendingReadbacks = new Queue<PendingReadback>();
+
+        // Real-time wall-clock pacing (used when !_useFixedTimestep)
+        readonly Stopwatch _clock = new Stopwatch();
+        double _clockSkipSec;
+        int _submittedFrames;
+
+        // Background ffmpeg writer thread + bounded buffer pool
+        readonly object _queueLock = new object();
+        readonly Queue<QueuedFrame> _writeQueue = new Queue<QueuedFrame>();
+        readonly Stack<byte[]> _bufferPool = new Stack<byte[]>();
+        AutoResetEvent _writerSignal;
+        Thread _writerThread;
+        int _allocatedBuffers;
+        volatile bool _writerStop;
+        volatile bool _writerAbort;
+        volatile bool _writerFailed;
+        string _writerError;
 
         Process _ffmpeg;
         Stream _ffmpegStdin;
@@ -118,7 +166,7 @@ namespace CGSSViewer.App
             int fps = 30,
             string audioPath = null,
             float audioOffsetSec = 0f,
-            bool useFixedTimestep = true)
+            bool useFixedTimestep = false)
         {
             if (_active)
             {
@@ -138,6 +186,11 @@ namespace CGSSViewer.App
             _height = Mathf.Max(64, height & ~1);
             _fps = Mathf.Clamp(fps, 10, 120);
             _frameCount = 0;
+            _submittedFrames = 0;
+            _clockSkipSec = 0.0;
+            _clock.Reset();
+            _useFixedTimestep = useFixedTimestep;
+            _frameByteCount = _width * _height * 4;
 
             string fullOut = Path.GetFullPath(outPath);
             string outDir = Path.GetDirectoryName(fullOut);
@@ -148,26 +201,38 @@ namespace CGSSViewer.App
             _audioOffsetSec = Mathf.Max(0f, audioOffsetSec);
             _pngDir = null;
 
+            bool useFfmpeg = HasFfmpeg;
+            _useAsyncReadback = useFfmpeg && !useFixedTimestep && SystemInfo.supportsAsyncGPUReadback;
+
             try
             {
+                int slotCount = _useAsyncReadback ? ReadbackSlotCount : 1;
                 if (_cam.allowHDR)
                 {
                     _hdrRt = new RenderTexture(_width, _height, 24, RenderTextureFormat.DefaultHDR);
                     _hdrRt.Create();
-                    _ldrRt = new RenderTexture(_width, _height, 0, RenderTextureFormat.ARGB32);
-                    _ldrRt.Create();
                 }
                 else
                 {
                     _hdrRt = null;
-                    _ldrRt = new RenderTexture(_width, _height, 24, RenderTextureFormat.ARGB32);
-                    _ldrRt.Create();
                 }
 
-                _readTex = new Texture2D(_width, _height, TextureFormat.RGB24, false);
-                _frameBytes = new byte[_width * _height * 3];
+                _ldrSlots = new RenderTexture[slotCount];
+                _slotInUse = new bool[slotCount];
+                int ldrDepth = _hdrRt != null ? 0 : 24;
+                for (int i = 0; i < slotCount; i++)
+                {
+                    var rt = new RenderTexture(_width, _height, ldrDepth, RenderTextureFormat.ARGB32);
+                    rt.Create();
+                    _ldrSlots[i] = rt;
+                }
 
-                if (HasFfmpeg)
+                if (!_useAsyncReadback)
+                {
+                    _readTex = new Texture2D(_width, _height, TextureFormat.RGBA32, false);
+                }
+
+                if (useFfmpeg)
                 {
                     _videoTargetPath = _audioPath != null
                         ? _outputPath + ".video.tmp.mp4"
@@ -178,6 +243,7 @@ namespace CGSSViewer.App
                         CleanupBuffers();
                         return false;
                     }
+                    StartWriterThread();
                 }
                 else
                 {
@@ -190,11 +256,12 @@ namespace CGSSViewer.App
                 }
 
                 _prevCaptureFramerate = Time.captureFramerate;
-                if (useFixedTimestep)
+                if (_useFixedTimestep)
                     Time.captureFramerate = _fps;
 
                 _active = true;
-                Debug.Log($"[record] started {_width}x{_height}@{_fps}fps -> {_outputPath}" +
+                Debug.Log($"[record] started {_width}x{_height}@{_fps}fps " +
+                          $"({(_useFixedTimestep ? "fixed" : "realtime")}/{(_useAsyncReadback ? "async-gpu" : "sync")}) -> {_outputPath}" +
                           (_audioPath != null ? $" (audio={Path.GetFileName(_audioPath)} @{_audioOffsetSec:F2}s)" : ""));
                 return true;
             }
@@ -211,10 +278,13 @@ namespace CGSSViewer.App
         {
             lock (_errLock) _ffmpegErr.Clear();
 
+            // Both Texture2D.ReadPixels and AsyncGPUReadback on a Camera-rendered RenderTexture
+            // return bottom-up rows in Unity (even on D3D11 where render-into-texture flips Y),
+            // so always apply -vf vflip.
             string args = string.Format(
                 CultureInfo.InvariantCulture,
-                "-y -hide_banner -loglevel error -f rawvideo -pix_fmt rgb24 -s {0}x{1} -r {2} -i - " +
-                "-vf vflip -c:v libx264 -preset fast -crf 18 -pix_fmt yuv420p -movflags +faststart \"{3}\"",
+                "-y -hide_banner -loglevel error -f rawvideo -pix_fmt rgba -s {0}x{1} -r {2} -i - " +
+                "-vf vflip -c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p -movflags +faststart \"{3}\"",
                 _width, _height, _fps, videoPath);
 
             var psi = new ProcessStartInfo
@@ -249,48 +319,327 @@ namespace CGSSViewer.App
             return true;
         }
 
+        void StartWriterThread()
+        {
+            lock (_queueLock)
+            {
+                _writeQueue.Clear();
+                _bufferPool.Clear();
+                _allocatedBuffers = 0;
+            }
+            _writerStop = false;
+            _writerAbort = false;
+            _writerFailed = false;
+            _writerError = null;
+            _writerSignal = new AutoResetEvent(false);
+            _writerThread = new Thread(WriterLoop)
+            {
+                IsBackground = true,
+                Name = "VideoRecorderWriter",
+            };
+            _writerThread.Start();
+        }
+
+        void WriterLoop()
+        {
+            try
+            {
+                while (true)
+                {
+                    QueuedFrame item;
+                    bool hasItem = false;
+                    lock (_queueLock)
+                    {
+                        if (_writeQueue.Count > 0)
+                        {
+                            item = _writeQueue.Dequeue();
+                            hasItem = true;
+                        }
+                        else
+                        {
+                            item = default;
+                            if (_writerStop || _writerAbort)
+                                break;
+                        }
+                    }
+
+                    if (!hasItem)
+                    {
+                        _writerSignal.WaitOne(50);
+                        continue;
+                    }
+
+                    try
+                    {
+                        if (!_writerAbort && _ffmpegStdin != null)
+                        {
+                            int reps = Math.Max(1, item.RepeatCount);
+                            for (int r = 0; r < reps; r++)
+                            {
+                                if (_writerAbort) break;
+                                _ffmpegStdin.Write(item.Data, 0, item.Data.Length);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        lock (_queueLock)
+                        {
+                            if (_bufferPool.Count < MaxBufferedFrames)
+                                _bufferPool.Push(item.Data);
+                        }
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                if (!_writerAbort)
+                {
+                    _writerError = e.GetType().Name + ": " + e.Message;
+                    _writerFailed = true;
+                }
+            }
+        }
+
+        byte[] RentBuffer()
+        {
+            lock (_queueLock)
+            {
+                if (_bufferPool.Count > 0)
+                    return _bufferPool.Pop();
+                if (_allocatedBuffers < MaxBufferedFrames)
+                {
+                    _allocatedBuffers++;
+                    return new byte[_frameByteCount];
+                }
+            }
+            return null;
+        }
+
+        bool EnqueueFrameForWriter(NativeArray<byte> raw, int repeatCount)
+        {
+            if (_writerFailed)
+            {
+                LastError = "ffmpeg write failed: " + (_writerError ?? DrainError());
+                return false;
+            }
+            if (_ffmpeg != null && _ffmpeg.HasExited)
+            {
+                LastError = "ffmpeg exited early: " + DrainError();
+                return false;
+            }
+
+            byte[] buf = RentBuffer();
+            if (buf == null)
+            {
+                // Bounded queue full (ffmpeg temporarily catching up); wait briefly for a slot.
+                for (int i = 0; i < 20 && buf == null && !_writerFailed; i++)
+                {
+                    Thread.Sleep(2);
+                    buf = RentBuffer();
+                }
+                if (buf == null)
+                    buf = new byte[_frameByteCount];
+            }
+
+            if (raw.Length != buf.Length)
+            {
+                lock (_queueLock)
+                {
+                    if (_bufferPool.Count < MaxBufferedFrames)
+                        _bufferPool.Push(buf);
+                }
+                LastError = $"unexpected frame size {raw.Length} != {buf.Length}";
+                return false;
+            }
+
+            raw.CopyTo(buf);
+            lock (_queueLock)
+            {
+                _writeQueue.Enqueue(new QueuedFrame { Data = buf, RepeatCount = repeatCount });
+            }
+            _writerSignal?.Set();
+            _frameCount += repeatCount;
+            return true;
+        }
+
+        bool PollAsyncReadbacks(bool waitAll = false)
+        {
+            if (waitAll && _pendingReadbacks.Count > 0)
+                AsyncGPUReadback.WaitAllRequests();
+
+            while (_pendingReadbacks.Count > 0)
+            {
+                var head = _pendingReadbacks.Peek();
+                if (!head.Request.done)
+                {
+                    if (!waitAll) break;
+                    head.Request.WaitForCompletion();
+                }
+
+                _pendingReadbacks.Dequeue();
+                if (_slotInUse != null && head.SlotIndex >= 0 && head.SlotIndex < _slotInUse.Length)
+                    _slotInUse[head.SlotIndex] = false;
+
+                if (head.Request.hasError)
+                {
+                    Debug.LogWarning("[record] AsyncGPUReadback error on frame; skipping");
+                    continue;
+                }
+
+                NativeArray<byte> data = head.Request.GetData<byte>();
+                if (!EnqueueFrameForWriter(data, head.RepeatCount))
+                    return false;
+            }
+            return true;
+        }
+
+        int AcquireReadbackSlot()
+        {
+            for (int i = 0; i < _slotInUse.Length; i++)
+            {
+                if (!_slotInUse[i])
+                    return i;
+            }
+
+            // All slots in flight: wait only for the oldest GPU readback to free its slot.
+            if (_pendingReadbacks.Count > 0)
+            {
+                var oldest = _pendingReadbacks.Peek();
+                oldest.Request.WaitForCompletion();
+                if (!PollAsyncReadbacks(false))
+                    return -1;
+            }
+
+            for (int i = 0; i < _slotInUse.Length; i++)
+            {
+                if (!_slotInUse[i])
+                    return i;
+            }
+            return 0;
+        }
+
+        bool ComputeRealtimeRepeat(out int repeatCount)
+        {
+            repeatCount = 1;
+            if (_useFixedTimestep)
+                return true;
+
+            double frameInterval = 1.0 / _fps;
+            if (_submittedFrames == 0)
+            {
+                _clock.Restart();
+                _clockSkipSec = 0.0;
+                return true;
+            }
+
+            double elapsed = _clock.Elapsed.TotalSeconds - _clockSkipSec;
+            double due = elapsed - (_submittedFrames * frameInterval);
+
+            // Not yet time for the next output video frame (e.g. 60/120Hz monitor recording at 30fps).
+            if (due < -frameInterval * 0.35)
+                return false;
+
+            if (due >= frameInterval)
+            {
+                int extra = (int)Math.Floor(due / frameInterval);
+                if (extra > 3)
+                {
+                    // Cap catch-up duplicates on long hitches (e.g. alt-tab / window drag) and re-anchor clock.
+                    _clockSkipSec += (extra - 3) * frameInterval;
+                    extra = 3;
+                }
+                repeatCount = 1 + extra;
+            }
+            return true;
+        }
+
         public bool CaptureFrame()
         {
             if (!_active || _cam == null) return false;
+
+            if (_useAsyncReadback && !PollAsyncReadbacks(false))
+            {
+                Stop(out _, out _);
+                return false;
+            }
+
+            if (!ComputeRealtimeRepeat(out int repeatCount))
+                return true;
 
             RenderTexture prevTarget = _cam.targetTexture;
             RenderTexture prevActive = RenderTexture.active;
             try
             {
-                RenderTexture renderRt = _hdrRt != null ? _hdrRt : _ldrRt;
-                _cam.targetTexture = renderRt;
+                if (_useAsyncReadback)
+                {
+                    int slot = AcquireReadbackSlot();
+                    if (slot < 0)
+                    {
+                        Stop(out _, out _);
+                        return false;
+                    }
+
+                    RenderTexture slotRt = _ldrSlots[slot];
+                    RenderTexture renderRt = _hdrRt != null ? _hdrRt : slotRt;
+                    _cam.targetTexture = renderRt;
+                    _cam.Render();
+                    _cam.targetTexture = prevTarget;
+
+                    if (_hdrRt != null)
+                        Graphics.Blit(_hdrRt, slotRt);
+                    RenderTexture.active = prevActive;
+
+                    _slotInUse[slot] = true;
+                    var req = AsyncGPUReadback.Request(slotRt, 0, TextureFormat.RGBA32);
+                    _pendingReadbacks.Enqueue(new PendingReadback
+                    {
+                        Request = req,
+                        SlotIndex = slot,
+                        RepeatCount = repeatCount,
+                    });
+                    _submittedFrames += repeatCount;
+                    return true;
+                }
+
+                // Synchronous path (CLI fixed-timestep, PNG sequence, or GPUs without AsyncGPUReadback)
+                RenderTexture syncLdr = _ldrSlots[0];
+                RenderTexture syncRenderRt = _hdrRt != null ? _hdrRt : syncLdr;
+                _cam.targetTexture = syncRenderRt;
                 _cam.Render();
                 _cam.targetTexture = prevTarget;
 
                 // Bind destination before blit (avoids reading from active render surface)
-                RenderTexture.active = _ldrRt;
+                RenderTexture.active = syncLdr;
                 if (_hdrRt != null)
-                    Graphics.Blit(_hdrRt, _ldrRt);
+                    Graphics.Blit(_hdrRt, syncLdr);
 
                 _readTex.ReadPixels(new Rect(0, 0, _width, _height), 0, 0, false);
                 RenderTexture.active = prevActive;
 
                 if (_ffmpegStdin != null)
                 {
-                    if (_ffmpeg != null && _ffmpeg.HasExited)
+                    NativeArray<byte> raw = _readTex.GetRawTextureData<byte>();
+                    if (!EnqueueFrameForWriter(raw, repeatCount))
                     {
-                        LastError = "ffmpeg exited early: " + DrainError();
                         Stop(out _, out _);
                         return false;
                     }
-
-                    NativeArray<byte> raw = _readTex.GetRawTextureData<byte>();
-                    raw.CopyTo(_frameBytes);
-                    _ffmpegStdin.Write(_frameBytes, 0, _frameBytes.Length);
+                    _submittedFrames += repeatCount;
                 }
                 else if (!string.IsNullOrEmpty(_pngDir))
                 {
                     _readTex.Apply(false, false);
-                    string frameFile = Path.Combine(_pngDir, $"frame_{_frameCount + 1:D6}.png");
-                    File.WriteAllBytes(frameFile, _readTex.EncodeToPNG());
+                    byte[] png = _readTex.EncodeToPNG();
+                    for (int r = 0; r < repeatCount; r++)
+                    {
+                        string frameFile = Path.Combine(_pngDir, $"frame_{_frameCount + 1:D6}.png");
+                        File.WriteAllBytes(frameFile, png);
+                        _frameCount++;
+                    }
+                    _submittedFrames += repeatCount;
                 }
 
-                _frameCount++;
                 return true;
             }
             catch (Exception e)
@@ -304,18 +653,71 @@ namespace CGSSViewer.App
             }
         }
 
+        void StopWriterThread(bool abort)
+        {
+            if (_writerThread == null) return;
+            _writerStop = true;
+            if (abort) _writerAbort = true;
+            _writerSignal?.Set();
+            try
+            {
+                if (!_writerThread.Join(15000))
+                {
+                    _writerAbort = true;
+                    _writerSignal?.Set();
+                    _writerThread.Join(2000);
+                }
+            }
+            catch (Exception) { }
+            _writerThread = null;
+            try { _writerSignal?.Dispose(); } catch (Exception) { }
+            _writerSignal = null;
+            lock (_queueLock)
+            {
+                _writeQueue.Clear();
+                _bufferPool.Clear();
+                _allocatedBuffers = 0;
+            }
+        }
+
         public bool Stop(out string finalPath, out string error)
         {
             finalPath = _outputPath;
             error = LastError;
 
-            if (!_active && _ffmpeg == null && _ldrRt == null)
+            if (!_active && _ffmpeg == null && _ldrSlots == null)
                 return false;
 
             _active = false;
-            Time.captureFramerate = _prevCaptureFramerate;
+            _clock.Stop();
+            if (_useFixedTimestep)
+                Time.captureFramerate = _prevCaptureFramerate;
 
             bool ok = true;
+
+            if (_useAsyncReadback && _pendingReadbacks.Count > 0)
+            {
+                try
+                {
+                    if (!PollAsyncReadbacks(true) && string.IsNullOrEmpty(error))
+                        error = LastError;
+                }
+                catch (Exception e)
+                {
+                    if (string.IsNullOrEmpty(error))
+                        error = e.GetType().Name + ": " + e.Message;
+                }
+            }
+            _pendingReadbacks.Clear();
+
+            StopWriterThread(abort: false);
+            if (_writerFailed)
+            {
+                ok = false;
+                if (string.IsNullOrEmpty(error))
+                    error = "ffmpeg writer failed: " + (_writerError ?? DrainError());
+            }
+
             if (_ffmpeg != null)
             {
                 try
@@ -454,24 +856,32 @@ namespace CGSSViewer.App
 
         void CleanupBuffers()
         {
+            _pendingReadbacks.Clear();
             if (_hdrRt != null)
             {
                 _hdrRt.Release();
                 UnityEngine.Object.DestroyImmediate(_hdrRt);
                 _hdrRt = null;
             }
-            if (_ldrRt != null)
+            if (_ldrSlots != null)
             {
-                _ldrRt.Release();
-                UnityEngine.Object.DestroyImmediate(_ldrRt);
-                _ldrRt = null;
+                for (int i = 0; i < _ldrSlots.Length; i++)
+                {
+                    if (_ldrSlots[i] != null)
+                    {
+                        _ldrSlots[i].Release();
+                        UnityEngine.Object.DestroyImmediate(_ldrSlots[i]);
+                        _ldrSlots[i] = null;
+                    }
+                }
+                _ldrSlots = null;
+                _slotInUse = null;
             }
             if (_readTex != null)
             {
                 UnityEngine.Object.DestroyImmediate(_readTex);
                 _readTex = null;
             }
-            _frameBytes = null;
         }
 
         void CleanupAll()
@@ -479,8 +889,11 @@ namespace CGSSViewer.App
             if (_active)
             {
                 _active = false;
-                Time.captureFramerate = _prevCaptureFramerate;
+                _clock.Stop();
+                if (_useFixedTimestep)
+                    Time.captureFramerate = _prevCaptureFramerate;
             }
+            StopWriterThread(abort: true);
             if (_ffmpegStdin != null)
             {
                 try { _ffmpegStdin.Close(); } catch (Exception) { }
