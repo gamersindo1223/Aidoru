@@ -273,6 +273,130 @@ internal static class Genshin
         Console.WriteLine($"[Genshin] Catalog built in {clock.Elapsed.TotalSeconds:F2}s: {modelsOut.Length} playable characters, {orderedCabs.Length:N0} CABs across {blkFiles.Count} blocks ({totalChunks:N0} chunks, {errors} errors)");
     }
 
+    internal static List<string> CollectResourceBlocksPublic(string streaming, string blocksRoot) =>
+        CollectResourceBlocks(streaming, blocksRoot);
+
+    internal static void ScanBlkForIcons(
+        string blkPath,
+        string blocksRoot,
+        Game game,
+        AssetsManager localAm,
+        byte[] needle,
+        HashSet<string> neededNames,
+        Dictionary<string, List<string>> keyToIds,
+        ConcurrentDictionary<string, (bool isFront, byte[] png)> bestIcon)
+    {
+        using var fs = new FileStream(blkPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.SequentialScan);
+        long fileLen = fs.Length;
+        Span<byte> prefix = stackalloc byte[28];
+
+        while (fs.Position + 28 <= fileLen)
+        {
+            if (fs.Read(prefix) < 28) break;
+            if (prefix[0] != (byte)'B' || prefix[1] != (byte)'l' || prefix[2] != (byte)'b' || prefix[3] != 3) break;
+            uint headerSize = BitConverter.ToUInt32(prefix.Slice(4, 4));
+            if (headerSize == 0 || headerSize > (16 << 20) || fs.Position + headerSize > fileLen) break;
+
+            byte[] iv = prefix.Slice(12, 16).ToArray();
+            byte[] headerBytes = ArrayPool<byte>.Shared.Rent((int)headerSize);
+            try
+            {
+                fs.ReadExactly(headerBytes, 0, (int)headerSize);
+                BlbUtils.Decrypt(iv, headerBytes.AsSpan(0, (int)headerSize));
+                ParseBlb3Header(headerBytes, (int)headerSize, out var blocks, out var nodes);
+                long dataStart = fs.Position;
+                long totalCompressed = 0;
+                for (int i = 0; i < blocks.Length; i++) totalCompressed += blocks[i].CompressedSize;
+                long nextChunk = dataStart + totalCompressed;
+                if (nextChunk > fileLen) break;
+
+                long maxCabNeeded = 0;
+                long maxAllNeeded = 0;
+                for (int i = 0; i < nodes.Length; i++)
+                {
+                    long end = (long)nodes[i].Offset + nodes[i].Size;
+                    if (end > maxAllNeeded) maxAllNeeded = end;
+                    if (!IsResourceNode(nodes[i].Path) && end > maxCabNeeded) maxCabNeeded = end;
+                }
+
+                // UI icon bundles are small (< 4MB CAB).
+                if (maxCabNeeded > 0 && maxCabNeeded <= (4 << 20))
+                {
+                    byte[] partialBuf = ArrayPool<byte>.Shared.Rent((int)maxCabNeeded);
+                    bool matchedChunk = false;
+                    try
+                    {
+                        int written = DecompressPrefix(fs, iv, blocks, partialBuf, (int)maxCabNeeded);
+                        matchedChunk = partialBuf.AsSpan(0, written).IndexOf(needle) >= 0;
+                        if (matchedChunk && maxAllNeeded <= (16 << 20))
+                        {
+                            // Decompress full chunk (including .resS) and load via AssetsManager.LoadFile/LoadFiles on temp bundle chunk.
+                            long chunkSize = nextChunk - (dataStart - 28 - headerSize);
+                            if (chunkSize > 0 && chunkSize <= (16 << 20))
+                            {
+                                long chunkStart = dataStart - 28 - headerSize;
+                                byte[] rawChunk = ArrayPool<byte>.Shared.Rent((int)chunkSize);
+                                string tmpBlk = Path.Combine(Path.GetTempPath(), $"gi_icon_{Guid.NewGuid():N}.blk");
+                                try
+                                {
+                                    fs.Position = chunkStart;
+                                    fs.ReadExactly(rawChunk, 0, (int)chunkSize);
+                                    using (var tfs = new FileStream(tmpBlk, FileMode.Create, FileAccess.Write, FileShare.None))
+                                        tfs.Write(rawChunk, 0, (int)chunkSize);
+
+                                    var chunkAm = new AssetsManager
+                                    {
+                                        Game = game,
+                                        ResolveDependencies = false,
+                                        Silent = true,
+                                        SpecifyUnityVersion = UnityVersion,
+                                    };
+                                    try
+                                    {
+                                        chunkAm.LoadFiles(new[] { tmpBlk }, mergeSplitAssets: false);
+                                        foreach (var af in chunkAm.assetsFileList)
+                                        {
+                                            foreach (var tex in af.Objects.OfType<Texture2D>())
+                                            {
+                                                string name = tex.m_Name;
+                                                if (string.IsNullOrEmpty(name) || !neededNames.Contains(name)) continue;
+                                                bool isSide = name.StartsWith("UI_AvatarIcon_Side_", StringComparison.OrdinalIgnoreCase);
+                                                string key = isSide ? name.Substring("UI_AvatarIcon_Side_".Length) : name.Substring("UI_AvatarIcon_".Length);
+                                                if (!keyToIds.ContainsKey(key)) continue;
+                                                if (bestIcon.TryGetValue(key, out var cur) && cur.isFront) continue;
+
+                                                using var pngMs = tex.ConvertToStream(ImageFormat.Png, flip: true);
+                                                if (pngMs == null) continue;
+                                                byte[] png = pngMs.ToArray();
+                                                bestIcon.AddOrUpdate(key, (!isSide, png), (_, prev) => prev.isFront ? prev : (!isSide, png));
+                                            }
+                                        }
+                                    }
+                                    finally { chunkAm.Clear(); }
+                                }
+                                finally
+                                {
+                                    ArrayPool<byte>.Shared.Return(rawChunk);
+                                    try { if (File.Exists(tmpBlk)) File.Delete(tmpBlk); } catch { }
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(partialBuf);
+                    }
+                }
+
+                fs.Position = nextChunk;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(headerBytes);
+            }
+        }
+    }
+
     private static List<string> CollectResourceBlocks(string streaming, string blocksRoot)
     {
         var files = new List<string>();

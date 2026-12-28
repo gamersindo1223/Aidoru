@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -104,6 +105,10 @@ namespace CGSSViewer.App
         readonly int[] _slotSelectionGen = new int[5];
         bool _importCancelling;
 
+        CancellationTokenSource _iconExtractCts;
+        readonly HashSet<string> _nativeIconExtractStarted = new(StringComparer.OrdinalIgnoreCase);
+        readonly ConcurrentQueue<string> _nativeIconExtractDone = new();
+
         int _portraitFrame = -1;
         int _portraitLoadsThisFrame;
         Vector2 _modelScroll, _outfitScroll, _colorSetScroll;
@@ -113,10 +118,152 @@ namespace CGSSViewer.App
         const string PrefCustomGmdl = "GmdlData";
         const string PrefSekaiData = "SekaiData";
         const string PrefSekaiAssets = "SekaiAssets";
+        const string PrefSavedFormation = "AidoruSavedFormation_v1";
+
+        [Serializable]
+        sealed class SavedGuestSlot
+        {
+            public int Kind;
+            public string GameKey, GameTag, Root, AuxRoot, Id, DisplayName, ColorSetId;
+        }
+
+        [Serializable]
+        sealed class SavedFormation
+        {
+            public bool UnitMode = true;
+            public bool AutoCast = true;
+            public string[] UnitHeads = new string[5];
+            public SavedGuestSlot[] Slots = new SavedGuestSlot[5];
+        }
+
+        SavedFormation _restoredFormation;
+
+        void SaveStageFormation()
+        {
+            try
+            {
+                var data = new SavedFormation
+                {
+                    UnitMode = _unitMode,
+                    AutoCast = _autoCast,
+                    UnitHeads = new string[5],
+                    Slots = new SavedGuestSlot[5],
+                };
+                for (int i = 0; i < 5; i++)
+                {
+                    data.UnitHeads[i] = _unitHeads[i] ?? "";
+                    var m = _models[i];
+                    data.Slots[i] = new SavedGuestSlot
+                    {
+                        Kind = (int)m.Kind,
+                        GameKey = m.GameKey ?? "",
+                        GameTag = m.GameTag ?? "",
+                        Root = m.Root ?? "",
+                        AuxRoot = m.AuxRoot ?? "",
+                        Id = m.Id ?? "",
+                        DisplayName = m.DisplayName ?? "",
+                        ColorSetId = m.ColorSetId ?? "",
+                    };
+                }
+                PlayerPrefs.SetString(PrefSavedFormation, JsonUtility.ToJson(data));
+                PlayerPrefs.Save();
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[formation] save skipped: " + e.Message);
+            }
+        }
+
+        void PrepareRestoredStageFormation()
+        {
+            _restoredFormation = null;
+            if (HasCommandModelArgs()) return;
+            if (!string.IsNullOrEmpty(_wantChara) || !string.IsNullOrEmpty(_wantCostume) ||
+                !string.IsNullOrEmpty(_shot) || !string.IsNullOrEmpty(_shotGui) ||
+                !string.IsNullOrEmpty(_recordPath) || !string.IsNullOrEmpty(_facesDir) ||
+                !string.IsNullOrEmpty(_accsDir) || !string.IsNullOrEmpty(_multiSeekSpec) ||
+                !string.IsNullOrEmpty(_livesDir) || !string.IsNullOrEmpty(_benchOut))
+                return;
+
+            string json = PlayerPrefs.GetString(PrefSavedFormation, "");
+            if (string.IsNullOrWhiteSpace(json)) return;
+            try
+            {
+                var saved = JsonUtility.FromJson<SavedFormation>(json);
+                if (saved == null) return;
+
+                // Ensure Uma runtime config is initialized before attaching any saved Uma slot.
+                string savedUmaCfg = PlayerPrefs.GetString(PrefUmaConfig, "");
+                if (string.IsNullOrWhiteSpace(savedUmaCfg) || !File.Exists(savedUmaCfg))
+                    savedUmaCfg = UmaModels.DetectDefaultConfigPath() ?? "";
+                if (!string.IsNullOrWhiteSpace(savedUmaCfg))
+                    UmaModels.SetRuntimeConfigPath(savedUmaCfg);
+
+                bool anySlot = false;
+                if (saved.Slots != null)
+                {
+                    for (int i = 0; i < Mathf.Min(5, saved.Slots.Length); i++)
+                    {
+                        var s = saved.Slots[i];
+                        if (s == null || s.Kind <= 0 || string.IsNullOrEmpty(s.Id)) continue;
+                        var kind = (GuestKind)s.Kind;
+                        bool valid = kind switch
+                        {
+                            GuestKind.GmdlPackage => !string.IsNullOrEmpty(s.Root) && Directory.Exists(s.Root) && GmdlModels.IsPackageDirectory(s.Root),
+                            GuestKind.GmdlCustom => !string.IsNullOrEmpty(s.Root) && Directory.Exists(s.Root),
+                            GuestKind.Sekai => !string.IsNullOrEmpty(s.Root) && Directory.Exists(s.Root) && !string.IsNullOrEmpty(s.AuxRoot) && Directory.Exists(s.AuxRoot),
+                            GuestKind.Uma => !string.IsNullOrEmpty(s.Root) && Directory.Exists(s.Root),
+                            _ => false,
+                        };
+                        if (!valid) continue;
+                        _models[i] = new GuestChoice
+                        {
+                            Kind = kind,
+                            GameKey = s.GameKey,
+                            GameTag = s.GameTag,
+                            Root = s.Root,
+                            AuxRoot = s.AuxRoot,
+                            Id = s.Id,
+                            DisplayName = s.DisplayName,
+                            ColorSetId = s.ColorSetId,
+                        };
+                        anySlot = true;
+                    }
+                }
+                _restoredFormation = saved;
+                if (anySlot)
+                    Debug.Log("[formation] Restored saved Stage Formation cast.");
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[formation] restore skipped: " + e.Message);
+            }
+        }
+
+        void ApplyRestoredUnitHeads()
+        {
+            var saved = _restoredFormation;
+            _restoredFormation = null;
+            if (saved == null) return;
+            _unitMode = saved.UnitMode;
+            _autoCast = saved.AutoCast;
+            if (saved.UnitHeads != null)
+            {
+                for (int i = 0; i < Mathf.Min(5, saved.UnitHeads.Length); i++)
+                {
+                    if (!string.IsNullOrEmpty(saved.UnitHeads[i]))
+                        _unitHeads[i] = saved.UnitHeads[i];
+                }
+            }
+        }
 
         void ReleaseModelPortraits()
         {
             CancelModelImport();
+            try { _iconExtractCts?.Cancel(); } catch { }
+            _iconExtractCts?.Dispose();
+            _iconExtractCts = null;
+            SekaiModels.UnloadPortraits();
             foreach (var tex in _umaPortraits.Values) if (tex) Destroy(tex);
             _umaPortraits.Clear();
             foreach (var tex in _gmdlPortraits.Values) if (tex) Destroy(tex);
@@ -196,6 +343,7 @@ namespace CGSSViewer.App
                 }
             }
             else if (_live?.Current != null) StartSong(_live.Current.Id, keepPlayback: true);
+            SaveStageFormation();
         }
 
         void ClearAllGuests()
@@ -208,6 +356,7 @@ namespace CGSSViewer.App
                 RemoveGuest(i);
             }
             _modelMessage = "Restored all slots to CGSS";
+            SaveStageFormation();
             if (!any) return;
             if (_live?.Current != null) StartSong(_live.Current.Id, keepPlayback: true);
             else if (_idolAt >= 0) LoadIdol(_idolAt, _costumeAt);
@@ -408,8 +557,45 @@ namespace CGSSViewer.App
                         int total = scan.CanImport ? scan.Ready.Length + scan.Uncached.Length : scan.Ready.Length;
                         _modelMessage = $"{ExternalModelCatalog.ShortTag(gameKey)}: {total} characters ({scan.Ready.Length} cached)";
                     }
+
+                    // Auto-extract native character icons in the background when missing.
+                    MaybeStartNativeIconExtract(gameKey, scan);
                 },
             };
+        }
+
+        void MaybeStartNativeIconExtract(string gameKey, ExternalModelCatalog.GmdlScanResult scan)
+        {
+            if (scan == null || !scan.CanImport || !ExternalModelCatalog.SupportsNativeIcons(gameKey)) return;
+            if (string.IsNullOrEmpty(scan.CatalogPath) || string.IsNullOrEmpty(scan.ImportCacheDir)) return;
+            int totalChars = scan.Ready.Length + scan.Uncached.Length;
+            if (totalChars <= 0) return;
+
+            string portraitsDir = Path.Combine(scan.ImportCacheDir, "portraits");
+            int existingPngs = 0;
+            try
+            {
+                if (Directory.Exists(portraitsDir))
+                    existingPngs = Directory.EnumerateFiles(portraitsDir, "*.png").Count();
+            }
+            catch { }
+            if (existingPngs >= Math.Max(10, totalChars / 3)) return;
+            if (!_nativeIconExtractStarted.Add(gameKey)) return;
+
+            _iconExtractCts ??= new CancellationTokenSource();
+            var token = _iconExtractCts.Token;
+            var paths = scan.Paths;
+            var cacheDir = scan.ImportCacheDir;
+            var catalogPath = scan.CatalogPath;
+            Task.Run(() =>
+            {
+                try
+                {
+                    ExternalModelCatalog.ExtractNativeIconsSync(gameKey, paths, cacheDir, catalogPath, token);
+                    if (!token.IsCancellationRequested) _nativeIconExtractDone.Enqueue(gameKey);
+                }
+                catch { }
+            }, token);
         }
 
         void StartSekaiScanAsync(bool savePrefs)
@@ -656,6 +842,11 @@ namespace CGSSViewer.App
                 }
             }
             PollModelImport();
+            while (_nativeIconExtractDone.TryDequeue(out string doneGame))
+            {
+                if (!IsGameScanning(doneGame))
+                    StartGmdlScanAsync(doneGame, savePrefs: false);
+            }
         }
 
         void BuildUmaGroups()
@@ -1475,6 +1666,7 @@ namespace CGSSViewer.App
                             if (activeGuest == null || activeGuest.ApplyColorSet(csId))
                             {
                                 _models[slot].ColorSetId = csId;
+                                SaveStageFormation();
                                 _modelMessage = $"Color set {csId}";
                             }
                         }
@@ -1719,7 +1911,8 @@ namespace CGSSViewer.App
                     e.Id.IndexOf(_filter, StringComparison.OrdinalIgnoreCase) >= 0).ToArray();
 
             string currentId = _models[slot].Kind == GuestKind.Sekai ? _models[slot].Id : null;
-            const float rowH = 26f;
+            bool anyPortrait = matches.Length > 0 && SekaiModels.GetPortrait(_sekaiDataFolder, matches[0].CharacterId) != null;
+            float rowH = anyPortrait ? 38f : 26f;
             var area = new Rect(r.x, y, r.width, Mathf.Max(40f, r.yMax - y));
             float w = r.width - 18f;
             _modelScroll = GUI.BeginScrollView(area, _modelScroll, new Rect(0, 0, w, matches.Length * rowH));
@@ -1730,8 +1923,16 @@ namespace CGSSViewer.App
                 var rowRect = new Rect(0, i * rowH, w, rowH - 1f);
                 bool selected = e.Id == currentId;
                 if (i % 2 == 1 && !selected) UiTheme.DrawRowStripe(rowRect);
-                string txt = $"[SEKAI] {e.Name}";
-                if (GUI.Button(rowRect, new GUIContent(txt, $"{e.Id} · {e.Height:F2}m"), selected ? UiTheme.ListRowSelected : UiTheme.ListRow))
+                float btnX = 0f;
+                if (anyPortrait)
+                {
+                    btnX = 38f;
+                    var ptex = SekaiModels.GetPortrait(_sekaiDataFolder, e.CharacterId);
+                    if (ptex) GUI.DrawTexture(new Rect(2f, rowRect.y + 1f, 34f, 34f), ptex, ScaleMode.ScaleToFit);
+                }
+                string txt = anyPortrait ? e.Name : $"[SEKAI] {e.Name}";
+                if (GUI.Button(new Rect(btnX, rowRect.y, w - btnX, rowRect.height),
+                        new GUIContent(txt, $"{e.Id} · {e.Height:F2}m"), selected ? UiTheme.ListRowSelected : UiTheme.ListRow))
                 {
                     ChooseGuest(slot, new GuestChoice
                     {
@@ -1835,7 +2036,7 @@ namespace CGSSViewer.App
             if (string.IsNullOrEmpty(path)) return null;
             if (_gmdlPortraits.TryGetValue(path, out var existing)) return existing;
             if (!AllowPortraitLoadThisFrame(4)) return null;
-            return _gmdlPortraits[path] = ExternalModelCatalog.LoadRgbaPortrait(path);
+            return _gmdlPortraits[path] = ExternalModelCatalog.LoadPortrait(path);
         }
     }
 

@@ -41,6 +41,10 @@ internal static class Program
             {
                 return RunBuildCatalog(args[1..]);
             }
+            if (args.Length >= 1 && args[0] == "--extract-icons")
+            {
+                return RunExtractIcons(args[1..]);
+            }
             var options = new Dictionary<string, string>(StringComparer.Ordinal);
             if (args.Length != 8) throw new ArgumentException(Usage);
             for (int i = 0; i < args.Length; i += 2)
@@ -159,6 +163,40 @@ internal static class Program
             return 0;
         }
         throw new ArgumentException("Unsupported --build-catalog game: " + game);
+    }
+
+    private static int RunExtractIcons(string[] args)
+    {
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int i = 0; i < args.Length; i += 2)
+        {
+            if (i + 1 >= args.Length || args[i] is not ("--game" or "--game-dir" or "--catalog" or "--out") ||
+                string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
+                !options.TryAdd(args[i], args[i + 1]))
+                throw new ArgumentException(Usage);
+        }
+        if (!options.TryGetValue("--game", out var game) || !options.TryGetValue("--game-dir", out var rawGame) ||
+            !options.TryGetValue("--catalog", out var rawCatalog) || !options.TryGetValue("--out", out var rawOut))
+            throw new ArgumentException(Usage);
+        Stage = "paths";
+        string gameDir = LocalPath(rawGame);
+        string catalogPath = LocalPath(rawCatalog);
+        string outDir = LocalPath(rawOut);
+        CheckPath(gameDir);
+        CheckPath(catalogPath);
+        if (Inside(outDir, gameDir))
+            throw new IOException("--out must be outside the game directory.");
+        if (game.Equals("starrail", StringComparison.OrdinalIgnoreCase) || game.Equals("honkai", StringComparison.OrdinalIgnoreCase))
+        {
+            IconExtractor.ExtractHsrIcons(gameDir, catalogPath, outDir);
+            return 0;
+        }
+        if (game.Equals("genshin", StringComparison.OrdinalIgnoreCase))
+        {
+            IconExtractor.ExtractGenshinIcons(gameDir, catalogPath, outDir);
+            return 0;
+        }
+        throw new ArgumentException("Unsupported --extract-icons game: " + game);
     }
 
     private static string LocalPath(string value)

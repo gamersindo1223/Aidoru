@@ -287,12 +287,16 @@ Shader "CGSS/GuestToon"
                 v2f_o o;
                 o.uv = TRANSFORM_TEX(v.uv, _MainTex);
 
-                float weight = (_UseOutline > 0.5) ? (v.color.r * _OutlineWidth) : 0.0;
-                if (weight <= 0.001)
+                // Uniform-only early discard: per-vertex early return to a constant clip pos
+                // tears mixed-weight triangles across the viewport (e.g. Uma hair tips / lace edges).
+                if (_UseOutline <= 0.5 || _OutlineWidth <= 0.0001)
                 {
-                    o.pos = float4(0.0, 0.0, -2.0, 1.0);
+                    o.pos = float4(0.0, 0.0, 0.0, 0.0);
+                    UNITY_TRANSFER_FOG(o, o.pos);
                     return o;
                 }
+
+                float weight = v.color.r * _OutlineWidth;
 
                 float3 viewNormal = mul((float3x3)UNITY_MATRIX_IT_MV, v.normal);
                 float2 projNormal = mul(UNITY_MATRIX_P, float4(viewNormal.xy, 0.0, 0.0)).xy;

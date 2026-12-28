@@ -25,6 +25,7 @@ namespace CGSSViewer.App
             public string Id;
             public string Name;
             public float Height;
+            public int CharacterId;
         }
 
 #pragma warning disable CS0649 // JsonUtility fields
@@ -42,6 +43,7 @@ namespace CGSSViewer.App
         {
             internal string id, name, body, face;
             internal float height;
+            internal int charaId;
             internal Dictionary<string, string> files;
         }
 
@@ -149,6 +151,7 @@ namespace CGSSViewer.App
                     id = id,
                     name = name,
                     height = person.height * 0.01f,
+                    charaId = person.id,
                     body = body.name,
                     face = face.name,
                     files = new Dictionary<string, string>
@@ -163,7 +166,111 @@ namespace CGSSViewer.App
         }
 
         public static Entry[] List(string data, string assets) =>
-            Models(data, assets, null).Select(m => new Entry { Id = m.id, Name = m.name, Height = m.height }).ToArray();
+            Models(data, assets, null).Select(m => new Entry { Id = m.id, Name = m.name, Height = m.height, CharacterId = m.charaId }).ToArray();
+
+        static readonly Dictionary<int, string> PortraitIconKeys = new Dictionary<int, string>
+        {
+            [1] = "ichika", [2] = "saki", [3] = "honami", [4] = "shiho",
+            [5] = "minori", [6] = "haruka", [7] = "airi", [8] = "shizuku",
+            [9] = "kohane", [10] = "an", [11] = "akito", [12] = "touya",
+            [13] = "tsukasa", [14] = "emu", [15] = "nene", [16] = "rui",
+            [17] = "kanade", [18] = "mafuyu", [19] = "ena", [20] = "mizuki",
+            [21] = "miku", [22] = "rin", [23] = "len", [24] = "luka",
+            [25] = "meiko", [26] = "kaito",
+        };
+
+        static AssetBundle _portraitBundle;
+        static readonly Dictionary<int, Texture2D> _portraitCache = new Dictionary<int, Texture2D>();
+        static string _portraitLoadedData;
+
+        public static void UnloadPortraits()
+        {
+            _portraitCache.Clear();
+            _portraitLoadedData = null;
+            if (_portraitBundle != null)
+            {
+                _portraitBundle.Unload(true);
+                _portraitBundle = null;
+            }
+        }
+
+        // Loads native 400x400 character head icons directly from ProSek's custom_profile/character_icon bundle.
+        public static Texture2D GetPortrait(string data, int characterId)
+        {
+            if (characterId <= 0 || string.IsNullOrWhiteSpace(data)) return null;
+            if (_portraitLoadedData != data)
+            {
+                UnloadPortraits();
+                _portraitLoadedData = data;
+                TryLoadPortraitBundle(data);
+            }
+            return _portraitCache.TryGetValue(characterId, out var tex) ? tex : null;
+        }
+
+        static void TryLoadPortraitBundle(string data)
+        {
+            try
+            {
+                const string bundleName = "custom_profile/character_icon";
+                string d4, h;
+                using (var md5 = MD5.Create())
+                {
+                    d4 = Hex(md5.ComputeHash(Encoding.UTF8.GetBytes("custom_profile"))).Substring(0, 4);
+                    h = Hex(md5.ComputeHash(Encoding.UTF8.GetBytes(bundleName)));
+                }
+                string fullData = Path.GetFullPath(data);
+                var candidates = new[]
+                {
+                    Path.Combine(fullData, d4, h),
+                    Path.GetFullPath(Path.Combine(fullData, "..", "..", "data", d4, h)),
+                };
+                string file = candidates.FirstOrDefault(File.Exists);
+                if (file == null) return;
+
+                byte[] raw = File.ReadAllBytes(file);
+                if (raw.Length <= 48) return;
+
+                byte[] payload;
+                // Already plain UnityFS?
+                if (raw.Length > 8 && raw[0] == 'U' && raw[1] == 'n' && raw[2] == 'i' && raw[3] == 't' && raw[4] == 'y')
+                {
+                    payload = raw;
+                }
+                else
+                {
+                    int flags = BitConverter.ToInt32(raw, 0);
+                    if (flags != 0x10 && flags != 0x00) return;
+                    payload = new byte[raw.Length - 4];
+                    Buffer.BlockCopy(raw, 4, payload, 0, payload.Length);
+                    if (flags == 0x10)
+                    {
+                        int lim = Math.Min(128, payload.Length);
+                        for (int i = 0; i < lim; i++)
+                            if ((i % 8) < 5) payload[i] ^= 0xFF;
+                    }
+                    if (payload.Length < 8 || payload[0] != 'U' || payload[1] != 'n' || payload[2] != 'i') return;
+                }
+
+                _portraitBundle = AssetBundle.LoadFromMemory(payload);
+                if (_portraitBundle == null) return;
+
+                var byName = new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
+                foreach (var t in _portraitBundle.LoadAllAssets<Texture2D>())
+                {
+                    if (t != null && !string.IsNullOrEmpty(t.name))
+                        byName[t.name] = t;
+                }
+                foreach (var kv in PortraitIconKeys)
+                {
+                    if (byName.TryGetValue("profile_chr_icon_" + kv.Value, out var tex))
+                        _portraitCache[kv.Key] = tex;
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[sekai] Portrait bundle load skipped: " + e.Message);
+            }
+        }
 
         static Transform Part(AssetBundle bundle, string part)
         {

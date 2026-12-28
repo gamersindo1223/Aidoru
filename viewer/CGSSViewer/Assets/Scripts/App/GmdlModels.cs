@@ -508,13 +508,28 @@ namespace CGSSViewer.App
                     // Port of UmaViewer GmdlLoader.cs ZZZ binding (NapAvatarStandard / Face / Eye).
                     bool face = pm.GameShader.EndsWith("StandardFace", StringComparison.Ordinal);
                     bool eye = pm.GameShader.EndsWith("StandardEye", StringComparison.Ordinal);
+                    bool emptyScreen = pm.Diffuse == null &&
+                        pm.GameShader.IndexOf("AvatarScreen", StringComparison.OrdinalIgnoreCase) >= 0;
                     if (!eye && pm.Textures.TryGetValue("_LightTex", out var light))
                     {
                         mat.SetTexture("_LightTex", Texture(light.File, linear: true));
                         mat.SetFloat("_LightMode", face ? 2f : 1f);
                     }
                     if (pm.Vectors.TryGetValue("_ShadowColor", out var shade)) mat.SetColor("_ShadowColor", shade);
-                    if (pm.Vectors.TryGetValue("_Color", out var tint)) mat.SetColor("_Color", tint);
+                    if (emptyScreen)
+                    {
+                        // NapAvatarScreen overlays (e.g. AriaRobot_Eyes) bind their 4x4 flipbook
+                        // at runtime via C++ state rather than material m_TexEnvs. Discarding the
+                        // unpopulated overlay reveals the character's underlying painted face eyes
+                        // instead of covering them with Unity's white fallback texture.
+                        mat.SetColor("_Color", new Color(0f, 0f, 0f, 0f));
+                        masked = true;
+                        pm.AlphaCutoff = 0.5f;
+                    }
+                    else if (pm.Vectors.TryGetValue("_Color", out var tint))
+                    {
+                        mat.SetColor("_Color", tint);
+                    }
                     if (pm.Floats.TryGetValue("_SoftLightWidth", out var width)) mat.SetFloat("_SoftLightWidth", Mathf.Clamp01(width));
                     if (pm.RenderQueue >= 2000 && pm.RenderQueue <= 3000) mat.renderQueue = pm.RenderQueue;
                     if (pm.BlendMode == "Transparent")

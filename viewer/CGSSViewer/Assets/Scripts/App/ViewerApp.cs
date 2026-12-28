@@ -77,6 +77,8 @@ namespace CGSSViewer.App
         int _recordCliW = 1280;
         int _recordCliH = 720;
         bool _cliRecordingActive;
+        bool _recordingFullMv;
+        bool _recSavedLoop = true;
         VideoRecorder _recorder;
         int _recordFps = 30;
         bool _record1080p;
@@ -300,6 +302,7 @@ namespace CGSSViewer.App
             else
             {
                 CommandModels();
+                PrepareRestoredStageFormation();
             }
 
             RebuildIdolFilter();
@@ -349,6 +352,7 @@ namespace CGSSViewer.App
             int at = !string.IsNullOrEmpty(_wantChara) ? _idols.IndexOf(_wantChara) : defaultAt;
             LoadIdol(at >= 0 ? at : 0, 0, _wantCostume);
             InitDefaultUnitHeads();
+            ApplyRestoredUnitHeads();
 
             if (!string.IsNullOrEmpty(_wantFace)) ApplyFace(_wantFace);
             if (!string.IsNullOrEmpty(_wantAcc))
@@ -1914,7 +1918,17 @@ namespace CGSSViewer.App
                 Shader.SetGlobalFloat("_CGSSCameraFov", _cam.fieldOfView);
 
             if (_recorder != null && _recorder.IsRecording && !_cliRecordingActive)
+            {
                 _recorder.CaptureFrame();
+                if (_recordingFullMv)
+                {
+                    if (_live?.Current == null || !_live.Playing ||
+                        (_live.Length > 0.1f && _live.Time >= _live.Length - 0.02f))
+                    {
+                        StopRecording();
+                    }
+                }
+            }
         }
 
         void SyncLiveFrameVisuals(float t)
@@ -2375,9 +2389,12 @@ namespace CGSSViewer.App
 
                     if (_recorder != null && _recorder.IsRecording)
                     {
-                        var recPill = new Rect(Screen.width - 276f, 10f, 122f, 26f);
+                        var recPill = new Rect(Screen.width - 284f, 10f, 130f, 26f);
                         UiTheme.RegisterRect(recPill);
-                        if (GUI.Button(recPill, $"■ REC {FormatClock(_recorder.ElapsedSeconds)}", UiTheme.ButtonRecord))
+                        string pillLabel = _recordingFullMv
+                            ? $"■ FULL {FormatClock(_recorder.ElapsedSeconds)}"
+                            : $"■ REC {FormatClock(_recorder.ElapsedSeconds)}";
+                        if (GUI.Button(recPill, pillLabel, UiTheme.ButtonRecord))
                             StopRecording();
                     }
                 }
@@ -2423,19 +2440,51 @@ namespace CGSSViewer.App
             UiTheme.DrawBox(new Rect(0, 0, Screen.width, 58f), true);
 
             // Row 1: Breadcrumb status + recording & window actions
-            GUI.Label(new Rect(14f, 4f, Screen.width - 332f, 22f), _status, UiTheme.Title);
-
             bool recActive = _recorder != null && _recorder.IsRecording;
-            string recLabel = recActive ? $"■ REC {FormatClock(_recorder.ElapsedSeconds)}" : "● Rec (F9)";
-            if (GUI.Button(new Rect(Screen.width - 310f, 4f, 102f, 22f), recLabel,
-                           recActive ? UiTheme.ButtonRecord : UiTheme.Button))
-                ToggleRecording();
+            float rightControlsW = recActive ? 344f : 406f;
+            GUI.Label(new Rect(14f, 4f, Mathf.Max(120f, Screen.width - rightControlsW - 22f), 22f), _status, UiTheme.Title);
 
-            if (GUI.Button(new Rect(Screen.width - 204f, 4f, 88f, 22f), "Hide UI (H)", UiTheme.Button))
-                SetHideUi(true);
-            if (GUI.Button(new Rect(Screen.width - 112f, 4f, 102f, 22f),
+            float rxTop = Screen.width - 10f;
+            float fullW = 102f;
+            rxTop -= fullW;
+            if (GUI.Button(new Rect(rxTop, 4f, fullW, 22f),
                            Screen.fullScreen ? "Windowed (F11)" : "Fullscreen (F11)", UiTheme.Button))
                 ToggleFullscreen();
+
+            float hideW = 86f;
+            rxTop -= hideW + 4f;
+            if (GUI.Button(new Rect(rxTop, 4f, hideW, 22f), "Hide UI (H)", UiTheme.Button))
+                SetHideUi(true);
+
+            if (recActive)
+            {
+                float stopW = 136f;
+                rxTop -= stopW + 4f;
+                string tag = _recordingFullMv && _live?.Current != null
+                    ? $"■ FULL {FormatClock(_recorder.ElapsedSeconds)}"
+                    : $"■ REC {FormatClock(_recorder.ElapsedSeconds)}";
+                if (GUI.Button(new Rect(rxTop, 4f, stopW, 22f), tag, UiTheme.ButtonRecord))
+                    StopRecording();
+            }
+            else
+            {
+                float fullMvW = 94f;
+                rxTop -= fullMvW + 4f;
+                bool hasSongs = _live != null && _live.Songs.Count > 0;
+                GUI.enabled = hasSongs;
+                if (GUI.Button(new Rect(rxTop, 4f, fullMvW, 22f),
+                               new GUIContent("● Rec Full MV", "Start Live MV from 00:00 and record until the end"),
+                               UiTheme.ButtonPink))
+                    StartFullMvRecording();
+                GUI.enabled = true;
+
+                float clipW = 102f;
+                rxTop -= clipW + 4f;
+                if (GUI.Button(new Rect(rxTop, 4f, clipW, 22f),
+                               new GUIContent("● Rec Clip (F9)", "Record clip from current time (F9 to stop)"),
+                               UiTheme.Button))
+                    StartRecording();
+            }
 
             // Row 2: Workspace Mode Tabs (left) + Model Exporters (right, adaptive so zero overlap even at 960px)
             string[] modes = { "Idol 3D", "Live MV", "Story", "Cards", "2D Sprites", "3D Room", "Comics", "Assets" };
@@ -2712,6 +2761,7 @@ namespace CGSSViewer.App
             _models[slot] = default;
             _unitHeads[slot] = headBundle;
             _autoCast = false;
+            SaveStageFormation();
             if (slot == 0)
             {
                 BodyCatalog.ParseHeadName(headBundle, out string cid, out string did);
@@ -2728,13 +2778,14 @@ namespace CGSSViewer.App
         {
             float y = inner.y;
 
-            // Unit Formation section (UmaViewer-style 5-slot cast selector)
+            // Unit Formation section (UmaViewer-style 5-slot cast selector, auto-saved across sessions)
             GUI.Label(new Rect(inner.x, y, 110f, 20f), "Stage Formation", UiTheme.Section);
             if (GUI.Button(new Rect(inner.x + 110f, y - 1f, 84f, 21f),
                            _unitMode ? "5-Idol Unit" : "Solo Idol",
                            _unitMode ? UiTheme.ButtonActive : UiTheme.Button))
             {
                 _unitMode = !_unitMode;
+                SaveStageFormation();
                 if (_live?.Current != null) StartSong(_live.Current.Id, keepPlayback: true);
             }
             if (GUI.Button(new Rect(inner.x + 198f, y - 1f, inner.width - 198f, 21f),
@@ -2747,6 +2798,7 @@ namespace CGSSViewer.App
                     Array.Clear(_models, 0, _models.Length);
                     RemoveGuest(0);
                 }
+                SaveStageFormation();
                 if (_autoCast && _live?.Current != null) StartSong(_live.Current.Id);
             }
             y += 24f;
@@ -2993,10 +3045,25 @@ namespace CGSSViewer.App
                 OpenFolder(Path.Combine(ViewerPaths.Root, "work", "recordings"));
             GUILayout.EndHorizontal();
 
-            if (GUILayout.Button(
-                    recActive ? $"■ Stop Recording ({FormatClock(_recorder.ElapsedSeconds)})" : "● Record Clean Video (F9)",
-                    recActive ? UiTheme.ButtonRecord : UiTheme.ButtonPink, GUILayout.Height(24f)))
-                ToggleRecording();
+            if (recActive)
+            {
+                string stopLabel = _recordingFullMv && _live?.Current != null
+                    ? $"■ Stop Full MV ({FormatClock(_recorder.ElapsedSeconds)} / {FormatClock(_live.Length)})"
+                    : $"■ Stop Clip ({FormatClock(_recorder.ElapsedSeconds)})";
+                if (GUILayout.Button(stopLabel, UiTheme.ButtonRecord, GUILayout.Height(24f)))
+                    StopRecording();
+            }
+            else
+            {
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("● Rec Clip (F9)", UiTheme.ButtonActive, GUILayout.Height(24f)))
+                    StartRecording();
+                GUI.enabled = _live != null && _live.Songs.Count > 0;
+                if (GUILayout.Button("● Rec Full MV", UiTheme.ButtonPink, GUILayout.Height(24f)))
+                    StartFullMvRecording();
+                GUI.enabled = true;
+                GUILayout.EndHorizontal();
+            }
 
             GUILayout.Label(
                 VideoRecorder.HasFfmpeg ? "Encoder: ffmpeg H.264 MP4 (+Song Audio)" : "Encoder: PNG sequence (ffmpeg not on PATH)",
@@ -3560,7 +3627,42 @@ namespace CGSSViewer.App
                 StartRecording();
         }
 
-        void StartRecording(string customPath = null, int? fpsOverride = null, int? widthOverride = null, int? heightOverride = null)
+        void StartFullMvRecording()
+        {
+            if (_cam == null) { _status = "record: no camera"; return; }
+            if (_live == null || _live.Songs.Count == 0) { _status = "record: no Live MV songs available"; return; }
+            _recorder ??= new VideoRecorder();
+            if (_recorder.IsRecording) return;
+
+            // Ensure we are in Live MV mode with a loaded song.
+            if (_live.Current == null)
+            {
+                _leftTab = 1;
+                var pick = _filteredSongs.Count > 0 ? _live.Songs[_filteredSongs[0]]
+                    : (_live.Songs.FirstOrDefault(s => HasSongAudio(s.MusicId)) ?? _live.Songs[0]);
+                if (pick != null) StartSong(pick.Id);
+            }
+            if (_live.Current == null) { _status = "record: could not start Live MV"; return; }
+
+            _recSavedLoop = _live.Loop;
+            _live.Loop = false;
+            _live.Speed = 1f;
+            _live.Seek(0f);
+            _live.Resume();
+            _liveEffects?.Tick(0f, true);
+            TickLiveFaces(0f);
+            SyncLiveFrameVisuals(0f);
+            _audio?.Sync(true, 0f, 1f);
+
+            string recDir = Path.Combine(ViewerPaths.Root, "work", "recordings");
+            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+            string outPath = Path.Combine(recDir, $"live_{_live.Current.Id:D4}_full_{stamp}.mp4");
+            StartRecording(outPath, fullMv: true);
+            if (_recorder == null || !_recorder.IsRecording)
+                _live.Loop = _recSavedLoop;
+        }
+
+        void StartRecording(string customPath = null, int? fpsOverride = null, int? widthOverride = null, int? heightOverride = null, bool fullMv = false)
         {
             if (_cam == null) { _status = "record: no camera"; return; }
             _recorder ??= new VideoRecorder();
@@ -3576,36 +3678,47 @@ namespace CGSSViewer.App
                 string recDir = Path.Combine(ViewerPaths.Root, "work", "recordings");
                 string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
                 string stem = _live?.Current != null
-                    ? $"live_{_live.Current.Id:D4}_{stamp}"
+                    ? $"live_{_live.Current.Id:D4}_clip_{stamp}"
                     : $"idol_{_builder?.CharaId ?? "scene"}_{_builder?.DressId ?? "0001"}_{stamp}";
                 outPath = Path.Combine(recDir, stem + ".mp4");
             }
 
             string audioPath = null;
             float audioOffset = 0f;
-            if (_live?.Current != null && (_live.Playing || !string.IsNullOrEmpty(customPath)) &&
+            if (_live?.Current != null && (_live.Playing || fullMv || !string.IsNullOrEmpty(customPath)) &&
                 Mathf.Abs(_live.Speed - 1f) < 0.05f)
             {
                 string cand = AudioPlayer.PathFor(_live.Current.MusicId);
                 if (File.Exists(cand))
                 {
                     audioPath = cand;
-                    audioOffset = Mathf.Max(0f, _live.Time);
+                    audioOffset = fullMv ? 0f : Mathf.Max(0f, _live.Time);
                 }
             }
 
             if (_recorder.Start(_cam, outPath, w, h, fps, audioPath, audioOffset, useFixedTimestep: true))
-                _status = $"Recording {w}x{h} @{fps}fps -> {Path.GetFileName(_recorder.OutputPath)} (F9 to stop)";
+            {
+                _recordingFullMv = fullMv;
+                _status = fullMv
+                    ? $"Recording Full MV {w}x{h} @{fps}fps -> {Path.GetFileName(_recorder.OutputPath)} (auto-stops at {FormatClock(_live.Length)})"
+                    : $"Recording Clip {w}x{h} @{fps}fps -> {Path.GetFileName(_recorder.OutputPath)} (F9 to stop)";
+            }
             else
+            {
+                _recordingFullMv = false;
                 _status = $"Record failed: {_recorder.LastError}";
+            }
         }
 
         void StopRecording()
         {
             if (_recorder == null || !_recorder.IsRecording) return;
+            bool wasFull = _recordingFullMv;
+            _recordingFullMv = false;
+            if (wasFull && _live != null) _live.Loop = _recSavedLoop;
             bool ok = _recorder.Stop(out string path, out string err);
             _status = ok
-                ? $"Recorded {_recorder.FrameCount}f ({_recorder.ElapsedSeconds:F1}s{(_recorder.HasMuxedAudio ? " +audio" : "")}) -> {path}"
+                ? $"Recorded {(wasFull ? "Full MV" : "Clip")} {_recorder.FrameCount}f ({_recorder.ElapsedSeconds:F1}s{(_recorder.HasMuxedAudio ? " +audio" : "")}) -> {path}"
                 : $"Recording failed: {err}";
         }
 

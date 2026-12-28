@@ -100,6 +100,7 @@ namespace CGSSViewer.App
             public bool CanImport;
             public bool CanBuildCatalog;
             public string ImportCacheDir;
+            public string CatalogPath;
         }
 
         public static string ProjectName(string gameKey) => gameKey switch
@@ -470,17 +471,13 @@ namespace CGSSViewer.App
                 folders.Add(paths.LiveCacheDir);
 
             var portraitRoots = new List<string>();
-            string subPortrait = gameKey == "zzz" ? "portraits" : "portraits-v2";
             foreach (string cdir in new[] { persistentCache, paths.LiveCacheDir })
             {
                 if (string.IsNullOrWhiteSpace(cdir)) continue;
-                string pr = Path.Combine(cdir, subPortrait);
-                if (Directory.Exists(pr)) portraitRoots.Add(pr);
-                if (subPortrait != "portraits")
-                {
-                    string fb = Path.Combine(cdir, "portraits");
-                    if (Directory.Exists(fb)) portraitRoots.Add(fb);
-                }
+                string prNative = Path.Combine(cdir, "portraits");
+                if (Directory.Exists(prNative)) portraitRoots.Add(prNative);
+                string prLegacy = Path.Combine(cdir, "portraits-v2");
+                if (Directory.Exists(prLegacy)) portraitRoots.Add(prLegacy);
             }
 
             string FindPortrait(string folderName, string identity)
@@ -490,12 +487,21 @@ namespace CGSSViewer.App
                 if (!string.IsNullOrEmpty(folderName) && folderName.Length == 24) keys.Add(folderName.ToUpperInvariant());
                 if (!string.IsNullOrEmpty(identity)) keys.Add(HashId(identity));
                 if (!string.IsNullOrEmpty(folderName)) keys.Add(HashId("local_" + gameKey + "_" + folderName));
+                // Prefer native PNG character icons over legacy software-rendered .rgba portraits.
                 foreach (string pr in portraitRoots)
                 {
                     foreach (string k in keys)
                     {
-                        string p = Path.Combine(pr, k + ".rgba");
-                        if (File.Exists(p)) return p;
+                        string png = Path.Combine(pr, k + ".png");
+                        if (File.Exists(png)) return png;
+                    }
+                }
+                foreach (string pr in portraitRoots)
+                {
+                    foreach (string k in keys)
+                    {
+                        string rgba = Path.Combine(pr, k + ".rgba");
+                        if (File.Exists(rgba)) return rgba;
                     }
                 }
                 return null;
@@ -583,9 +589,65 @@ namespace CGSSViewer.App
             result.Uncached = uncached.OrderBy(e => e.DisplayName, StringComparer.OrdinalIgnoreCase).ToArray();
             // Store directly imported packages inside Aidoru's own persistent cache so Aidoru never mutates external workspaces.
             result.ImportCacheDir = !string.IsNullOrEmpty(persistentCache) ? persistentCache : paths.LiveCacheDir;
+            result.CatalogPath = catalogPath;
             result.CanImport = CheckImportReady(gameKey, paths);
             result.CanBuildCatalog = result.CanImport && SupportsCatalogBuild(gameKey);
             return result;
+        }
+
+        public static bool SupportsNativeIcons(string gameKey) =>
+            gameKey == "genshin" || gameKey == "honkai" || gameKey == "wuwa";
+
+        public static void ExtractNativeIconsSync(string gameKey, GamePaths paths, string cacheDir, string catalogPath, CancellationToken token)
+        {
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT) return;
+            if (!SupportsNativeIcons(gameKey)) return;
+            if (paths == null || !IsValidInstallDir(gameKey, paths.DataDir)) return;
+            if (string.IsNullOrWhiteSpace(cacheDir) || string.IsNullOrWhiteSpace(catalogPath) || !File.Exists(catalogPath)) return;
+
+            string project = ProjectName(gameKey);
+            string worker = gameKey == "genshin" ? "StarRail" : project;
+            string runtime = Path.Combine(paths.ToolsDir, "dotnet", "dotnet.exe");
+            string reader = FindReaderDll(paths.ToolsDir, worker);
+            if (!File.Exists(runtime) || reader == null) return;
+
+            string outDir = Path.Combine(cacheDir, "portraits");
+            Directory.CreateDirectory(outDir);
+
+            string args = QuoteArg(reader) + " --extract-icons";
+            if (worker == "StarRail")
+                args += " --game " + (gameKey == "genshin" ? "genshin" : "starrail");
+            args += " --game-dir " + QuoteArg(paths.DataDir) +
+                    " --catalog " + QuoteArg(catalogPath) +
+                    " --out " + QuoteArg(outDir);
+            if (worker != "StarRail")
+            {
+                string settings = Path.Combine(paths.ToolsDir, "settings", project);
+                string keysFile = Path.Combine(settings, "reader.json");
+                if (File.Exists(keysFile)) args += " --keys " + QuoteArg(keysFile);
+                string oodleFile = Path.Combine(paths.ToolsDir, "readers", project, "oodle-data-shared.dll");
+                if (File.Exists(oodleFile)) args += " --oodle " + QuoteArg(oodleFile);
+            }
+
+            var start = new ProcessStartInfo(runtime, args)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = outDir,
+            };
+            start.EnvironmentVariables["DOTNET_ROOT"] = Path.GetDirectoryName(runtime);
+            start.EnvironmentVariables["DOTNET_MULTILEVEL_LOOKUP"] = "0";
+
+            using var proc = Process.Start(start);
+            if (proc == null) return;
+            var timer = Stopwatch.StartNew();
+            double timeoutMinutes = gameKey == "genshin" ? 5.0 : 2.0;
+            while (!proc.WaitForExit(250))
+            {
+                if (!token.IsCancellationRequested && timer.Elapsed.TotalMinutes < timeoutMinutes) continue;
+                SafeKill(proc);
+                return;
+            }
         }
 
         static bool CheckImportReady(string gameKey, GamePaths paths)
@@ -931,6 +993,32 @@ namespace CGSSViewer.App
         }
 
         const int PortraitSize = 128;
+
+        public static Texture2D LoadPortrait(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            if (path.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var info = new FileInfo(path);
+                    if (!info.Exists || info.Length < 32 || info.Length > (4 << 20) ||
+                        (info.Attributes & FileAttributes.ReparsePoint) != 0)
+                        return null;
+                    byte[] bytes = File.ReadAllBytes(path);
+                    var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+                    if (!tex.LoadImage(bytes, true))
+                    {
+                        UnityEngine.Object.Destroy(tex);
+                        return null;
+                    }
+                    tex.wrapMode = TextureWrapMode.Clamp;
+                    return tex;
+                }
+                catch { return null; }
+            }
+            return LoadRgbaPortrait(path);
+        }
 
         public static Texture2D LoadRgbaPortrait(string path)
         {

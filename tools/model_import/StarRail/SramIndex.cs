@@ -49,6 +49,23 @@ internal sealed class SramIndex
         return index;
     }
 
+    public static SramIndex LoadRaw(string gameDir)
+    {
+        var asbDir = Path.Combine(gameDir, "StarRail_Data", "StreamingAssets", "Asb", "Windows");
+        var path = Program.CheckPath(Path.Combine(asbDir, "M_AsbV.bytes"));
+        var data = new byte[56];
+        using (var file = File.OpenRead(path)) file.ReadExactly(data);
+        if (Encoding.ASCII.GetString(data, 0, 4) != "SRMI")
+            throw new InvalidDataException($"Invalid SRMI file: {path}");
+        uint w0 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(28, 4));
+        uint w1 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(32, 4));
+        uint w2 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(36, 4));
+        uint w3 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(40, 4));
+        string hash = $"{w0:x8}{w1:x8}{w2:x8}{w3:x8}";
+        var asbvPath = Program.CheckPath(Path.Combine(asbDir, $"AsbV_{hash}.bytes"));
+        return ParseSram(asbvPath, asbDir);
+    }
+
     private static SramIndex ParseSram(string path, string asbDir)
     {
         var data = File.ReadAllBytes(path);

@@ -330,12 +330,16 @@ Shader "CGSS/Opaque"
                 v2f o;
                 o.uv = TRANSFORM_TEX(v.uv, _MainTex);
 
-                float weight = v.color.r * _OutlineWidth;
-                if (weight <= 0.001)
+                // Uniform-only early discard: never teleport per-vertex zero-weight verts
+                // to a fixed clip coordinate or mixed-weight triangles streak to screen center.
+                if (_OutlineWidth <= 0.0001)
                 {
-                    o.pos = float4(0.0, 0.0, -2.0, 1.0);
+                    o.pos = float4(0.0, 0.0, 0.0, 0.0);
+                    UNITY_TRANSFER_FOG(o, o.pos);
                     return o;
                 }
+
+                float weight = v.color.r * _OutlineWidth;
 
                 // Preserve baked length of v.normal (DO NOT normalize: Cygames scales edge normals by crease weight!)
                 float3 viewNormal = mul((float3x3)UNITY_MATRIX_IT_MV, v.normal);
