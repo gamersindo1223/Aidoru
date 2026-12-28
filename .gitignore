@@ -27,6 +27,9 @@
 /tools/frida/
 /tools/Il2CppDumper/
 /tools/vgmstream*/
+/tools/model_import/.local/
+/tools/model_import/*/bin/
+/tools/model_import/*/obj/
 *.zip
 
 # --- secrets / local config ------------------------------------------------
@@ -49,6 +52,7 @@ games/*.local.yaml
 /viewer/CGSSViewer/obj/
 /viewer/CGSSViewer/Build/
 *.csproj
+!/tools/model_import/*/*.csproj
 *.sln
 __pycache__/
 *.pyc

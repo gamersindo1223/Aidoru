@@ -36,10 +36,10 @@ namespace CGSSViewer.App
 
         public string Status => _source.clip == null
             ? "no audio"
-            : $"{Path.GetFileName(_file)} {_source.time:F1}/{_source.clip.length:F1}s" +
+            : $"{Path.GetFileName(_file)} {_source.time:F3}/{_source.clip.length:F1}s" +
               (_source.isPlaying ? "" : " (paused)");
 
-        /// <summary>Loads and starts one song; missing audio is not an error.</summary>
+        /// <summary>Load the clip; Sync starts it at the current transport position.</summary>
         public IEnumerator Play(int musicId)
         {
             _source.Stop();
@@ -69,21 +69,27 @@ namespace CGSSViewer.App
                 }
 
                 _source.clip = clip;
-                _source.time = 0f;
-                _source.Play();
                 Debug.Log($"[audio] {Path.GetFileName(_file)} {clip.length:F2}s");
             }
         }
 
         /// <summary>Keeps audio aligned with the animation transport.</summary>
-        public void Sync(bool playing, float time)
+        public void Sync(bool playing, float time, float speed)
         {
-            if (_source.clip == null) return;
-            if (playing && !_source.isPlaying) _source.Play();
-            else if (!playing && _source.isPlaying) _source.Pause();
-
-            if (Mathf.Abs(_source.time - time) > 0.3f && time < _source.clip.length)
-                _source.time = Mathf.Max(0f, time);
+            var clip = _source.clip;
+            if (!clip) return;
+            // Dance clips can outlast the recording. Never replay the intro in the tail.
+            if (!playing || time >= clip.length)
+            {
+                if (_source.isPlaying) _source.Pause();
+                return;
+            }
+            _source.pitch = speed;
+            int sample = Mathf.Clamp(Mathf.RoundToInt(time * clip.frequency), 0, clip.samples - 1);
+            // Allow two video frames of mixer jitter, also at slow playback speeds.
+            if (!_source.isPlaying || Mathf.Abs(_source.timeSamples - sample) > clip.frequency * speed * 2f / CuttTimeline.TargetFps)
+                _source.timeSamples = sample;
+            if (!_source.isPlaying) _source.Play();
         }
 
         public void Stop()

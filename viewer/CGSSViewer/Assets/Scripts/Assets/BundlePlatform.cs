@@ -51,11 +51,11 @@ namespace CGSSViewer.Assets
 
         const ushort BlockUncompressed = 0x40;
 
-        public static byte[] Retarget(byte[] plain, int platform)
+        public static byte[] Retarget(byte[] plain, int platform, bool passivePrefab = false)
         {
             try
             {
-                return RetargetCore(plain, platform);
+                return RetargetCore(plain, platform, passivePrefab);
             }
             catch (ArgumentOutOfRangeException)
             {
@@ -65,9 +65,13 @@ namespace CGSSViewer.Assets
             {
                 return null;
             }
+            catch (System.IO.InvalidDataException)
+            {
+                return null;
+            }
         }
 
-        static byte[] RetargetCore(byte[] plain, int platform)
+        static byte[] RetargetCore(byte[] plain, int platform, bool passivePrefab)
         {
             if (plain == null || plain.Length < 32) return null;
             if (plain[0] != 'U' || plain[1] != 'n' || plain[2] != 'i' || plain[3] != 't' ||
@@ -175,9 +179,16 @@ namespace CGSSViewer.Assets
                     var slice = new byte[nodeLen];
                     Buffer.BlockCopy(data, nodeOff, slice, 0, nodeLen);
                     var sf = SerializedFile.TryRead(slice);
-                    if (sf != null && sf.TypeTreeEnabled && sf.PatchMeshesReadable(data, nodeOff) > 0)
+                    if (passivePrefab)
                     {
-                        // patched in-place inside data
+                        if (sf == null) return null;
+                        if (sf.TypeTreeEnabled) sf.PatchMeshesReadable(slice, 0);
+                        sf.RemoveScriptReferences(slice);
+                        Buffer.BlockCopy(slice, 0, data, nodeOff, nodeLen);
+                    }
+                    else if (sf != null && sf.TypeTreeEnabled)
+                    {
+                        sf.PatchMeshesReadable(data, nodeOff);
                     }
                 }
             }

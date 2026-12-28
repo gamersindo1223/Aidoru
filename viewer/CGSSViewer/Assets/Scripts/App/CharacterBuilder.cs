@@ -145,6 +145,7 @@ namespace CGSSViewer.App
             Error = null;
             try
             {
+                if (ModelVariant.IsChibi(headName)) { Error = "Chibi models are not supported."; return false; }
                 var candidates = HeadBundleCandidates(headName, out string twinSd);
                 string activeHeadName = null;
                 UnityEngine.Object[] headAssets = null;
@@ -360,15 +361,21 @@ namespace CGSSViewer.App
             {
                 const float heelHeightCm = 8f; // Character3DBase.HEEL_HEIGHT
                 float subScale = Mathf.Clamp(((heightCm + heelHeightCm) / charaHeight) / 100f, 0.78f, 1.25f);
-                Body.transform.localScale = Vector3.one * subScale;
+                // Character3DBase scales Root, not its parent. Travel on Position/Root is in stage units.
+                var root = Body.transform.Find("Position/Root");
+                if (!root) root = Body.transform;
+                var rest = root.localPosition;
+                rest.y *= subScale;
+                root.localPosition = rest;
+                root.localScale = Vector3.one * subScale;
             }
         }
 
         void CaptureInitialMetrics(string charaId)
         {
-            int heightCm = 158;
-            if (_catalog != null && _catalog.TryGetCharaSpec(charaId, out var spec) && spec.HeightCm > 80)
-                heightCm = spec.HeightCm;
+            BodyCatalog.CharaModelSpec spec = default;
+            _catalog?.TryGetCharaSpec(charaId, out spec);
+            int heightCm = spec.HeightCm > 80 ? spec.HeightCm : 158;
 
             float ratio = (heightCm - 127f) / 55f;
             if (Mathf.Abs(ratio) < 0.001f) ratio = 0f;
@@ -392,6 +399,8 @@ namespace CGSSViewer.App
                 InitialChestHeight = chestH,
                 InitialWaistHeight = waistH,
                 HeightRatio = ratio,
+                CharacterNo = int.TryParse(charaId, out int id) ? id : 0,
+                LeftHanded = spec.LeftHanded,
             };
         }
 
@@ -1337,8 +1346,16 @@ namespace CGSSViewer.App
                 UnityEngine.Object.Destroy(Root);
                 Root = null;
             }
-            Body = null;
-            Head = null;
+            if (Body != null)
+            {
+                UnityEngine.Object.Destroy(Body);
+                Body = null;
+            }
+            if (Head != null)
+            {
+                UnityEngine.Object.Destroy(Head);
+                Head = null;
+            }
         }
     }
 }

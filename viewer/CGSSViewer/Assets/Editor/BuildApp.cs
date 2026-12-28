@@ -28,7 +28,7 @@ namespace CGSSViewer.EditorTools
             try
             {
                 EnsureAlwaysIncludedShaders(
-                    "CGSS/Opaque",
+                    "Standard", "CGSS/Opaque",
                     "CGSS/Cheek",
                     "CGSS/Transparent",
                     "CGSS/Additive",
@@ -45,7 +45,11 @@ namespace CGSSViewer.EditorTools
                     CgssShaders.UnlitTransparent,
                     CgssShaders.SpritesDefault,
                     "Legacy Shaders/Diffuse",
-                    "Standard");
+                    "CGSS/GuestToon",
+                    "CGSS/GuestGmdl",
+                    "CGSS/GuestZzz",
+                    "CGSS/GuestGenshin",
+                    "CGSS/GuestSekai");
 
                 Directory.CreateDirectory(Path.GetDirectoryName(ScenePath));
                 var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);

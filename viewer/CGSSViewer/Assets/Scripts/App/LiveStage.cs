@@ -35,8 +35,12 @@ namespace CGSSViewer.App
             public GameObject Body;
             public Transform Anchor;
             public Vector3 BaseStandOffset;
+            public Transform MotionRoot;
+            public Transform[] Effectors;
             public Animation Anim;
             public AnimationState State;
+            public int Slot;
+            public Dictionary<(int, string), AnimationState> MotionStates;
             public AnimationClip Clip;
             public PlayableGraph Graph;
             public AnimationClipPlayable Playable;
@@ -107,6 +111,7 @@ namespace CGSSViewer.App
         readonly List<DancerTrack> _dancers = new List<DancerTrack>(5);
         readonly List<Transform> _dancerRoots = new List<Transform>(5);
         readonly List<CuttTimeline.DancerMetrics> _dancerMetrics = new List<CuttTimeline.DancerMetrics>(5);
+        readonly bool[] _slotVisible = { true, true, true, true, true };
         readonly List<GameObject> _anchors = new List<GameObject>(5);
         readonly List<Material> _stageMaterials = new List<Material>();
         readonly List<Material> _ambientMaterials = new List<Material>();
@@ -123,6 +128,7 @@ namespace CGSSViewer.App
         RenderTexture _mirrorRt;
 
         AnimationClip _primaryClip;
+        readonly Dictionary<string, AnimationClip> _embeddedMotions = new(StringComparer.OrdinalIgnoreCase);
         bool _playing;
 
         GameObject _stage;
@@ -142,7 +148,9 @@ namespace CGSSViewer.App
         public GameObject StageRoot => _stage;
         public CuttTimeline.StageSceneInfo StageInfo => _stageSceneInfo;
         public int ActiveDancerCount => _dancers.Count;
+        public IReadOnlyList<CuttTimeline.DancerMetrics> DancerMetrics => _dancerMetrics;
         public IReadOnlyList<Transform> DancerRoots => _dancerRoots;
+        public bool IsSlotVisible(int slot) => slot >= 0 && slot < _slotVisible.Length && _slotVisible[slot];
 
         public IReadOnlyList<Song> Songs { get; private set; } = Array.Empty<Song>();
         public Song Current { get; private set; }
@@ -390,6 +398,46 @@ namespace CGSSViewer.App
                     ? anchorGo.transform.parent.TransformPoint(standOffset)
                     : standOffset;
 
+                var motions = new Dictionary<(int, string), AnimationState>();
+                if (anim != null && _cuttTimeline != null)
+                {
+                    void Bind(List<CuttTimeline.MotionKey> keys, int layerIndex)
+                    {
+                        if (keys == null) return;
+                        foreach (var key in keys)
+                        {
+                            if (string.IsNullOrEmpty(key.Name) || motions.ContainsKey((layerIndex, key.Name))) continue;
+                            if (layerIndex == 0 && key.Name == clip.name) continue;
+                            string bundleName = CgssBundles.CuttPrefix + key.Name + CgssBundles.Unity3dExt;
+                            var extra = key.Name == clip.name ? clip : null;
+                            if (!extra && !_embeddedMotions.TryGetValue(key.Name, out extra))
+                                extra = TryLoad(bundleName)?.LoadAllAssets<AnimationClip>().FirstOrDefault(c => c.legacy && c.name == key.Name);
+                            if (!extra) continue;
+                            // One clip can play at different times on the base and overwrite layers.
+                            string stateName = $"cutt_{layerIndex}_{key.Name}";
+                            if (anim.GetClip(stateName) != null) anim.RemoveClip(stateName);
+                            anim.AddClip(extra, stateName);
+                            var layer = anim[stateName];
+                            layer.enabled = false;
+                            layer.speed = 0f;
+                            layer.wrapMode = WrapMode.ClampForever;
+                            layer.layer = layerIndex;
+                            motions.Add((layerIndex, key.Name), layer);
+                        }
+                    }
+                    Bind(_cuttTimeline.Motions[i], 0);
+                    Bind(_cuttTimeline.Overwrites[i], 1);
+                    Bind(_cuttTimeline.HeightMotions[i], 2);
+                }
+
+                Transform[] effectors = null;
+                var motionRoot = body.transform.Find("Position/Root");
+                if (motionRoot && _cuttTimeline?.HeightMotions[i]?.Exists(k => k.RootEffector >= 0) == true)
+                {
+                    var position = motionRoot.parent;
+                    effectors = new[] { position.Find("Eff_Leg_L"), position.Find("Eff_Leg_R"),
+                        position.Find("Eff_Wrist_L"), position.Find("Eff_Wrist_R") };
+                }
                 _dancers.Add(new DancerTrack
                 {
                     Body = body,
@@ -397,6 +445,10 @@ namespace CGSSViewer.App
                     BaseStandOffset = standOffset,
                     Anim = anim,
                     State = state,
+                    Slot = i,
+                    MotionStates = motions,
+                    MotionRoot = motionRoot,
+                    Effectors = effectors,
                     Clip = clip,
                     Graph = graph,
                     Playable = playable,
@@ -460,7 +512,10 @@ namespace CGSSViewer.App
         AnimationClip LoadMotionClipForSlot(Song song, int slotIndex, out string err)
         {
             err = null;
-            var candidates = new List<string>(2);
+            var candidates = new List<string>(3);
+            var sequence = _cuttTimeline?.Motions[slotIndex];
+            if (sequence != null && sequence.Count > 0 && !string.IsNullOrEmpty(sequence[0].Name))
+                candidates.Add(sequence[0].Name);
             if (song.Motion.IndexOf("{0", StringComparison.Ordinal) >= 0)
             {
                 int wanted = Mathf.Clamp(slotIndex + 1, 1, Mathf.Max(1, song.CharaMotionNum));
@@ -482,6 +537,7 @@ namespace CGSSViewer.App
 
             foreach (string mot in candidates)
             {
+                if (_embeddedMotions.TryGetValue(mot, out var embedded)) return embedded;
                 string bundleName = CgssBundles.CuttPrefix + mot + CgssBundles.Unity3dExt;
                 if (!_index.TryGet(bundleName, out var info) || !info.Present)
                 {
@@ -525,9 +581,18 @@ namespace CGSSViewer.App
 
         public void Resume() => _playing = true;
 
+        public event Action Seeked;
+
+        void ResetHistory()
+        {
+            _cuttTimeline?.ResetCameraDelay();
+            Seeked?.Invoke();
+        }
+
         public void Seek(float time)
         {
             if (_dancers.Count == 0 || _primaryClip == null) return;
+            ResetHistory();
             Time = Mathf.Clamp(time, 0f, _primaryClip.length);
             SampleAllDancers(Time);
             TickCamera();
@@ -545,6 +610,7 @@ namespace CGSSViewer.App
                 Time += delta * spd;
                 if (Loop)
                 {
+                    if (Time >= clipLen) ResetHistory();
                     Time = Mathf.Repeat(Time, clipLen);
                 }
                 else if (Time >= clipLen)
@@ -557,6 +623,42 @@ namespace CGSSViewer.App
             SampleAllDancers(Time);
             TickCamera();
             TickStageLighting(Time);
+        }
+
+        (Transform Effector, float Weight) SampleMotion(DancerTrack dancer, List<CuttTimeline.MotionKey> keys, float time, int layer)
+        {
+            if (keys == null) return default;
+            for (int i = keys.Count - 1; i >= 0; i--)
+            {
+                var key = keys[i];
+                if (time < key.Start) continue;
+                // Short overwrites can sit wholly inside another overwrite (BeatShooter).
+                if (!key.TrySampleTime(time, layer == 0, out float local)) continue;
+                if (string.IsNullOrEmpty(key.Name)) return default;
+                var state = dancer.State;
+                if (layer != 0 || key.Name != dancer.Clip.name)
+                {
+                    if (!dancer.MotionStates.TryGetValue((layer, key.Name), out state)) return default;
+                    if (layer == 0) dancer.State.enabled = false;
+                }
+                float weight = key.Weight;
+                if (layer == 2)
+                {
+                    if (i + 1 < keys.Count && keys[i + 1].Interpolate)
+                        weight = Mathf.Lerp(weight, keys[i + 1].Weight, Mathf.InverseLerp(key.Start, keys[i + 1].Start, time));
+                    float self = _dancerMetrics[dancer.Slot].HeightRatio;
+                    if (key.HeightTarget >= _dancerMetrics.Count) return default;
+                    weight *= key.HeightTarget < 0 ? self : Mathf.Max(0f, _dancerMetrics[key.HeightTarget].HeightRatio - self);
+                }
+                state.wrapMode = WrapMode.ClampForever;
+                state.time = key.Loop && state.length > 0 ? Mathf.Repeat(local, state.length) : Mathf.Clamp(local, 0, state.length);
+                state.weight = Mathf.Clamp01(weight);
+                state.enabled = true;
+                if (layer == 2 && dancer.Effectors != null && (uint)key.RootEffector < dancer.Effectors.Length)
+                    return (dancer.Effectors[key.RootEffector], state.weight);
+                return default;
+            }
+            return default;
         }
 
         void SampleAllDancers(float time)
@@ -582,7 +684,22 @@ namespace CGSSViewer.App
                     d.State.weight = 1f;
                     d.State.speed = 0f;
                     d.State.time = sampleT;
+                    (Transform Effector, float Weight) fix = default;
+                    if (_cuttTimeline != null)
+                    {
+                        foreach (var extra in d.MotionStates.Values) extra.enabled = false;
+                        SampleMotion(d, _cuttTimeline.Motions[d.Slot], time, 0);
+                        SampleMotion(d, _cuttTimeline.Overwrites[d.Slot], time, 1);
+                        fix = SampleMotion(d, _cuttTimeline.HeightMotions[d.Slot], time, 2);
+                    }
                     d.Anim.Sample();
+                    if (fix.Effector)
+                    {
+                        // SelfFix stores a root displacement in centimeters on the IK effector's scale.
+                        var offset = fix.Effector.localScale;
+                        offset.x = -offset.x;
+                        d.MotionRoot.localPosition += offset * (0.01f * fix.Weight);
+                    }
                 }
             }
         }
@@ -595,44 +712,78 @@ namespace CGSSViewer.App
                 var d = _dancers[i];
                 if (d.Anchor == null) continue;
 
-                if (_cuttTimeline != null && _cuttTimeline.EvaluateFormationOffset(i, time, out var fo))
+                bool vis = true;
+                if (_cuttTimeline != null && _cuttTimeline.EvaluateFormationOffset(d.Slot, time, out var fo))
                 {
-                    bool soloMvFollower = i > 0 && Current != null && Current.CharaMotionNum <= 1;
-                    // On solo MVs where the user toggles 5-Idol Unit, unused backup tracks may
-                    // park off-stage (e.g. posY = 1000); keep forced followers on their stand spots.
-                    if (soloMvFollower && Mathf.Abs(fo.PosY) > 50f)
+                    bool parkedOffstage = Mathf.Abs(fo.PosY) > 50f;
+                    // On 3-member or solo songs (e.g. Step! where left2/right2 are parked at posY=1000, visible=0),
+                    // honor visible=0 so unused backup dancers don't photobomb close-ups.
+                    if (!fo.Visible || parkedOffstage)
                     {
+                        vis = false;
                         d.Anchor.localPosition = d.BaseStandOffset;
                         d.Anchor.localRotation = Quaternion.identity;
+                        d.Anchor.localScale = Vector3.one;
                     }
                     else
                     {
-                        d.Anchor.localPosition = d.BaseStandOffset + new Vector3(fo.PosXZ.x, fo.PosY, fo.PosXZ.y);
-                        d.Anchor.localRotation = Quaternion.Euler(0f, fo.RotY, 0f);
+                        Vector3 offPos = new Vector3(fo.PosXZ.x, fo.PosY, fo.PosXZ.y);
+                        if (fo.IsWorldSpace)
+                        {
+                            Quaternion wRot = Quaternion.Euler(0f, fo.WorldRotationY, 0f);
+                            d.Anchor.localPosition = fo.WorldSpaceOrigin + wRot * (d.BaseStandOffset + offPos);
+                            d.Anchor.localRotation = wRot * Quaternion.Euler(0f, fo.RotY, 0f) * Quaternion.Euler(fo.CharaAxisRotate);
+                        }
+                        else
+                        {
+                            d.Anchor.localPosition = d.BaseStandOffset + offPos;
+                            d.Anchor.localRotation = Quaternion.Euler(0f, fo.RotY, 0f) * Quaternion.Euler(fo.CharaAxisRotate);
+                        }
+                        if (fo.UseLateRotate) d.Anchor.localRotation *= Quaternion.Euler(fo.LateCharaRotate);
+                        d.Anchor.localScale = fo.Scale;
                     }
                 }
                 else
                 {
                     d.Anchor.localPosition = d.BaseStandOffset;
                     d.Anchor.localRotation = Quaternion.identity;
+                    d.Anchor.localScale = Vector3.one;
+                }
+
+                if (_slotVisible[d.Slot] != vis)
+                {
+                    _slotVisible[d.Slot] = vis;
+                    if (d.Body != null)
+                        foreach (var r in d.Body.GetComponentsInChildren<Renderer>(true))
+                            if (r) r.enabled = vis;
                 }
             }
         }
 
         void StopDancers()
         {
+            for (int i = 0; i < _slotVisible.Length; i++) _slotVisible[i] = true;
             for (int i = 0; i < _dancers.Count; i++)
             {
                 var d = _dancers[i];
                 if (d.Graph.IsValid())
                     d.Graph.Destroy();
                 if (d.Anim != null)
-                    d.Anim.Stop();
-                if (d.Body != null && d.Anchor != null && d.Body.transform.parent == d.Anchor)
                 {
-                    d.Body.transform.SetParent(null, false);
-                    d.Body.transform.position = Vector3.zero;
-                    d.Body.transform.rotation = Quaternion.identity;
+                    d.Anim.Stop();
+                    foreach (var state in d.MotionStates.Values) d.Anim.RemoveClip(state.name);
+                }
+                if (d.Body != null)
+                {
+                    foreach (var r in d.Body.GetComponentsInChildren<Renderer>(true))
+                        if (r) r.enabled = true;
+                    if (d.Anchor != null && d.Body.transform.parent == d.Anchor)
+                    {
+                        d.Body.transform.SetParent(null, false);
+                        d.Body.transform.position = Vector3.zero;
+                        d.Body.transform.rotation = Quaternion.identity;
+                        d.Body.transform.localScale = Vector3.one;
+                    }
                 }
             }
             _dancers.Clear();
@@ -657,7 +808,7 @@ namespace CGSSViewer.App
             Time = 0f;
         }
 
-        public bool LoadStage(Song song)
+        public bool LoadStage(Song song, IReadOnlyList<CuttTimeline.DancerMetrics> cast)
         {
             ClearStage();
             if (song == null) return false;
@@ -682,12 +833,16 @@ namespace CGSSViewer.App
             try
             {
                 byte[] cuttPlain = _host.ReadPlainUnityFs(cuttBundle);
-                _cuttTimeline = CuttTimeline.TryParse(cuttPlain);
+                _cuttTimeline = CuttTimeline.TryParse(cuttPlain, cast);
+                // Local clip references are loaded with the rig but absent from the bundle's public asset list.
+                if (_cuttTimeline != null && _cuttTimeline.EmbeddedMotions.Count > 0)
+                    foreach (var clip in Resources.FindObjectsOfTypeAll<AnimationClip>())
+                        if (clip.legacy && _cuttTimeline.EmbeddedMotions.Contains(clip.name)) _embeddedMotions[clip.name] = clip;
                 if (_cuttTimeline != null && _cuttTimeline.HasCamera)
                 {
                     Debug.Log($"[cutt] {cuttBundle}: {_cuttTimeline.PosKeys.Count} pos, " +
                               $"{_cuttTimeline.LookAtKeys.Count} look, {_cuttTimeline.FovKeys.Count} fov, " +
-                              $"{_cuttTimeline.RollKeys.Count} roll, {_cuttTimeline.CameraLayerKeys.Count} layer keys");
+                              $"{_cuttTimeline.RollKeys.Count} roll, {_cuttTimeline.CameraLayerKeys.Count} layer keys, {_cuttTimeline.MultiCameras.Count} multi cameras, {_embeddedMotions.Count}/{_cuttTimeline.EmbeddedMotions.Count} embedded motions");
                 }
             }
             catch (Exception e)
@@ -880,10 +1035,12 @@ namespace CGSSViewer.App
                 foreach (var kv in _cuttTimeline.ObjectTracks)
                 {
                     string targetName = kv.Key;
+                    string hqName = targetName + "_hq";
                     for (int i = 0; i < allTransforms.Length; i++)
                     {
                         var t = allTransforms[i];
-                        if (t != null && t.name.Equals(targetName, StringComparison.OrdinalIgnoreCase))
+                        if (t != null && (t.name.Equals(targetName, StringComparison.OrdinalIgnoreCase) ||
+                            (t.parent == stageContainer.transform && t.name.Equals(hqName, StringComparison.OrdinalIgnoreCase))))
                         {
                             _objectBindings.Add(new StageObjectBinding
                             {
@@ -909,7 +1066,10 @@ namespace CGSSViewer.App
 
                     var anim = rootT.GetComponentInChildren<Animation>(true);
                     if (anim == null) continue;
+                    if (_cuttTimeline == null || !_cuttTimeline.AnimTracks.ContainsKey(trackName)) continue;
                     anim.playAutomatically = false;
+                    anim.Stop();
+                    anim.enabled = false;
                     var clips = new List<AnimationClip>();
                     foreach (AnimationState st in anim)
                     {
@@ -1594,6 +1754,9 @@ namespace CGSSViewer.App
                 if (ob.Target == null) continue;
                 if (_cuttTimeline.EvaluateObject(ob.TrackName, timeSeconds, out var ok))
                 {
+                    if (ok.EnablePosition) ob.Target.localPosition = ok.Position;
+                    if (ok.EnableRotate) ob.Target.localRotation = Quaternion.Euler(ok.Rotate);
+                    if (ok.EnableScale) ob.Target.localScale = ok.Scale;
                     if (ob.Renderers != null)
                     {
                         for (int r = 0; r < ob.Renderers.Length; r++)
@@ -1611,23 +1774,10 @@ namespace CGSSViewer.App
                     int clipIdx = Mathf.Clamp(ak.AnimationId, 0, ab.Clips.Count - 1);
                     var clip = ab.Clips[clipIdx];
                     if (clip == null) continue;
-                    var st = ab.Anim[clip.name];
-                    if (st == null)
-                    {
-                        ab.Anim.AddClip(clip, clip.name);
-                        st = ab.Anim[clip.name];
-                    }
-                    if (st != null)
-                    {
-                        float len = Mathf.Max(0.01f, clip.length);
-                        bool loop = ak.WrapMode == 2 || ak.WrapMode == 4 || ak.WrapMode == 0;
-                        st.enabled = true;
-                        st.weight = 1f;
-                        st.speed = 0f;
-                        st.time = loop ? Mathf.Repeat(animT, len) : Mathf.Clamp(animT, 0f, len);
-                        ab.Anim.Sample();
-                        st.enabled = false;
-                    }
+                    float len = Mathf.Max(0.01f, clip.length);
+                    float sample = ak.WrapMode == (int)WrapMode.PingPong ? Mathf.PingPong(animT, len) :
+                        ak.WrapMode == (int)WrapMode.Loop || ak.WrapMode == 0 ? Mathf.Repeat(animT, len) : Mathf.Clamp(animT, 0f, len);
+                    clip.SampleAnimation(ab.Anim.gameObject, sample);
                 }
             }
 
@@ -1888,15 +2038,23 @@ namespace CGSSViewer.App
 
         public bool CameraPose(out Vector3 position, out Quaternion rotation)
         {
-            return CameraPose(out position, out rotation, out _);
+            return CameraPose(out position, out rotation, out _, out _, out _);
         }
 
         public bool CameraPose(out Vector3 position, out Quaternion rotation, out float fov)
         {
+            return CameraPose(out position, out rotation, out fov, out _, out _);
+        }
+
+        public bool CameraPose(out Vector3 position, out Quaternion rotation, out float fov,
+                               out float nearClip, out float farClip)
+        {
             fov = 26f;
+            nearClip = 0.03f;
+            farClip = 250f;
             if (_cuttTimeline != null && _cuttTimeline.HasCamera &&
                 _cuttTimeline.Evaluate(Time, _dancerRoots, _dancerMetrics, _stage != null ? _stage.transform : null,
-                                       out position, out rotation, out fov))
+                                       out position, out rotation, out fov, out nearClip, out farClip))
             {
                 return true;
             }
@@ -2005,6 +2163,8 @@ namespace CGSSViewer.App
             _cameraPos = null;
             _cameraLook = null;
             _cameraRoot = null;
+            _embeddedMotions.Clear();
+            _cameraMasks.Clear();
             _cuttTimeline = null;
         }
 
@@ -2042,6 +2202,22 @@ namespace CGSSViewer.App
                 at = at.GetComponentsInChildren<Transform>(true).FirstOrDefault(t => t.name == name);
             }
             return at;
+        }
+
+        readonly Dictionary<string, MeshFilter[]> _cameraMasks = new();
+
+        public MeshFilter[] CameraMask(string name)
+        {
+            if (_cameraMasks.TryGetValue(name, out var filters)) return filters;
+            var bundle = TryLoad("3d_multicameramask_" + name + CgssBundles.Unity3dExt);
+            var prefab = bundle?.LoadAllAssets<GameObject>().FirstOrDefault();
+            filters = prefab ? prefab.GetComponentsInChildren<MeshFilter>(true) : null;
+            if (filters == null || filters.Length == 0 || filters.Any(f => !f.sharedMesh))
+            {
+                Debug.LogWarning($"[cutt] Missing camera mask: {name}");
+                filters = null;
+            }
+            return _cameraMasks[name] = filters;
         }
 
         AssetBundle TryLoad(string name)

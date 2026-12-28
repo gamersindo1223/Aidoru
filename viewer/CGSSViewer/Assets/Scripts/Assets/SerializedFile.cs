@@ -23,6 +23,7 @@ namespace CGSSViewer.Assets
             public int Offset;      // absolute, inside this serialized file
             public int Size;
             public int TypeId;
+            public int SizeOffset;
         }
 
         public struct TypeNode
@@ -166,7 +167,7 @@ namespace CGSSViewer.Assets
                     int blobEnd = stringsStart + stringSize;
                     if (blobEnd < 0 || blobEnd > d.Length) return null;
 
-                    if (classId == ClassTexture2D || classId == 21 || classId == 43 || classId == 48 || classId == 114)
+                    if (classId == 1 || classId == ClassTexture2D || classId == 21 || classId == 43 || classId == 48 || classId == 114)
                         nodes = ParseTypeTreeBlob(d, nodesStart, nodeCount, stride, stringsStart, stringSize);
 
                     p = blobEnd;
@@ -201,10 +202,57 @@ namespace CGSSViewer.Assets
                     PathId = pathId,
                     Offset = (int)absolute,
                     Size = (int)size,
+                    SizeOffset = p - 8,
                     TypeId = typeId,
                 });
             }
             return file;
+        }
+
+        // Unity 2022 player files: GameObject.m_Component and AssetBundle.m_PreloadTable
+        // contain local PPtr entries (file ID + 64-bit path ID). Strip foreign MonoBehaviours
+        // so passive character prefabs (e.g. Project SEKAI) load without foreign scripts.
+        public void RemoveScriptReferences(byte[] data)
+        {
+            if (Version != 22 || data[16] != 0 || !TypeTreeEnabled)
+                throw new System.IO.InvalidDataException("Expected a little-endian Unity 2022 model.");
+            var scripts = new HashSet<long>();
+            foreach (var obj in Objects)
+                if (ClassIdOf(obj.TypeId) == 114) scripts.Add(obj.PathId);
+            if (scripts.Count == 0) return;
+            foreach (var obj in Objects)
+            {
+                int type = ClassIdOf(obj.TypeId);
+                if (type != 1 && type != 142) continue;
+                int pos = obj.Offset, end = pos + obj.Size;
+                if (obj.Size < 8 || pos < DataOffset || obj.SizeOffset + 4 > DataOffset)
+                    throw new System.IO.InvalidDataException("Invalid model object bounds.");
+                if (type == 142)
+                {
+                    int length = ReadI32(data, ref pos);
+                    if (length < 0 || length > end - pos - 7) throw new System.IO.InvalidDataException("Invalid bundle name.");
+                    pos = (pos + length + 3) & ~3;
+                }
+                int count = ReadI32(data, ref pos);
+                if (count < 0 || count > (end - pos) / 12) throw new System.IO.InvalidDataException("Invalid component list.");
+                int write = pos;
+                for (int i = 0; i < count; i++)
+                {
+                    int entry = pos + i * 12;
+                    if (BitConverter.ToInt32(data, entry) == 0 && scripts.Contains(BitConverter.ToInt64(data, entry + 4)))
+                    {
+                        if (type == 142) Array.Clear(data, entry, 12); // Keep container preload indices stable.
+                        continue;
+                    }
+                    if (type == 1 && write != entry) Buffer.BlockCopy(data, entry, data, write, 12);
+                    write += 12;
+                }
+                int tail = pos + count * 12;
+                if (type != 1 || write == tail) continue;
+                Buffer.BlockCopy(data, tail, data, write, end - tail);
+                BitConverter.GetBytes((write - pos) / 12).CopyTo(data, pos - 4);
+                BitConverter.GetBytes(obj.Size - (tail - write)).CopyTo(data, obj.SizeOffset);
+            }
         }
 
         static TypeNode[] ParseTypeTreeBlob(byte[] d, int nodesStart, int count, int stride,

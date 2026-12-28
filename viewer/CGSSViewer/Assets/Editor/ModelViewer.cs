@@ -143,7 +143,7 @@ namespace CGSSViewer.EditorTools
             string needle = _search.Trim();
             foreach (var name in _index.Names)
             {
-                if (!name.StartsWith(CharacterPrefix, StringComparison.Ordinal)) continue;
+                if (!name.StartsWith(CharacterPrefix, StringComparison.Ordinal) || App.ModelVariant.IsChibi(name)) continue;
                 if (name.Contains("_flare") || name.Contains("_hq")) continue;
                 if (needle.Length > 0 && name.IndexOf(needle, StringComparison.OrdinalIgnoreCase) < 0) continue;
                 if (!_index.TryGet(name, out var info) || !info.Present) continue;
@@ -233,7 +233,7 @@ namespace CGSSViewer.EditorTools
             string best = null;
             foreach (var name in _index.Names)
             {
-                if (!name.StartsWith(stem, StringComparison.Ordinal)) continue;
+                if (!name.StartsWith(stem, StringComparison.Ordinal) || App.ModelVariant.IsChibi(name)) continue;
                 if (name.Contains("_flare") || name.Contains("_hq")) continue;
                 if (!_index.TryGet(name, out var info) || !info.Present) continue;
                 if (best == null || string.CompareOrdinal(name, best) < 0) best = name;

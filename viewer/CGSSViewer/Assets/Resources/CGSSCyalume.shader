@@ -54,24 +54,19 @@ Shader "CGSS/Cyalume"
 
             fixed4 frag(v2f i) : SV_Target
             {
-                // Discard any audience penlight row situated between the camera and the stage center (0,y,0)
-                // or within CyalumeController3D._AudienceZposMargin (5m) of the camera lens so penlights
-                // never float in front of the idols during wide shots while lighting up the full stadium
-                // bowl whenever looking out toward the stands.
-                float2 toCam = _WorldSpaceCameraPos.xz - i.worldPos.xz;
-                float2 toStage = -i.worldPos.xz;
-                if (dot(toCam, toStage) < 0.0)
+                // Match Cygames CyalumeDefault_hq: render from BOTH stage-to-crowd and crowd-to-stage POVs
+                // (Cull Off on the -Z-facing bowl quads), fading out smoothly right at the camera lens
+                // (1.5..4.0m) so penlights never clip through the lens.
+                float camDist = length(_WorldSpaceCameraPos - i.worldPos);
+                if (camDist < 1.5)
                     discard;
-
-                float camDistSq = dot(_WorldSpaceCameraPos - i.worldPos, _WorldSpaceCameraPos - i.worldPos);
-                if (camDistSq < 20.25) // 4.5m margin
-                    discard;
+                half nearFade = saturate((camDist - 1.5) * 0.4);
 
                 half3 tex = tex2D(_MainTex, i.uv).rgb;
                 if (dot(tex, tex) < 0.000004)
                     discard;
 
-                half3 rgb = tex * i.vcolor.rgb * _Color.rgb;
+                half3 rgb = tex * i.vcolor.rgb * _Color.rgb * nearFade;
                 half4 outCol = half4(rgb, 0.1);
                 UNITY_APPLY_FOG_COLOR(i.fogCoord, outCol, fixed4(0, 0, 0, 0));
                 return outCol;

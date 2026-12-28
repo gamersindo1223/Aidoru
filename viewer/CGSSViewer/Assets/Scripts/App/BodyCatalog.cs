@@ -25,6 +25,7 @@ namespace CGSSViewer.App
             public int chara_id;
             public string name;
             public int height;
+            public int hand;
             public int model_height_id;
             public int model_weight_id;
             public int model_bust_id;
@@ -58,6 +59,7 @@ namespace CGSSViewer.App
         public struct CharaModelSpec
         {
             public int HeightCm;
+            public bool LeftHanded;
             public int Height;
             public int Weight;
             public int Bust;
@@ -288,7 +290,7 @@ namespace CGSSViewer.App
             a = b = c = 0;
             hq = false;
             hasParams = false;
-            if (string.IsNullOrEmpty(bundleName) || !bundleName.StartsWith(prefix, StringComparison.Ordinal))
+            if (string.IsNullOrEmpty(bundleName) || !bundleName.StartsWith(prefix, StringComparison.Ordinal) || ModelVariant.IsChibi(bundleName))
                 return null;
 
             string stem = bundleName.EndsWith(CgssBundles.Unity3dExt, StringComparison.Ordinal)
@@ -330,6 +332,7 @@ namespace CGSSViewer.App
                     _specs[key] = new CharaModelSpec
                     {
                         HeightCm = r.height > 80 && r.height < 250 ? r.height : 158,
+                        LeftHanded = r.hand == 3002,
                         Height = r.model_height_id,
                         Weight = r.model_weight_id,
                         Bust = r.model_bust_id,

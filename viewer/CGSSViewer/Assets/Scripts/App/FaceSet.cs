@@ -23,6 +23,9 @@ namespace CGSSViewer.App
         readonly Dictionary<string, AnimationClip> _clips = new Dictionary<string, AnimationClip>(StringComparer.Ordinal);
 
         readonly Animator _animator;
+        readonly Transform _leftEye, _rightEye;
+        readonly Vector3 _leftRest, _rightRest;
+        readonly Vector3 _eyeRightLocal = Vector3.right, _eyeUpLocal = Vector3.up, _eyeFwdLocal = Vector3.forward;
 
         sealed class Part
         {
@@ -42,6 +45,35 @@ namespace CGSSViewer.App
         FaceSet(Animator animator, IEnumerable<AnimationClip> clips)
         {
             _animator = animator;
+            var bones = animator.GetComponentsInChildren<Transform>(true);
+            _leftEye = Array.Find(bones, b => b.name == "Eye_L");
+            _rightEye = Array.Find(bones, b => b.name == "Eye_R");
+            if (_leftEye && _rightEye)
+            {
+                _leftRest = _leftEye.localPosition;
+                _rightRest = _rightEye.localPosition;
+                var head = _leftEye.parent;
+                Vector3 span = _rightRest - _leftRest;
+                if (head && span.sqrMagnitude > 1e-8f)
+                {
+                    _eyeRightLocal = span.normalized;
+                    var eyeUp = Array.Find(bones, b => b.name == "Eye_up_01_L" && b.parent == head);
+                    var eyeBot = Array.Find(bones, b => b.name == "Eye_bottom_L" && b.parent == head);
+                    Vector3 rawUp = (eyeUp && eyeBot)
+                        ? (eyeUp.localPosition - eyeBot.localPosition)
+                        : head.InverseTransformDirection(Vector3.up);
+                    rawUp -= Vector3.Dot(rawUp, _eyeRightLocal) * _eyeRightLocal;
+                    _eyeUpLocal = rawUp.sqrMagnitude > 1e-8f ? rawUp.normalized : Vector3.up;
+                    Vector3 fwd = Vector3.Cross(_eyeRightLocal, _eyeUpLocal);
+                    if (fwd.sqrMagnitude > 1e-8f)
+                    {
+                        fwd.Normalize();
+                        Vector3 mid = (_leftRest + _rightRest) * 0.5f;
+                        if (Vector3.Dot(fwd, mid) < 0f) fwd = -fwd;
+                        _eyeFwdLocal = fwd;
+                    }
+                }
+            }
             foreach (var clip in clips)
             {
                 string key = ShortName(clip.name);
@@ -122,15 +154,12 @@ namespace CGSSViewer.App
         /// that part at rest. Returns false when a clip is missing.
         /// </summary>
         public bool Apply(string leftEye, string rightEye, string mouth)
-            => Apply(leftEye, rightEye, mouth, 0f, 0f, 0f);
+            => Apply(leftEye, rightEye, mouth, 0f, 0f, null, 1f);
 
-        /// <summary>
-        /// Poses the face, crossfading each changed part over its duration
-        /// (seconds, measured on the caller's clock <paramref name="now"/>).
-        /// </summary>
-        public bool Apply(string leftEye, string rightEye, string mouth, float now, float eyeFade, float mouthFade)
+        public bool Apply(string leftEye, string rightEye, string mouth, float now, float eyeFade,
+                          string fromMouth, float mouthBlend)
         {
-            foreach (string key in new[] { leftEye, rightEye, mouth })
+            foreach (string key in new[] { leftEye, rightEye, mouth, fromMouth })
             {
                 if (!string.IsNullOrEmpty(key) && !_clips.ContainsKey(key))
                 {
@@ -140,21 +169,41 @@ namespace CGSSViewer.App
             }
 
             EnsureGraph();
-            // Discontinuous timeline jumps (initial pose, scrubbing, --seek) must snap
-            // directly to the target expression rather than stalling at fade alpha = 0.
-            bool snap = float.IsNaN(_lastNow) || now < _lastNow - 0.001f || (now - _lastNow) > 0.25f;
-            _lastNow = now;
-            if (snap)
+            if (_leftEye && _rightEye)
             {
-                eyeFade = 0f;
-                mouthFade = 0f;
+                _leftEye.localPosition = _leftRest;
+                _rightEye.localPosition = _rightRest;
             }
-            SetPart(_parts[0], mouth, now, mouthFade);
+            if (float.IsNaN(_lastNow) || now < _lastNow || now - _lastNow > 0.25f) eyeFade = 0f;
+            _lastNow = now;
+
+            // A seek can land mid-syllable without ever playing the previous clip.
+            var lips = _parts[0];
+            if (mouthBlend < 1f && fromMouth != mouth && !string.IsNullOrEmpty(fromMouth))
+            {
+                if (lips.Key != mouth || !lips.Prev.IsValid() || lips.Prev.GetAnimationClip() != _clips[fromMouth])
+                {
+                    SetPart(lips, fromMouth, now, 0f);
+                    SetPart(lips, mouth, now, 1f);
+                }
+            }
+            else SetPart(lips, mouth, now, 0f);
             SetPart(_parts[1], rightEye, now, eyeFade);
             SetPart(_parts[2], leftEye, now, eyeFade);
-            UpdateWeights(now);
+            UpdateWeights(now, fromMouth == mouth || string.IsNullOrEmpty(fromMouth) ? 1f : mouthBlend);
             _graph.Evaluate(0f);
             return true;
+        }
+
+        public void ResetFades() => _lastNow = float.NaN;
+
+        public void ApplyGaze(CuttTimeline timeline, int slot, float time, IReadOnlyList<Transform> dancers, Vector3 camera)
+        {
+            if (!_leftEye || !_rightEye || _leftEye.parent != _rightEye.parent) return;
+            Vector3 offset = timeline.EvaluateGaze(slot, time, dancers, camera, _leftEye.parent,
+                (_leftRest + _rightRest) * 0.5f, _eyeRightLocal, _eyeUpLocal, _eyeFwdLocal);
+            _leftEye.localPosition = _leftRest + offset;
+            _rightEye.localPosition = _rightRest + offset;
         }
 
         void EnsureGraph()
@@ -191,7 +240,11 @@ namespace CGSSViewer.App
 
         void SetPart(Part p, string key, float now, float fade)
         {
-            if (p.Set && string.Equals(p.Key, key, StringComparison.Ordinal)) return;
+            if (p.Set && string.Equals(p.Key, key, StringComparison.Ordinal))
+            {
+                if (fade <= 0f) p.Duration = 0f;
+                return;
+            }
 
             if (p.Prev.IsValid())
             {
@@ -228,12 +281,13 @@ namespace CGSSViewer.App
             p.Duration = Mathf.Max(0f, fade);
         }
 
-        void UpdateWeights(float now)
+        void UpdateWeights(float now, float mouthBlend)
         {
             foreach (var p in _parts)
             {
                 float w = 1f;
-                if (p.Duration > 0f && now >= p.Start)
+                if (p == _parts[0]) w = mouthBlend;
+                else if (p.Duration > 0f && now >= p.Start)
                     w = Mathf.Clamp01((now - p.Start) / p.Duration);
                 p.Mixer.SetInputWeight(0, p.Prev.IsValid() ? 1f - w : 0f);
                 p.Mixer.SetInputWeight(1, p.Cur.IsValid() ? w : 0f);

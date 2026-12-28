@@ -1,11 +1,12 @@
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace CGSSViewer.App
 {
     /// <summary>
     /// Camera post-processing pass for CGSS 3D Live MVs, implementing
     /// <c>PostEffectLive3D</c> depth-of-field (<c>PostDofBloom_Rich</c> +
-    /// CoC-weighted separable blur), <c>FastBloom</c>, and dual <c>Cutt</c>
+    /// CoC-weighted separable blur), <c>FastBloom</c>, and four <c>Cutt</c>
     /// <c>PostFilm</c> screen-space overlays (<c>PostBlit_Rich</c>).
     /// </summary>
     [RequireComponent(typeof(Camera))]
@@ -28,8 +29,68 @@ namespace CGSSViewer.App
 
         public CuttTimeline.PostFilmKey Film1;
         public CuttTimeline.PostFilmKey Film2;
+        public CuttTimeline.PostFilmKey Film3;
+        public CuttTimeline.PostFilmKey Film4;
+        public Color ScreenFade;
 
-        Camera _cam;
+        LiveEffects _movies;
+        float _time;
+
+        public void SetMovieSource(LiveEffects movies, float time)
+        {
+            _movies = movies;
+            _time = time;
+        }
+
+        Camera _cam, _crossCamera;
+        RenderTexture _crossTexture;
+        float _crossAlpha;
+
+        LiveStage _multiStage;
+        Camera _multiCamera;
+        CommandBuffer _mask;
+
+        public void UpdateCameras(LiveStage stage, float time)
+        {
+            _multiStage = time >= 0f && stage.Timeline.MultiCameras.Count > 0 ? stage : null;
+            _crossAlpha = stage.Timeline.CrossFade(time, out var track);
+            if (_crossAlpha <= 0f || !track.Evaluate(time, stage.DancerRoots, stage.DancerMetrics,
+                    stage.StageRoot ? stage.StageRoot.transform : null, out var position, out var rotation,
+                    out float fov, out float near, out float far))
+            {
+                ReleaseCrossFade();
+                return;
+            }
+            if (!_crossCamera)
+            {
+                var go = new GameObject("Cutt Crossfade") { hideFlags = HideFlags.HideAndDontSave };
+                _crossCamera = go.AddComponent<Camera>();
+                _crossCamera.enabled = false;
+            }
+            int w = Mathf.Max(1, _cam.pixelWidth), h = Mathf.Max(1, _cam.pixelHeight);
+            if (!_crossTexture || _crossTexture.width != w || _crossTexture.height != h)
+            {
+                if (_crossTexture) Destroy(_crossTexture);
+                _crossTexture = new RenderTexture(w, h, 24) { hideFlags = HideFlags.HideAndDontSave };
+            }
+            _crossCamera.CopyFrom(_cam);
+            _crossCamera.enabled = false;
+            _crossCamera.transform.SetPositionAndRotation(position, rotation);
+            _crossCamera.targetTexture = _crossTexture;
+            _crossCamera.fieldOfView = Mathf.Clamp(fov * Mathf.Max(1f, 16f * h / (9f * w)), 0.1f, 179f);
+            _crossCamera.nearClipPlane = near;
+            _crossCamera.farClipPlane = Mathf.Max(near + 0.01f, far);
+            _crossCamera.depthTextureMode = DepthTextureMode.None;
+            _crossCamera.Render();
+        }
+
+        void ReleaseCrossFade()
+        {
+            _crossAlpha = 0f;
+            if (_crossCamera) _crossCamera.targetTexture = null;
+            if (_crossTexture) Destroy(_crossTexture);
+            _crossTexture = null;
+        }
         Shader _shader;
         Material _mat;
 
@@ -62,6 +123,12 @@ namespace CGSSViewer.App
             DofFocusWorldPos = Vector3.zero;
             Film1 = default;
             Film2 = default;
+            Film3 = default;
+            Film4 = default;
+            ScreenFade = Color.clear;
+            _movies = null;
+            _multiStage = null;
+            ReleaseCrossFade();
             SyncDepthTextureMode();
         }
 
@@ -69,7 +136,8 @@ namespace CGSSViewer.App
         {
             if (_cam == null) _cam = GetComponent<Camera>();
             if (_cam == null) return;
-            bool needDepth = Active && DofEnabled && DofBlurSpread > 0.01f;
+            bool needDepth = Active && ((DofEnabled && DofBlurSpread > 0.01f) ||
+                Film1.UseDepth || Film2.UseDepth || Film3.UseDepth || Film4.UseDepth);
             if (needDepth)
                 _cam.depthTextureMode |= DepthTextureMode.Depth;
             else
@@ -83,6 +151,14 @@ namespace CGSSViewer.App
 
         void OnDestroy()
         {
+            ReleaseCrossFade();
+            if (_crossCamera) Destroy(_crossCamera.gameObject);
+            if (_multiCamera)
+            {
+                _multiCamera.RemoveAllCommandBuffers();
+                Destroy(_multiCamera.gameObject);
+            }
+            _mask?.Release();
             if (_mat != null)
             {
                 Destroy(_mat);
@@ -99,12 +175,94 @@ namespace CGSSViewer.App
             }
 
             EnsureMaterial();
-            bool hasDof = DofEnabled && DofBlurSpread > 0.01f;
-            bool hasBloom = BloomIntensity > 0.001f && (BloomWeight > 0.0005f || hasDof);
-            bool hasFilm1 = IsFilmActive(Film1);
-            bool hasFilm2 = IsFilmActive(Film2);
+            RenderTexture composite = null;
+            try
+            {
+                if (_mat && _multiStage?.Timeline != null) RenderMultiCameras(src, ref composite);
+                ApplyEffects(composite ? composite : src, dst, composite != null);
+            }
+            finally
+            {
+                if (composite) RenderTexture.ReleaseTemporary(composite);
+            }
+        }
 
-            if (_mat == null || (!hasBloom && !hasDof && !hasFilm1 && !hasFilm2))
+        void RenderMultiCameras(RenderTexture src, ref RenderTexture composite)
+        {
+            var stage = _multiStage;
+            foreach (var track in stage.Timeline.MultiCameras)
+            {
+                if (!track.TryCameraMask(_time, out var mask) || Mathf.Abs(mask.Projection.x * mask.Projection.y * mask.Projection.z) < 1e-6f) continue;
+                var filters = stage.CameraMask(mask.Name);
+                if (filters == null || !track.Evaluate(_time, stage.DancerRoots, stage.DancerMetrics,
+                    stage.StageRoot ? stage.StageRoot.transform : null, out var pos, out var rot,
+                    out float fov, out float near, out float far)) continue;
+
+                if (!_multiCamera)
+                {
+                    var go = new GameObject("Cutt MultiCamera") { hideFlags = HideFlags.HideAndDontSave };
+                    _multiCamera = go.AddComponent<Camera>();
+                    _multiCamera.enabled = false;
+                    _mask = new CommandBuffer { name = "Cutt camera mask" };
+                    _multiCamera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, _mask);
+                }
+                if (!composite)
+                {
+                    composite = RenderTexture.GetTemporary(src.width, src.height, 24, src.format);
+                    Graphics.Blit(src, composite);
+                }
+                var camera = _multiCamera;
+                camera.CopyFrom(_cam);
+                camera.enabled = false;
+                camera.renderingPath = RenderingPath.Forward;
+                camera.depthTextureMode = DepthTextureMode.None;
+                camera.clearFlags = CameraClearFlags.Depth;
+                camera.targetTexture = composite;
+                camera.transform.SetPositionAndRotation(pos, rot);
+                camera.fieldOfView = Mathf.Clamp(fov * Mathf.Max(1f, 16f * src.height / (9f * src.width)), 0.1f, 179f);
+                camera.nearClipPlane = near;
+                camera.farClipPlane = Mathf.Max(near + 0.01f, far);
+                camera.ResetProjectionMatrix();
+                camera.projectionMatrix *= Matrix4x4.Scale(mask.Projection);
+
+                // Depth-only geometry preserves the preceding shot behind each mask.
+                var forward = rot * Vector3.forward;
+                var matrix = Matrix4x4.TRS(pos + rot * mask.Position + forward * (near + 0.01f),
+                    Quaternion.LookRotation(forward) * mask.Rotation, mask.Scale);
+                bool invert = GL.invertCulling;
+                try
+                {
+                    foreach (var filter in filters)
+                    {
+                        var child = filter.transform;
+                        var local = child.root.worldToLocalMatrix * child.localToWorldMatrix;
+                        for (int i = 0; i < filter.sharedMesh.subMeshCount; i++)
+                            _mask.DrawMesh(filter.sharedMesh, matrix * local, _mat, i, 5);
+                    }
+                    GL.invertCulling = invert ^ (mask.Projection.x * mask.Projection.y < 0f);
+                    camera.Render();
+                }
+                finally
+                {
+                    GL.invertCulling = invert;
+                    _mask.Clear();
+                    camera.targetTexture = null;
+                }
+            }
+        }
+
+        void ApplyEffects(RenderTexture src, RenderTexture dst, bool multiCamera)
+        {
+            // ponytail: split shots need per-view depth; the main depth silhouettes do not match.
+            bool hasDof = !multiCamera && DofEnabled && DofBlurSpread > 0.01f;
+            bool hasBloom = BloomIntensity > 0.001f && (BloomWeight > 0.0005f || hasDof);
+            float aspect = (float)src.width / src.height;
+            // Evaluate all four, including inactive layers, to clear stale material state.
+            bool hasFilm = _mat != null && (SetFilmUniforms("_Film1", Film1, aspect) |
+                SetFilmUniforms("_Film2", Film2, aspect) | SetFilmUniforms("_Film3", Film3, aspect) |
+                SetFilmUniforms("_Film4", Film4, aspect));
+
+            if (_mat == null || (!hasBloom && !hasDof && !hasFilm && ScreenFade.a <= 0f && _crossAlpha <= 0f))
             {
                 Graphics.Blit(src, dst);
                 return;
@@ -212,8 +370,9 @@ namespace CGSSViewer.App
                 _mat.SetTexture("_DofTex", Texture2D.blackTexture);
             }
 
-            SetFilmUniforms("_Film1", Film1);
-            SetFilmUniforms("_Film2", Film2);
+            _mat.SetTexture("_CrossTex", _crossTexture);
+            _mat.SetFloat("_CrossAlpha", _crossAlpha);
+            _mat.SetColor("_ScreenFade", ScreenFade);
 
             Graphics.Blit(src, dst, _mat, 4);
 
@@ -230,19 +389,43 @@ namespace CGSSViewer.App
             return k.FilmPower > 0.0005f;
         }
 
-        void SetFilmUniforms(string prefix, CuttTimeline.PostFilmKey k)
+        bool SetFilmUniforms(string prefix, CuttTimeline.PostFilmKey k, float aspect)
         {
+            bool active = IsFilmActive(k);
+            if (active && k.LayerMode != 0)
+            {
+                // A missing or unsupported movie must never fall through to a full-screen color.
+                if (k.LayerMode == 1 && k.FilmMode <= 3 && k.ColorBlend >= 0 && k.ColorBlend <= 3 &&
+                    _movies != null && _movies.TryFilmFrame(k, _time, aspect, out var sheet, out var mask, out var st))
+                {
+                    _mat.SetTexture(prefix + "Movie", sheet);
+                    _mat.SetTexture(prefix + "Mask", mask);
+                    _mat.SetVector(prefix + "MovieST", st);
+                }
+                else active = false;
+            }
+            if (!active)
+            {
+                _mat.SetVector(prefix + "Params", Vector4.zero);
+                _mat.SetVector(prefix + "Control", Vector4.zero);
+                return false;
+            }
+
+            var circle = k.IsScreenCircle ? new Vector2(k.ScreenCircleDir.x, k.ScreenCircleDir.y / aspect) : Vector2.one;
+            _mat.SetVector(prefix + "Control", new Vector4(circle.x, circle.y,
+                k.LayerMode == 1 ? k.ColorBlend + 1 : 0, k.UseDepth ? Mathf.Max(0f, k.DepthRange * 0.01f) : 0f));
             _mat.SetVector(prefix + "Params", new Vector4(
                 k.FilmMode,
                 k.ColorType,
                 Mathf.Max(0f, k.FilmPower),
                 k.InverseVignette ? 1f : 0f));
-            _mat.SetVector(prefix + "Offset", new Vector4(k.FilmOffset.x, k.FilmOffset.y, 0f, 0f));
+            _mat.SetVector(prefix + "Offset", new Vector4(k.FilmOffset.x, k.FilmOffset.y, k.ColorBlendFactor, 0f));
             _mat.SetVector(prefix + "Option", k.FilmOption);
             _mat.SetColor(prefix + "Color0", k.Color0);
             _mat.SetColor(prefix + "Color1", k.Color1);
             _mat.SetColor(prefix + "Color2", k.Color2);
             _mat.SetColor(prefix + "Color3", k.Color3);
+            return true;
         }
     }
 }

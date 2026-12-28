@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using CGSSViewer.Assets;
 using CGSSViewer.Generated;
 using UnityEngine;
@@ -12,20 +13,10 @@ namespace CGSSViewer.App
     /// <summary>
     /// Main CGSS desktop viewer &amp; 3D Live MV theater.
     /// </summary>
-    public sealed class ViewerApp : MonoBehaviour
+    public sealed partial class ViewerApp : MonoBehaviour
     {
         static readonly string[] SlotShortLabels = { "C", "L1", "R1", "L2", "R2" };
-        static readonly string[] LiveSingMouths =
-        {
-            "face00_mouth_smile",
-            "face00_mouth_a",
-            "face00_mouth_i",
-            "face00_mouth_u",
-            "face00_mouth_e",
-            "face00_mouth_o",
-            "face00_mouth_laugh",
-            "face00_mouth_close",
-        };
+        readonly CuttTimeline.FacialState[] _liveFaces = new CuttTimeline.FacialState[5];
 
         BundleIndex _index;
         BundleHost _host;
@@ -174,9 +165,17 @@ namespace CGSSViewer.App
         Vector2 _idolScroll;
         Vector2 _rightScroll;
 
+        bool _bootReady;
+        string _bootStatus = "Starting CGSSViewer...";
+        float _bootProgress;
+        readonly HashSet<int> _audioAvailable = new HashSet<int>();
+
         void Start()
         {
             Application.runInBackground = true;
+            UmaModels.CaptureMainThreadPaths();
+            ExternalModelCatalog.CaptureMainThreadPaths();
+
             _cam = Camera.main;
             if (_cam == null)
             {
@@ -196,44 +195,119 @@ namespace CGSSViewer.App
             _audio = new AudioPlayer(gameObject);
 
             ParseArgs();
+            _bootReady = false;
+            _bootStatus = "Loading asset index...";
+            _bootProgress = 0.08f;
+            StartCoroutine(BootRoutine());
+        }
 
-            try
-            {
-                _index = BundleIndex.Load(ViewerPaths.Index, ViewerPaths.Cache);
-                _host = new BundleHost(_index);
-            }
-            catch (Exception e)
-            {
-                _status = "assets: " + e.Message;
-                Debug.LogException(e);
-                return;
-            }
+        IEnumerator BootRoutine()
+        {
+            // Paint Frame 1 immediately so Windows never marks the window "(Not Responding)".
+            yield return null;
 
+            string indexPath = ViewerPaths.Index;
+            string cachePath = ViewerPaths.Cache;
             string master = Path.Combine(ViewerPaths.Data, "master");
-            _bodyCatalog = new BodyCatalog(_index, master);
+
+            BundleIndex loadedIndex = null;
+            BodyCatalog loadedBody = null;
+            Exception bootErr = null;
+            var indexTask = Task.Run(() =>
+            {
+                try
+                {
+                    loadedIndex = BundleIndex.Load(indexPath, cachePath);
+                    loadedBody = new BodyCatalog(loadedIndex, master);
+                }
+                catch (Exception e) { bootErr = e; }
+            });
+            while (!indexTask.IsCompleted) yield return null;
+
+            if (bootErr != null || loadedIndex == null)
+            {
+                _status = "assets: " + (bootErr?.Message ?? "index load failed");
+                if (bootErr != null) Debug.LogException(bootErr);
+                _bootReady = true;
+                yield break;
+            }
+
+            _index = loadedIndex;
+            _bodyCatalog = loadedBody;
+            _host = new BundleHost(_index);
+
+            _bootStatus = "Building idol catalog...";
+            _bootProgress = 0.28f;
+            yield return null;
 
             BuildCatalog();
             Debug.Log($"[viewer] {_idols.Count} idols, {_headsById.Values.Sum(l => l.Count)} costumes, " +
-                      $"{_bodyCatalog.MeshDressCount} body dresses from {ViewerPaths.Index}");
+                      $"{_bodyCatalog.MeshDressCount} body dresses from {indexPath}");
+
+            _bootStatus = "Loading song catalog...";
+            _bootProgress = 0.44f;
+            yield return null;
 
             _live = new LiveStage(_index, _host);
+            _live.Seeked += () =>
+            {
+                if (_cliRecordingActive) return;
+                foreach (var guest in _guests) guest?.ResetSprings();
+                _builder?.Face?.ResetFades();
+                foreach (var builder in _unitBuilders) builder?.Face?.ResetFades();
+            };
             if (_live.LoadCatalog())
                 Debug.Log($"[live] {_live.Songs.Count} songs from 3d_live");
             else
                 Debug.Log($"[live] song table: {_live.Error}");
 
+            _bootStatus = "Loading idol & song names...";
+            _bootProgress = 0.60f;
+            yield return null;
+
+            var idolsSnapshot = _idols.ToArray();
+            var musicIdsSnapshot = _live.Songs.Select(s => s.MusicId).Distinct().ToArray();
+            MasterLabels loadedLabels = null;
+            var audioIds = new List<int>();
             var labelClock = System.Diagnostics.Stopwatch.StartNew();
-            _labels = MasterLabels.Load(
-                Path.Combine(master, "labels.bin"),
-                Path.Combine(master, "labels.json"),
-                _idols, _live.Songs.Select(s => s.MusicId));
+            var labelsTask = Task.Run(() =>
+            {
+                loadedLabels = MasterLabels.Load(
+                    Path.Combine(master, "labels.bin"),
+                    Path.Combine(master, "labels.json"),
+                    idolsSnapshot, musicIdsSnapshot);
+                for (int i = 0; i < musicIdsSnapshot.Length; i++)
+                {
+                    int mid = musicIdsSnapshot[i];
+                    if (File.Exists(AudioPlayer.PathFor(mid))) audioIds.Add(mid);
+                }
+            });
+            while (!labelsTask.IsCompleted) yield return null;
+
+            _labels = loadedLabels;
+            _audioAvailable.Clear();
+            foreach (int mid in audioIds) _audioAvailable.Add(mid);
             Debug.Log($"[labels] ready in {labelClock.ElapsedMilliseconds} ms");
+
+            if (HasCommandModelArgs())
+            {
+                _bootStatus = "Preparing custom models...";
+                _bootProgress = 0.74f;
+                yield return null;
+                var cmdTask = Task.Run(() => CommandModels());
+                while (!cmdTask.IsCompleted) yield return null;
+            }
+            else
+            {
+                CommandModels();
+            }
 
             RebuildIdolFilter();
             RebuildSongFilter();
 
             _storyAudio = Safe(() => new StoryAudio(gameObject, _host), "story-audio");
             _liveEffects = Safe(() => new LiveEffects(_index, _host), "live-effects");
+            if (_liveEffects != null) _liveEffects.SlotVisible = _live.IsSlotVisible;
             EnsureKeyLight();
 
             if (_wantStories)
@@ -247,7 +321,7 @@ namespace CGSSViewer.App
                 }
                 else Debug.Log($"[story] no script like {_wantStory ?? "(none)"}");
                 Application.Quit();
-                return;
+                yield break;
             }
 
             if (_wantSongs)
@@ -257,14 +331,19 @@ namespace CGSSViewer.App
                               $"{song.MusicId},{_labels.SongName(song.MusicId) ?? ""}");
                 Debug.Log($"[song] {_live.Songs.Count} total");
                 Application.Quit();
-                return;
+                yield break;
             }
 
             if (_idols.Count == 0)
             {
                 _status = "no characters in the cache -- check " + ViewerPaths.Cache;
-                return;
+                _bootReady = true;
+                yield break;
             }
+
+            _bootStatus = "Loading idol...";
+            _bootProgress = 0.88f;
+            yield return null;
 
             int defaultAt = _idols.IndexOf("0101"); // Shimamura Uzuki when no --chara passed
             int at = !string.IsNullOrEmpty(_wantChara) ? _idols.IndexOf(_wantChara) : defaultAt;
@@ -293,12 +372,11 @@ namespace CGSSViewer.App
                 if (!float.IsNaN(_wantDist)) _distance = _wantDist;
                 PlaceCamera();
             }
-            if (!string.IsNullOrEmpty(_shot)) StartCoroutine(Capture());
-            if (!string.IsNullOrEmpty(_shotGui)) StartCoroutine(CaptureWithGui());
-            if (!string.IsNullOrEmpty(_facesDir)) StartCoroutine(CaptureFaces());
-            if (!string.IsNullOrEmpty(_accsDir)) StartCoroutine(CaptureAccessories());
             if (!string.IsNullOrEmpty(_wantSong) && int.TryParse(_wantSong, out int songId))
             {
+                _bootStatus = "Loading Live MV stage...";
+                _bootProgress = 0.94f;
+                yield return null;
                 _leftTab = 1;
                 StartSong(songId);
                 if (_wantSeek >= 0f && _live?.Current != null)
@@ -310,6 +388,10 @@ namespace CGSSViewer.App
                     SyncLiveFrameVisuals(_wantSeek);
                 }
             }
+            if (!string.IsNullOrEmpty(_shot)) StartCoroutine(Capture());
+            if (!string.IsNullOrEmpty(_shotGui)) StartCoroutine(CaptureWithGui());
+            if (!string.IsNullOrEmpty(_facesDir)) StartCoroutine(CaptureFaces());
+            if (!string.IsNullOrEmpty(_accsDir)) StartCoroutine(CaptureAccessories());
             if (!string.IsNullOrEmpty(_multiSeekSpec)) StartCoroutine(CaptureMultiSeek());
             if (!string.IsNullOrEmpty(_livesDir)) StartCoroutine(CaptureLive());
 
@@ -339,7 +421,7 @@ namespace CGSSViewer.App
             if (_jukebox)
             {
                 _leftTab = 1;
-                var first = _live.Songs.FirstOrDefault(s => _audio.HasAudio(s.MusicId)) ?? _live.Songs.FirstOrDefault();
+                var first = _live.Songs.FirstOrDefault(s => HasSongAudio(s.MusicId)) ?? _live.Songs.FirstOrDefault();
                 if (first != null) StartSong(first.Id);
             }
 
@@ -373,48 +455,60 @@ namespace CGSSViewer.App
             }
             if (!string.IsNullOrEmpty(_recordPath))
             {
+                _bootProgress = 1f;
+                _bootReady = true;
                 StartCoroutine(CaptureRecording());
-                return;
+                yield break;
             }
             bool didExport = false;
-            if (!string.IsNullOrEmpty(_exportGlbDir) && _builder?.Root != null)
+            if (ResolveExportTarget(out var exportRoot, out var exportStem, out var exportFace))
             {
-                didExport = true;
-                if (ModelExporter.ExportGlb(_builder.Root, _exportGlbDir, _builder.CharaId ?? "model", out string p, out string err, _builder.Face))
-                    Debug.Log($"[export] glb -> {p}");
-                else
-                    Debug.LogError($"[export] glb failed: {err}");
+                // Native CLI consumers expect <chara>.<ext>, not the UI's costume suffix.
+                if (exportRoot == _builder.Root) exportStem = _builder.CharaId ?? "model";
+                if (!string.IsNullOrEmpty(_exportGlbDir))
+                {
+                    didExport = true;
+                    if (ModelExporter.ExportGlb(exportRoot, _exportGlbDir, exportStem, out string p, out string err, exportFace))
+                        Debug.Log($"[export] glb -> {p}");
+                    else
+                        Debug.LogError($"[export] glb failed: {err}");
+                }
+                if (!string.IsNullOrEmpty(_exportGltfDir))
+                {
+                    didExport = true;
+                    if (ModelExporter.ExportGltf(exportRoot, _exportGltfDir, exportStem, out string p, out string err, exportFace))
+                        Debug.Log($"[export] gltf -> {p}");
+                    else
+                        Debug.LogError($"[export] gltf failed: {err}");
+                }
+                if (!string.IsNullOrEmpty(_exportFbxDir))
+                {
+                    didExport = true;
+                    if (ModelExporter.ExportFbxAscii(exportRoot, _exportFbxDir, exportStem, out string p, out string err, exportFace))
+                        Debug.Log($"[export] fbx -> {p}");
+                    else
+                        Debug.LogError($"[export] fbx failed: {err}");
+                }
+                if (!string.IsNullOrEmpty(_exportObjDir))
+                {
+                    didExport = true;
+                    if (ModelExporter.ExportObj(exportRoot, _exportObjDir, exportStem, out string p, out string err))
+                        Debug.Log($"[export] obj -> {p}");
+                    else
+                        Debug.LogError($"[export] obj failed: {err}");
+                }
             }
-            if (!string.IsNullOrEmpty(_exportGltfDir) && _builder?.Root != null)
-            {
-                didExport = true;
-                if (ModelExporter.ExportGltf(_builder.Root, _exportGltfDir, _builder.CharaId ?? "model", out string p, out string err, _builder.Face))
-                    Debug.Log($"[export] gltf -> {p}");
-                else
-                    Debug.LogError($"[export] gltf failed: {err}");
-            }
-            if (!string.IsNullOrEmpty(_exportFbxDir) && _builder?.Root != null)
-            {
-                didExport = true;
-                if (ModelExporter.ExportFbxAscii(_builder.Root, _exportFbxDir, _builder.CharaId ?? "model", out string p, out string err, _builder.Face))
-                    Debug.Log($"[export] fbx -> {p}");
-                else
-                    Debug.LogError($"[export] fbx failed: {err}");
-            }
-            if (!string.IsNullOrEmpty(_exportObjDir) && _builder?.Root != null)
-            {
-                didExport = true;
-                if (ModelExporter.ExportObj(_builder.Root, _exportObjDir, _builder.CharaId ?? "model", out string p, out string err))
-                    Debug.Log($"[export] obj -> {p}");
-                else
-                    Debug.LogError($"[export] obj failed: {err}");
-            }
+            _bootProgress = 1f;
+            _bootReady = true;
             if (didExport)
             {
                 Application.Quit();
-                return;
+                yield break;
             }
         }
+
+        bool HasSongAudio(int musicId) =>
+            _audioAvailable.Count > 0 ? _audioAvailable.Contains(musicId) : (_audio != null && _audio.HasAudio(musicId));
 
         void InitDefaultUnitHeads()
         {
@@ -700,6 +794,7 @@ namespace CGSSViewer.App
             {
                 if (_unitBuilders[i] != null)
                 {
+                    RemoveGuest(i + 1);
                     _unitBuilders[i].Dispose();
                     _unitBuilders[i] = null;
                 }
@@ -755,7 +850,7 @@ namespace CGSSViewer.App
             ClearUnitFollowers();
 
             var lineup = _bodyCatalog?.GetLiveLineup(song.Id);
-            if (songChanged && _autoCast && _forceUnit.HasValue)
+            if (songChanged && _forceUnit.HasValue)
             {
                 _unitMode = _forceUnit.Value;
             }
@@ -776,7 +871,7 @@ namespace CGSSViewer.App
                 : (_idolAt >= 0 ? _headsById[_idols[_idolAt]][_costumeAt] : null);
 
             if (_builder?.Body == null || (!string.IsNullOrEmpty(wantedCenter) &&
-                _unitMode && _autoCast && !CurrentBuilderMatches(wantedCenter)))
+                _autoCast && !CurrentBuilderMatches(wantedCenter)))
             {
                 BodyCatalog.ParseHeadName(wantedCenter, out string cid, out string did);
                 int idx = cid != null ? _idols.IndexOf(cid) : -1;
@@ -789,9 +884,6 @@ namespace CGSSViewer.App
                 Debug.LogWarning("[live] no body to dance");
                 return;
             }
-
-            // Load 3D stage & Cutt camera timeline first so stand locators exist
-            _live.LoadStage(song);
 
             var bodies = new List<GameObject>(5) { _builder.Body };
             var metrics = new List<CuttTimeline.DancerMetrics>(5) { _builder.DancerMetrics };
@@ -806,10 +898,16 @@ namespace CGSSViewer.App
                 for (int slot = 1; slot < maxSlots; slot++)
                 {
                     string followerHead = _unitHeads[slot];
-                    if (string.IsNullOrEmpty(followerHead)) continue;
+                    if (string.IsNullOrEmpty(followerHead))
+                    {
+                        bodies.Add(null);
+                        metrics.Add(default);
+                        continue;
+                    }
                     var fb = new CharacterBuilder(_index, _host, _bodyCatalog);
                     if (fb.Build(followerHead) && fb.Body != null)
                     {
+                        AttachGuest(slot, fb);
                         fb.Face?.ApplyPreset("smile");
                         _unitBuilders[slot - 1] = fb;
                         bodies.Add(fb.Body);
@@ -824,6 +922,8 @@ namespace CGSSViewer.App
                 }
             }
 
+            // Cutt selects worksheets using the actual cast, not the suggested lineup.
+            _live.LoadStage(song, metrics);
             if (!_live.PlayFormation(song, bodies, metrics))
             {
                 _status = "live: " + (_live.Error ?? "failed to start motion");
@@ -864,6 +964,13 @@ namespace CGSSViewer.App
                 _liveEffects?.Tick(resumeTime, resumePlaying);
                 TickLiveFaces(resumeTime);
                 SyncLiveFrameVisuals(resumeTime);
+            }
+            else if (keepPlayback && !resumePlaying)
+            {
+                _live.Pause();
+                _liveEffects?.Tick(0f, false);
+                TickLiveFaces(0f);
+                SyncLiveFrameVisuals(0f);
             }
 
             RefreshStatus();
@@ -1026,7 +1133,7 @@ namespace CGSSViewer.App
                 else if (name.StartsWith(CgssBundles.BodyMeshPrefix, StringComparison.Ordinal) &&
                          name.EndsWith(CgssBundles.Unity3dExt, StringComparison.Ordinal))
                 {
-                    if (name.Contains("_flare")) continue;
+                    if (name.Contains("_flare") || ModelVariant.IsChibi(name)) continue;
                     string id = BodyIdOf(name);
                     if (id == null) continue;
                     if (!_bodies.TryGetValue(id, out var best) || string.CompareOrdinal(name, best) < 0)
@@ -1105,7 +1212,7 @@ namespace CGSSViewer.App
             for (int i = 0; i < _live.Songs.Count; i++)
             {
                 var s = _live.Songs[i];
-                if (_audioOnlySongs && (_audio == null || !_audio.HasAudio(s.MusicId)))
+                if (_audioOnlySongs && !HasSongAudio(s.MusicId))
                     continue;
                 if (q.Length > 0)
                 {
@@ -1128,7 +1235,13 @@ namespace CGSSViewer.App
             var costumes = _headsById[_idols[_idolAt]];
             if (!string.IsNullOrEmpty(costumeHint))
             {
-                int found = costumes.FindIndex(c => c.Contains("_" + costumeHint));
+                int found = costumes.FindIndex(c =>
+                {
+                    BodyCatalog.ParseHeadName(c, out _, out string did);
+                    return !string.IsNullOrEmpty(did)
+                        ? string.Equals(did, costumeHint, StringComparison.OrdinalIgnoreCase)
+                        : c.Contains("_" + costumeHint);
+                });
                 if (found >= 0) costume = found;
             }
             _costumeAt = (costume % costumes.Count + costumes.Count) % costumes.Count;
@@ -1155,6 +1268,7 @@ namespace CGSSViewer.App
             }
 
             _builder.Root.transform.position = Vector3.zero;
+            AttachGuest(0, _builder);
             ApplyFace(_face);
             if (_accAt >= 0) ApplyAccessory(_accAt, _attachBone);
 
@@ -1420,18 +1534,22 @@ namespace CGSSViewer.App
             Application.Quit();
         }
 
-        bool SavePng(string path)
+        bool SavePng(string path, int width = 1280, int height = 720)
         {
-            var fmt = _cam != null && _cam.allowHDR ? RenderTextureFormat.DefaultHDR : RenderTextureFormat.ARGB32;
-            var rt = RenderTexture.GetTemporary(1280, 720, 24, fmt);
+            var fmt = _cam.allowHDR ? RenderTextureFormat.DefaultHDR : RenderTextureFormat.ARGB32;
+            var rt = RenderTexture.GetTemporary(width, height, 24, fmt);
             var previous = _cam.targetTexture;
-            _cam.targetTexture = rt;
-            _cam.Render();
-            _cam.targetTexture = previous;
-
-            bool ok = TextureExport.Save(rt, path);
-            RenderTexture.ReleaseTemporary(rt);
-            return ok;
+            try
+            {
+                _cam.targetTexture = rt;
+                _cam.Render();
+                return TextureExport.Save(rt, path);
+            }
+            finally
+            {
+                _cam.targetTexture = previous;
+                RenderTexture.ReleaseTemporary(rt);
+            }
         }
 
         IEnumerator CaptureFaces()
@@ -1467,6 +1585,7 @@ namespace CGSSViewer.App
 
         void UnloadPrimaryOnly()
         {
+            RemoveGuest(0);
             if (_builder != null)
             {
                 _builder.Dispose();
@@ -1478,8 +1597,9 @@ namespace CGSSViewer.App
         {
             _recorder?.Dispose();
             _recorder = null;
+            ReleaseModelPortraits();
             ClearUnitFollowers();
-            _builder?.Dispose();
+            UnloadPrimaryOnly();
             _liveEffects?.Dispose();
             _live?.Dispose();
             _storyAudio?.Dispose();
@@ -1533,7 +1653,7 @@ namespace CGSSViewer.App
 
         void Update()
         {
-            if (_index == null) return;
+            if (!_bootReady || _index == null) return;
 
             if (Input.GetKeyDown(KeyCode.F11) ||
                 ((Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)) && Input.GetKeyDown(KeyCode.Return)))
@@ -1623,11 +1743,12 @@ namespace CGSSViewer.App
             }
 
             // Hierarchical Esc in main 3D / Live MV workspace:
-            // 1. Close open unit-slot picker if open
+            // 1. Close Game Data modal or open unit-slot picker if open
             // 2. Toggle UI visibility for clean full-viewport viewing (never quits!)
             if (Input.GetKeyDown(KeyCode.Escape))
             {
-                if (_editingUnitSlot >= 0) _editingUnitSlot = -1;
+                if (_gameDataModalOpen) _gameDataModalOpen = false;
+                else if (_editingUnitSlot >= 0) _editingUnitSlot = -1;
                 else SetHideUi(!_hideUi);
             }
             if (Input.GetKeyDown(KeyCode.Tab))
@@ -1744,11 +1865,6 @@ namespace CGSSViewer.App
             if (_live?.Current != null)
             {
                 _live.Tick(Time.deltaTime);
-                _liveEffects?.Tick(_live.Time, _live.Playing);
-                _audio?.Sync(_live.Playing, _live.Time);
-                SyncLiveCharaLighting();
-                TickLiveFaces(_live.Time);
-
                 if (!typing)
                 {
                     if (Input.GetKeyDown(KeyCode.Space))
@@ -1767,18 +1883,31 @@ namespace CGSSViewer.App
                         RefreshStatus();
                     }
                 }
+                if (_live.Current == null) return;
+                _liveEffects?.Tick(_live.Time, _live.Playing);
+                _audio?.Sync(_live.Playing, _live.Time, _live.Speed);
+                SyncLiveCharaLighting();
+                TickLiveFaces(_live.Time);
             }
         }
 
         void LateUpdate()
         {
+            if (!_bootReady) return;
+            PollModelTasks();
             if (_live?.Current != null)
             {
                 SyncLiveFrameVisuals(_live.Time);
             }
-            else if (_livePost != null && _livePost.Active)
+            else
             {
-                _livePost.ResetState();
+                if (_livePost != null && _livePost.Active) _livePost.ResetState();
+                if (_cam != null)
+                {
+                    _cam.nearClipPlane = 0.03f;
+                    _cam.farClipPlane = 250f;
+                }
+                PoseGuests(Time.time);
             }
 
             if (_cam != null)
@@ -1793,10 +1922,22 @@ namespace CGSSViewer.App
             if (_live == null || _cam == null) return;
 
             // 1. Evaluate Cutt director camera AFTER character bone animations are sampled
-            if (_liveCam && _live.CameraPose(out Vector3 camPos, out Quaternion camRot, out float camFov))
+            if (_liveCam && _live.CameraPose(out Vector3 camPos, out Quaternion camRot, out float camFov, out float camNear, out float camFar))
             {
+                // CGSS AlterUpdate_CameraFov: widen vertical FOV when viewport is narrower than 16:9.
+                const float baseAspect = 16f / 9f;
+                float aspect = _cam.pixelHeight > 0 ? (float)_cam.pixelWidth / _cam.pixelHeight : baseAspect;
+                if (aspect > 0.1f && aspect < baseAspect)
+                    camFov = Mathf.Clamp(camFov / (aspect / baseAspect), 0.1f, 179f);
                 _cam.fieldOfView = camFov;
+                _cam.nearClipPlane = Mathf.Clamp(camNear, 0.03f, 20f);
+                _cam.farClipPlane = Mathf.Max(camFar, _cam.nearClipPlane + 0.01f);
                 _cam.transform.SetPositionAndRotation(camPos, camRot);
+            }
+            else if (!_liveCam)
+            {
+                _cam.nearClipPlane = 0.03f;
+                _cam.farClipPlane = 250f;
             }
 
             // 2. Match stadium backdrop to GlobalFog concert haze when distance fog is active
@@ -1810,12 +1951,19 @@ namespace CGSSViewer.App
                 ApplySceneSettings();
             }
 
-            // 3. Orient spotlight beams & lens flare billboards toward active camera
-            _live.UpdateBillboards(_cam.transform);
-
-            // 4. Apply Cutt GlobalLight rim/toon direction & per-slot CharaColor + FollowSpotColor
+            // 3. Apply Cutt GlobalLight & per-slot CharaColor BEFORE posing guests so guest lighting stays in sync
             _live.ApplyGlobalCharaLight(_cam.transform.rotation);
             SyncLiveCharaLighting();
+            if (_live.Timeline != null)
+            {
+                for (int slot = 0; slot < _liveFaces.Length; slot++)
+                {
+                    var face = (slot == 0 ? _builder : _unitBuilders[slot - 1])?.Face;
+                    face?.ApplyGaze(_live.Timeline, slot, t, _live.DancerRoots, _cam.transform.position);
+                }
+            }
+            PoseGuests(t);
+            _live.UpdateBillboards(_cam.transform);
             _liveEffects?.UpdateDancerFloorEffects(t, _live.DancerRoots);
 
             // 5. Render Jumbotron MonitorCamera (dispID == 0) & planar floor mirror reflection
@@ -1845,7 +1993,9 @@ namespace CGSSViewer.App
                         _livePost.DofQuality = pe.DofQuality;
                         _livePost.DofUseFocalPoint = pe.UseFocalPoint;
                         _livePost.DofFocalPoint = pe.DofFocalPoint;
-                        _livePost.DofFocusWorldPos = ResolveDofFocusPosition(pe.CharacterMask);
+                        _livePost.DofFocusWorldPos = (pe.UseLookAt && tl.HasCamera)
+                            ? tl.LastLookAt
+                            : ResolveDofFocusPosition(pe.CharacterMask);
                     }
                     else
                     {
@@ -1854,8 +2004,13 @@ namespace CGSSViewer.App
                         _livePost.BloomWeight = 0.2f;
                         _livePost.DofEnabled = false;
                     }
-                    _livePost.Film1 = tl.EvaluatePostFilm(false, t, out var f1) ? f1 : default;
-                    _livePost.Film2 = tl.EvaluatePostFilm(true, t, out var f2) ? f2 : default;
+                    _livePost.Film1 = tl.EvaluatePostFilm(0, t, out var f1) ? f1 : default;
+                    _livePost.Film2 = tl.EvaluatePostFilm(1, t, out var f2) ? f2 : default;
+                    _livePost.Film3 = tl.EvaluatePostFilm(2, t, out var f3) ? f3 : default;
+                    _livePost.Film4 = tl.EvaluatePostFilm(3, t, out var f4) ? f4 : default;
+                    _livePost.ScreenFade = tl.EvaluateScreenFade(t);
+                    _livePost.SetMovieSource(_liveEffects, t);
+                    _livePost.UpdateCameras(_live, _liveCam ? t : -1f);
                     _livePost.SyncDepthTextureMode();
                 }
                 else
@@ -1916,20 +2071,13 @@ namespace CGSSViewer.App
         void TickLiveFaces(float t)
         {
             var tl = _live?.Timeline;
-            var centerFace = _builder?.Face;
-            if (centerFace != null)
+            for (int slot = 0; slot < _liveFaces.Length; slot++)
             {
-                if (tl != null && tl.HasFacial && tl.EvaluateCenterFacial(t, out var st))
-                    ApplyCuttFace(_builder, t, st, 0f);
-                else
-                {
-                    _builder?.SetCheekEnabled(false);
-                    AnimateDancerFace(centerFace, tl, 0, t, 0f);
-                }
+                var builder = slot == 0 ? _builder : _unitBuilders[slot - 1];
+                if (tl == null) _liveFaces[slot] = default;
+                else tl.EvaluateSlotFacial(slot, t, out _liveFaces[slot]);
+                ApplyCuttFace(builder, t, _liveFaces[slot], slot * 1.37f);
             }
-
-            for (int i = 0; i < _unitBuilders.Length; i++)
-                AnimateDancerFace(_unitBuilders[i]?.Face, tl, i + 1, t, (i + 1) * 1.37f);
         }
 
         static int CharaIdInt(string charaId)
@@ -2044,7 +2192,7 @@ namespace CGSSViewer.App
                 eyeL = 0;
                 eyeR = 0;
             }
-            else if (st.HasEyeKey)
+            else if (st.HasEyeKey || (st.EyeKeyBlink && frame - st.EyeKeyFrame < 7f))
             {
                 // Blink-attributed key: a short close (~7 frames) before settling on the key's eyes.
                 if (st.EyeKeyBlink && frame - st.EyeKeyFrame < 7f)
@@ -2061,17 +2209,13 @@ namespace CGSSViewer.App
 
             string l = ResolveEyeClip(face, faceFlag, "eyeL", eyeL);
             string r = ResolveEyeClip(face, faceFlag, "eyeR", eyeR);
-            string m = ResolveMouthClip(face, faceFlag, st.Mouth, st.MouthSize);
-            face.Apply(l, r, m, t, EyeFadeSeconds(st.EyeSpeed), MouthFadeSeconds(st.MouthSpeed));
+            string m = ResolveMouthClip(face, faceFlag, st.ToMouth.Mouth, st.ToMouth.MouthSize);
+            string from = st.MouthBlend < 1f ? ResolveMouthClip(face, faceFlag, st.FromMouth.Mouth, st.FromMouth.MouthSize) : null;
+            face.Apply(l, r, m, t, EyeFadeSeconds(st.EyeSpeed), from, st.MouthBlend);
         }
 
-        // AnyState transition durations of the head controller (normalized to the
-        // 1-frame pose clips), selected by Eye*SpeedFlag / MouthSpeedFlag.
         static float EyeFadeSeconds(int speed)
             => (speed >= 2 ? 12f : speed == 1 ? 6f : 1.25f) / CuttTimeline.TargetFps;
-
-        static float MouthFadeSeconds(int speed)
-            => (speed >= 11 ? 20f : speed == 10 ? 10f : speed == 1 ? 1f : 2f) / CuttTimeline.TargetFps;
 
         /// <summary>
         /// The head AnimatorController's eye layer (EyeLFlag/EyeRFlag), transcribed
@@ -2113,7 +2257,7 @@ namespace CGSSViewer.App
         /// <summary>
         /// The mouth layer (MouthFlag + MouthSizeFlag). Cutt mouth keys and
         /// rip-sync vowels share this value domain: 1..5 = a/i/u/e/o (size 0 = _half),
-        /// 6 close, 7 laugh, 8 smile; 0/10..13 = close/smile/wink/halfDeep/laugh.
+        /// The native clip named "laugh" is a closed smile (7/13); "smile" is open (8/10).
         /// </summary>
         static string ResolveMouthClip(FaceSet face, int faceFlag, int flag, int size)
         {
@@ -2137,7 +2281,7 @@ namespace CGSSViewer.App
             switch (flag)
             {
                 case 6: return ResolveClip(face, "face00_mouth_close");
-                case 7: return ResolveClip(face, "face00_mouth_laugh", "face00_mouth_a", "face00_mouth_close");
+                case 7: return ResolveClip(face, "face00_mouth_laugh", "face00_mouth_close");
                 case 8: return ResolveClip(face, "face00_mouth_smile", "face00_mouth_close");
             }
 
@@ -2149,7 +2293,7 @@ namespace CGSSViewer.App
                 case 10: return ResolveClip(face, "face00_mouth_smile", "face00_mouth_close");
                 case 11: return ResolveClip(face, "face00_mouth_wink", "face00_mouth_smile", "face00_mouth_close");
                 case 12: return ResolveClip(face, "face00_mouth_halfDeep", "face00_mouth_close");
-                case 13: return ResolveClip(face, "face00_mouth_laugh", "face00_mouth_a", "face00_mouth_close");
+                case 13: return ResolveClip(face, "face00_mouth_laugh", "face00_mouth_close");
                 default: return ResolveClip(face, "face00_mouth_close");
             }
         }
@@ -2161,31 +2305,6 @@ namespace CGSSViewer.App
             return null;
         }
 
-        /// <summary>
-        /// Faces for dancers without their own Cutt facial track (formation slots
-        /// 1..4, or songs without facial keys): open eyes with the auto-blink, and
-        /// the slot's own rip-sync track when the song has one.
-        /// </summary>
-        static void AnimateDancerFace(FaceSet face, CuttTimeline tl, int slot, float t, float phase)
-        {
-            if (face == null) return;
-            bool blink = AutoBlinkClosed(t, phase);
-            string eyeL = blink ? "face00_eyeL_close" : "face00_eyeL_open";
-            string eyeR = blink ? "face00_eyeR_close" : "face00_eyeR_open";
-
-            string mouth;
-            if (tl != null && tl.EvaluateSlotLipSync(slot, t, out int m, out int size))
-                mouth = ResolveMouthClip(face, 0, m, size);
-            else if (tl != null && tl.LipSyncKeys.Count > 0)
-                mouth = ResolveMouthClip(face, 0, 8, 1);
-            else
-                mouth = LiveSingMouths[Mathf.Abs((int)(t * 4.8f + phase * 2f)) % LiveSingMouths.Length];
-
-            face.Apply(ResolveClip(face, eyeL, "face00_eyeL_open"),
-                       ResolveClip(face, eyeR, "face00_eyeR_open"),
-                       ResolveClip(face, mouth, "face00_mouth_close"),
-                       t, EyeFadeSeconds(0), MouthFadeSeconds(0));
-        }
 
         // ====================================================================
         // Clean, Non-Overlapping IMGUI Studio Interface
@@ -2194,6 +2313,12 @@ namespace CGSSViewer.App
         void OnGUI()
         {
             UiTheme.BeginFrame();
+
+            if (!_bootReady)
+            {
+                DrawBootLoadingScreen();
+                return;
+            }
 
             // Fullscreen modal overlays draw their own header + [← Back (Esc)] button
             if (_cards != null && _cards.Visible) { _cards.Draw(); return; }
@@ -2274,6 +2399,23 @@ namespace CGSSViewer.App
                 DrawTransportBar();
 
             DrawFooterBar();
+
+            if (_gameDataModalOpen)
+                DrawGameDataModal();
+        }
+
+        void DrawBootLoadingScreen()
+        {
+            float w = 360f, h = 112f;
+            var card = new Rect((Screen.width - w) * 0.5f, (Screen.height - h) * 0.5f, w, h);
+            UiTheme.DrawBox(card, true);
+            GUI.Label(new Rect(card.x + 16f, card.y + 14f, w - 32f, 24f), "CGSSViewer", UiTheme.Title);
+            GUI.Label(new Rect(card.x + 16f, card.y + 42f, w - 32f, 20f), _bootStatus ?? "Loading...", UiTheme.Subtitle);
+            var barBg = new Rect(card.x + 16f, card.y + 74f, w - 32f, 12f);
+            UiTheme.DrawBox(barBg);
+            float fillW = Mathf.Clamp01(_bootProgress) * (barBg.width - 2f);
+            if (fillW > 1f)
+                GUI.DrawTexture(new Rect(barBg.x + 1f, barBg.y + 1f, fillW, barBg.height - 2f), Texture2D.whiteTexture, ScaleMode.StretchToFill, true, 0f, new Color(0.95f, 0.38f, 0.62f, 1f), 0f, 0f);
         }
 
         void DrawTopHeader()
@@ -2462,13 +2604,15 @@ namespace CGSSViewer.App
             UiTheme.DrawBox(area);
 
             // Dock tab switcher + collapse button
-            float tabW = (area.width - 46f) * 0.5f;
-            if (GUI.Button(new Rect(area.x + 6f, area.y + 6f, tabW, 24f), "Idols & Outfits",
+            float tabW = (area.width - 50f) / 3f;
+            if (GUI.Button(new Rect(area.x + 6f, area.y + 6f, tabW, 24f), "Idols",
                            _leftTab == 0 ? UiTheme.TabActive : UiTheme.Tab))
                 _leftTab = 0;
-            if (GUI.Button(new Rect(area.x + 10f + tabW, area.y + 6f, tabW, 24f), "Songs & Cast",
+            if (GUI.Button(new Rect(area.x + 10f + tabW, area.y + 6f, tabW, 24f), "Live",
                            _leftTab == 1 ? UiTheme.TabActive : UiTheme.Tab))
                 _leftTab = 1;
+            if (GUI.Button(new Rect(area.x + 14f + tabW * 2, area.y + 6f, tabW, 24f), "Models",
+                _leftTab == 2 ? UiTheme.TabActive : UiTheme.Tab)) _leftTab = 2;
             if (GUI.Button(new Rect(area.xMax - 32f, area.y + 6f, 26f, 24f), "◀", UiTheme.Button))
             {
                 _collapseLeft = true;
@@ -2478,6 +2622,8 @@ namespace CGSSViewer.App
             var inner = new Rect(area.x + 8f, area.y + 36f, area.width - 16f, area.height - 42f);
             if (_leftTab == 0)
                 DrawIdolAndCostumeTab(inner);
+            else if (_leftTab == 2)
+                DrawModels(inner);
             else
                 DrawLiveAndUnitTab(inner);
         }
@@ -2529,6 +2675,7 @@ namespace CGSSViewer.App
                     }
                     else
                     {
+                        _models[0] = default;
                         LoadIdol(idx, 0);
                     }
                 }
@@ -2562,6 +2709,7 @@ namespace CGSSViewer.App
         void AssignUnitSlot(int slot, string headBundle)
         {
             if (slot < 0 || slot >= 5 || string.IsNullOrEmpty(headBundle)) return;
+            _models[slot] = default;
             _unitHeads[slot] = headBundle;
             _autoCast = false;
             if (slot == 0)
@@ -2594,6 +2742,11 @@ namespace CGSSViewer.App
                            _autoCast ? UiTheme.ButtonActive : UiTheme.Button))
             {
                 _autoCast = !_autoCast;
+                if (_autoCast)
+                {
+                    Array.Clear(_models, 0, _models.Length);
+                    RemoveGuest(0);
+                }
                 if (_autoCast && _live?.Current != null) StartSong(_live.Current.Id);
             }
             y += 24f;
@@ -2606,8 +2759,9 @@ namespace CGSSViewer.App
                 string nm = cid != null ? (_labels?.IdolName(cid) ?? cid) : "(empty)";
                 string slotText = $"{SlotShortLabels[s]}: {nm} · {did ?? "0001"}";
 
+                if (_models[s].Id != null) slotText = $"{SlotShortLabels[s]}: {SlotSummaryLabel(s)}";
                 bool picking = _editingUnitSlot == s;
-                if (GUI.Button(new Rect(inner.x, y, inner.width - 54f, 21f),
+                if (GUI.Button(new Rect(inner.x, y, inner.width - 104f, 21f),
                                picking ? $"Select idol for {SlotShortLabels[s]}..." : slotText,
                                picking ? UiTheme.ButtonPink : UiTheme.ListRow))
                 {
@@ -2622,7 +2776,13 @@ namespace CGSSViewer.App
                         _leftTab = 0;
                     }
                 }
-                if (GUI.Button(new Rect(inner.xMax - 50f, y, 50f, 21f), "Next ▸", UiTheme.Button))
+                if (GUI.Button(new Rect(inner.xMax - 101f, y, 50f, 21f), "Model",
+                               _models[s].Id != null ? UiTheme.ButtonActive : UiTheme.Button))
+                {
+                    _editingUnitSlot = s;
+                    _leftTab = 2;
+                }
+                if (GUI.Button(new Rect(inner.xMax - 48f, y, 48f, 21f), "Next ▸", UiTheme.Button) && _idols.Count > 0)
                 {
                     int curIdx = cid != null ? _idols.IndexOf(cid) : 0;
                     string nextId = _idols[(Mathf.Max(0, curIdx) + 1) % _idols.Count];
@@ -2678,7 +2838,7 @@ namespace CGSSViewer.App
         {
             string name = _labels?.SongName(song.MusicId);
             string label = name != null ? $"{song.Id}  {name}" : song.Label;
-            return _audio != null && _audio.HasAudio(song.MusicId) ? "♪ " + label : "   " + label;
+            return HasSongAudio(song.MusicId) ? "♪ " + label : "   " + label;
         }
 
         void DrawRightInspector(Rect area)
@@ -3536,24 +3696,24 @@ namespace CGSSViewer.App
 
         void ExportCurrentModel(string format)
         {
-            if (_builder?.Root == null) { _status = "export: no model loaded"; return; }
-            string stem = $"{_builder.CharaId ?? "model"}_{_builder.DressId ?? "0001"}";
+            if (!ResolveExportTarget(out var exportRoot, out var stem, out var exportFace))
+            { _status = "export: no model loaded"; return; }
             string dir = Path.Combine(ViewerPaths.Root, "work", "export_viewer", stem);
             string path, err;
             bool ok;
             switch ((format ?? "glb").ToLowerInvariant())
             {
                 case "glb":
-                    ok = ModelExporter.ExportGlb(_builder.Root, dir, stem, out path, out err, _builder.Face);
+                    ok = ModelExporter.ExportGlb(exportRoot, dir, stem, out path, out err, exportFace);
                     break;
                 case "gltf":
-                    ok = ModelExporter.ExportGltf(_builder.Root, dir, stem, out path, out err, _builder.Face);
+                    ok = ModelExporter.ExportGltf(exportRoot, dir, stem, out path, out err, exportFace);
                     break;
                 case "fbx":
-                    ok = ModelExporter.ExportFbxAscii(_builder.Root, dir, stem, out path, out err, _builder.Face);
+                    ok = ModelExporter.ExportFbxAscii(exportRoot, dir, stem, out path, out err, exportFace);
                     break;
                 case "obj":
-                    ok = ModelExporter.ExportObj(_builder.Root, dir, stem, out path, out err);
+                    ok = ModelExporter.ExportObj(exportRoot, dir, stem, out path, out err);
                     break;
                 default:
                     ok = false; path = null; err = "unknown format: " + format;
@@ -3570,14 +3730,40 @@ namespace CGSSViewer.App
                 StartSong(nextSongId);
             }
             yield return new WaitForSeconds(_captureWait);
+            if (_leftTab == 2 || _gameDataModalOpen)
+            {
+                EnsureModelsBootstrapped();
+                float deadline = Time.realtimeSinceStartup + 25f;
+                while (AreModelScansBusy() && Time.realtimeSinceStartup < deadline)
+                {
+                    PollModelTasks();
+                    yield return null;
+                }
+                for (int f = 0; f < 16; f++) yield return null; // allow portraits to finish progressive load
+            }
             yield return new WaitForEndOfFrame();
-            var tex = new Texture2D(Screen.width, Screen.height, TextureFormat.RGB24, false);
-            tex.ReadPixels(new Rect(0, 0, Screen.width, Screen.height), 0, 0);
-            tex.Apply();
+            string clocks = $"liveTime={_live?.Time:F3}s playing={_live?.Playing} audio={_audio?.Status}";
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_shotGui)));
-            File.WriteAllBytes(_shotGui, tex.EncodeToPNG());
-            DestroyImmediate(tex);
-            Debug.Log($"[shot-gui] wrote {_shotGui} (liveTime={(_live != null ? _live.Time : 0f):F2}s playing={(_live != null && _live.Playing)})");
+            bool ok = true;
+            if (_hideUi && _live?.Current != null)
+                ok = SavePng(_shotGui, Screen.width, Screen.height);
+            else
+            {
+                var active = RenderTexture.active;
+                var tex = new Texture2D(Screen.width, Screen.height, TextureFormat.RGB24, false);
+                try
+                {
+                    RenderTexture.active = null;
+                    tex.ReadPixels(new Rect(0, 0, Screen.width, Screen.height), 0, 0);
+                    File.WriteAllBytes(_shotGui, tex.EncodeToPNG());
+                }
+                finally
+                {
+                    RenderTexture.active = active;
+                    Destroy(tex);
+                }
+            }
+            Debug.Log($"[shot-gui] {(ok ? "wrote" : "FAILED")} {_shotGui} ({clocks})");
             yield return new WaitForSeconds(0.15f);
             Application.Quit();
         }

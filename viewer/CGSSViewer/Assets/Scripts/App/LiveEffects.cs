@@ -35,6 +35,8 @@ namespace CGSSViewer.App
         {
             public string BundleName;
             public Texture2D[] Sheets;
+            public Texture2D[] Masks;
+            public bool FilmReady;
             public Texture2D Texture => Sheets != null && Sheets.Length > 0 ? Sheets[0] : null;
             public int Frames;
             public int FramesPerImage;
@@ -52,7 +54,7 @@ namespace CGSSViewer.App
             public bool WasEnabled;
             public bool HasLedFilter;
             public float DefaultColorPower = 1f;
-            public bool ShowingMonitorCam;
+            public int CameraIndex = -1;
             public string Channel;
             public UvClip StaticClip;
             public Texture2D StaticImage;
@@ -76,12 +78,12 @@ namespace CGSSViewer.App
         bool _disposed;
         string _status = "live effects: ready";
 
-        // Jumbotron live MonitorCamera (dispID == 0 in Cutt monitorControlList)
+        // One camera, one render target per simultaneous feed.
         GameObject _monitorCamGo;
         Camera _monitorCam;
-        RenderTexture _monitorCamRt;
+        readonly Dictionary<int, RenderTexture> _monitorTargets = new Dictionary<int, RenderTexture>();
         Texture2D _darkScreenTex;
-        bool _monitorCamActive;
+        readonly HashSet<int> _renderedFeeds = new HashSet<int>();
 
         // Manual / single-screen UV state (for --uv CLI or bare stages without monitors)
         UvClip _manualClip;
@@ -138,6 +140,7 @@ namespace CGSSViewer.App
 
         /// <summary>What the last operation did, for logs or status display.</summary>
         public string Status => _status;
+        public Func<int, bool> SlotVisible;
 
         public Texture2D Jacket(int musicId)
         {
@@ -285,93 +288,48 @@ namespace CGSSViewer.App
             AnimateCyalume(time);
         }
 
-        /// <summary>
-        /// Renders the live Jumbotron <c>MonitorCamera</c> when <c>Cutt</c> enables
-        /// <c>monitorCameraPosKeys</c> and a stage screen selects <c>dispID == 0</c>.
-        /// Call after character bones are sampled for the frame.
-        /// </summary>
         public void UpdateMonitorCamera(float time, IReadOnlyList<Transform> dancers, Transform rigRoot, Color bgColor)
         {
-            if (_disposed || !_attached || _timeline == null || !_timeline.HasMonitorCamera)
+            if (_disposed || !_attached || _timeline == null || !_timeline.HasMonitorCamera) return;
+
+            // Hide all live feeds until every view has rendered to prevent cross-camera feedback.
+            _renderedFeeds.Clear();
+            foreach (var slot in _monitors)
+                if (slot.CameraIndex >= 0 && slot.InstanceMaterial != null)
+                    slot.InstanceMaterial.mainTexture = EnsureDarkScreenTex();
+
+            foreach (var slot in _monitors)
             {
-                _monitorCamActive = false;
-                return;
+                int id = slot.CameraIndex;
+                if (id < 0 || _renderedFeeds.Contains(id) || !_timeline.EvaluateMonitorCamera(time, dancers, rigRoot,
+                        out bool camOn, out var pos, out var rot, out float fov, id) || !camOn) continue;
+
+                EnsureMonitorCameraResources(id);
+                _monitorCam.transform.SetPositionAndRotation(pos, rot);
+                _monitorCam.fieldOfView = fov;
+                _monitorCam.backgroundColor = bgColor;
+                _monitorCam.targetTexture = _monitorTargets[id];
+                _monitorCam.Render();
+                _renderedFeeds.Add(id);
             }
 
-            if (!_timeline.EvaluateMonitorCamera(time, dancers, rigRoot,
-                    out bool camOn, out Vector3 pos, out Quaternion rot, out float fov) || !camOn)
-            {
-                if (_monitorCamActive)
-                {
-                    _monitorCamActive = false;
-                    TickMonitors(time);
-                }
-                return;
-            }
-
-            bool anyShowingCam = false;
-            for (int i = 0; i < _monitors.Count; i++)
-            {
-                if (_monitors[i].ShowingMonitorCam) { anyShowingCam = true; break; }
-            }
-            if (!anyShowingCam)
-            {
-                // Pre-check if any monitor switched to dispID == 0 at this timestamp
-                TickMonitors(time);
-                for (int i = 0; i < _monitors.Count; i++)
-                {
-                    if (_monitors[i].ShowingMonitorCam) { anyShowingCam = true; break; }
-                }
-                if (!anyShowingCam)
-                {
-                    _monitorCamActive = false;
-                    return;
-                }
-            }
-
-            EnsureMonitorCameraResources();
-            _monitorCamActive = true;
-            _monitorCam.transform.SetPositionAndRotation(pos, rot);
-            _monitorCam.fieldOfView = fov;
-            _monitorCam.backgroundColor = bgColor;
-
-            // Avoid RenderTexture self-feedback while rendering the stage into _monitorCamRt
-            var dark = EnsureDarkScreenTex();
-            for (int i = 0; i < _monitors.Count; i++)
-            {
-                var m = _monitors[i];
-                if (m.ShowingMonitorCam && m.InstanceMaterial != null)
-                    m.InstanceMaterial.mainTexture = dark;
-            }
-
-            _monitorCam.targetTexture = _monitorCamRt;
-            _monitorCam.Render();
-
-            for (int i = 0; i < _monitors.Count; i++)
-            {
-                var m = _monitors[i];
-                if (m.ShowingMonitorCam && m.InstanceMaterial != null)
-                {
-                    m.InstanceMaterial.mainTexture = _monitorCamRt;
-                    m.InstanceMaterial.mainTextureScale = Vector2.one;
-                    m.InstanceMaterial.mainTextureOffset = Vector2.zero;
-                }
-            }
+            foreach (var slot in _monitors)
+                if (_renderedFeeds.Contains(slot.CameraIndex) && slot.InstanceMaterial != null)
+                    slot.InstanceMaterial.mainTexture = _monitorTargets[slot.CameraIndex];
         }
 
-        void EnsureMonitorCameraResources()
+        void EnsureMonitorCameraResources(int id)
         {
-            if (_monitorCamRt == null)
+            if (!_monitorTargets.TryGetValue(id, out var rt) || rt == null)
             {
-                _monitorCamRt = new RenderTexture(512, 288, 24, RenderTextureFormat.ARGB32)
+                rt = new RenderTexture(512, 288, 24, RenderTextureFormat.ARGB32)
                 {
-                    name = "CGSS_MonitorCameraRT",
-                    useMipMap = false,
-                    autoGenerateMips = false,
+                    name = "CGSS_MonitorCameraRT_" + id,
                     wrapMode = TextureWrapMode.Clamp,
                     filterMode = FilterMode.Bilinear,
                 };
-                _monitorCamRt.Create();
+                rt.Create();
+                _monitorTargets[id] = rt;
             }
 
             if (_monitorCamGo == null || _monitorCam == null)
@@ -406,17 +364,18 @@ namespace CGSSViewer.App
 
         void ClearMonitorCamera()
         {
-            _monitorCamActive = false;
+            _renderedFeeds.Clear();
             if (_monitorCam != null) _monitorCam.targetTexture = null;
             if (_monitorCamGo != null) UnityEngine.Object.Destroy(_monitorCamGo);
             _monitorCamGo = null;
             _monitorCam = null;
-            if (_monitorCamRt != null)
+            foreach (var rt in _monitorTargets.Values)
             {
-                _monitorCamRt.Release();
-                UnityEngine.Object.Destroy(_monitorCamRt);
-                _monitorCamRt = null;
+                if (rt == null) continue;
+                rt.Release();
+                UnityEngine.Object.Destroy(rt);
             }
+            _monitorTargets.Clear();
         }
 
         public void Detach()
@@ -501,7 +460,6 @@ namespace CGSSViewer.App
                     if (clip != null)
                     {
                         _availableClips.Add(clip);
-                        _songUvSlots = new[] { clip };
                         break;
                     }
                 }
@@ -529,6 +487,7 @@ namespace CGSSViewer.App
 
             UvMovieInfo movie;
             Texture2D[] sheets;
+            Texture2D[] masks;
             try
             {
                 var bundle = _host.Load(name);
@@ -543,10 +502,10 @@ namespace CGSSViewer.App
 
                 movie = JsonUtility.FromJson<UvMovieInfo>(text.text);
                 var textures = _host.Textures(name);
-                sheets = textures
-                    .Where(t => t != null)
-                    .OrderBy(t => t.name, StringComparer.OrdinalIgnoreCase)
-                    .ToArray();
+                // ETC1 masks are separate textures, not additional animation frames.
+                var ordered = textures.Where(t => t != null).OrderBy(t => t.name, StringComparer.OrdinalIgnoreCase);
+                sheets = ordered.Where(t => !t.name.EndsWith("_mask", StringComparison.OrdinalIgnoreCase)).ToArray();
+                masks = ordered.Where(t => t.name.EndsWith("_mask", StringComparison.OrdinalIgnoreCase)).ToArray();
             }
             catch (Exception e)
             {
@@ -562,8 +521,27 @@ namespace CGSSViewer.App
                 return null;
             }
 
+            var frameInfo = movie.FrameInfo;
+            // ponytail: only composite complete, regular atlases; timed loop regions need a sequence player.
+            bool filmReady = movie.ImageCount == sheets.Length && movie.FremePerWidth > 0 &&
+                movie.FremePerImage > 0 && movie.FremePerImage % movie.FremePerWidth == 0 &&
+                frameInfo.Fps > 0f && frameInfo.Count <= (long)movie.FremePerImage * sheets.Length &&
+                frameInfo.Size != null && Mathf.Approximately(frameInfo.Size.x, 1f / movie.FremePerWidth) &&
+                Mathf.Approximately(frameInfo.Size.y, (float)movie.FremePerWidth / movie.FremePerImage) &&
+                frameInfo.StartOffsetSec == 0f && frameInfo.EndOffsetSec == 0f &&
+                frameInfo.StartLoopSec == 0f && frameInfo.EndLoopSec == 0f && frameInfo.LoopCount == 0 &&
+                masks.Length == (movie.ExistMaskTex ? sheets.Length : 0);
             for (int i = 0; i < sheets.Length; i++)
+            {
                 sheets[i].wrapMode = TextureWrapMode.Clamp;
+                if (!filmReady) continue;
+                string expected = movie.Name + "_tex_" + i.ToString("D2");
+                filmReady = string.Equals(sheets[i].name, expected, StringComparison.OrdinalIgnoreCase);
+                if (!movie.ExistMaskTex) continue;
+                masks[i].wrapMode = TextureWrapMode.Clamp;
+                filmReady &= string.Equals(masks[i].name, expected + "_mask", StringComparison.OrdinalIgnoreCase) &&
+                    masks[i].width == sheets[i].width && masks[i].height == sheets[i].height;
+            }
 
             int columns = movie.FremePerWidth;
             int rows = movie.FremePerImage > 0 && columns > 0 ? movie.FremePerImage / columns : 0;
@@ -577,7 +555,7 @@ namespace CGSSViewer.App
 
             int framesPerImage = movie.FremePerImage > 0 ? movie.FremePerImage : (columns * rows);
             framesPerImage = Mathf.Max(1, framesPerImage);
-            int maxCapacity = framesPerImage * Mathf.Max(1, sheets.Length);
+            int maxCapacity = (int)Math.Min(int.MaxValue, (long)framesPerImage * sheets.Length);
             int frames = Mathf.Clamp(movie.FrameInfo.Count, 1, maxCapacity);
             float fps = movie.FrameInfo.Fps > 0f ? movie.FrameInfo.Fps : 30f;
 
@@ -585,6 +563,8 @@ namespace CGSSViewer.App
             {
                 BundleName = name,
                 Sheets = sheets,
+                Masks = masks,
+                FilmReady = filmReady,
                 Frames = frames,
                 FramesPerImage = framesPerImage,
                 Columns = columns,
@@ -606,7 +586,11 @@ namespace CGSSViewer.App
                     string channel = ClassifyMonitorChannel(screen);
                     UvClip fallbackClip = ChooseFallbackClip(channel);
                     Texture2D staticImg = (fallbackClip == null && _availableClips.Count == 0) ? _jacketTexture : null;
-                    if (fallbackClip == null && staticImg == null) continue;
+                    if (fallbackClip == null && staticImg == null)
+                    {
+                        if (_timeline == null || !_timeline.MonitorTracks.ContainsKey(channel)) continue;
+                        staticImg = EnsureDarkScreenTex();
+                    }
 
                     var origMat = screen.sharedMaterial;
                     Material instMat;
@@ -645,9 +629,9 @@ namespace CGSSViewer.App
                 return;
             }
 
-            // No monitor mesh on stage (or bare scene): create fallback UV quad behind dancers
+            // Do not turn a masked PostFilm atlas into a second, opaque stage billboard.
             var quadClip = _manualClip ?? _primaryClip;
-            if (quadClip != null)
+            if (quadClip != null && (_manualClip != null || _timeline == null || quadClip.Masks.Length == 0))
             {
                 _quadUvMaterial = NewScreenMaterial(quadClip.Texture);
                 _quadLastFrame = -1;
@@ -712,6 +696,7 @@ namespace CGSSViewer.App
 
             UvClip clip = slot.StaticClip;
             float sampleTime = time;
+            slot.CameraIndex = -1;
 
             if (_manualClip == null && _timeline != null &&
                 _timeline.EvaluateMonitor(slot.Channel, time, out var key, out _))
@@ -722,32 +707,19 @@ namespace CGSSViewer.App
                     slot.InstanceMaterial.SetFloat("_MonitorColorPower", cp);
                 }
 
-                if (key.DispId <= 0)
+                if (key.InputSource == 1 || (key.InputSource == 0 && key.DispId == 0))
+                    slot.CameraIndex = key.DispId;
+                clip = key.InputSource == 0 ? ResolveDispClip(key.DispId) : null;
+                if (clip == null)
                 {
-                    slot.ShowingMonitorCam = true;
                     slot.ActiveClip = null;
                     slot.LastFrame = -1;
-                    Texture camTex = (_monitorCamActive && _monitorCamRt != null)
-                        ? (Texture)_monitorCamRt
-                        : EnsureDarkScreenTex();
-                    if (slot.InstanceMaterial.mainTexture != camTex)
-                        slot.InstanceMaterial.mainTexture = camTex;
+                    slot.InstanceMaterial.mainTexture = EnsureDarkScreenTex();
                     slot.InstanceMaterial.mainTextureScale = Vector2.one;
                     slot.InstanceMaterial.mainTextureOffset = Vector2.zero;
                     return;
                 }
-
-                slot.ShowingMonitorCam = false;
-                var fromDisp = ResolveDispClip(key.DispId);
-                if (fromDisp != null)
-                {
-                    clip = fromDisp;
-                    _timeline.EvaluateMonitor(slot.Channel, time, fromDisp.Fps, out _, out sampleTime);
-                }
-            }
-            else
-            {
-                slot.ShowingMonitorCam = false;
+                _timeline.EvaluateMonitor(slot.Channel, time, clip.Fps, out _, out sampleTime);
             }
 
             if (clip != null)
@@ -773,37 +745,67 @@ namespace CGSSViewer.App
             if (mat == null || clip == null || clip.Frames <= 0 ||
                 clip.Sheets == null || clip.Sheets.Length == 0) return;
 
-            int frame = Mathf.FloorToInt(Mathf.Max(0f, time) * clip.Fps);
-            if (clip.IsLoop)
-                frame = ((frame % clip.Frames) + clip.Frames) % clip.Frames;
-            else
-                frame = Mathf.Clamp(frame, 0, clip.Frames - 1);
-
-            int perSheet = Mathf.Max(1, clip.FramesPerImage);
-            int sheetIdx = Mathf.Clamp(frame / perSheet, 0, clip.Sheets.Length - 1);
-            var wantedSheet = clip.Sheets[sheetIdx];
-            if (mat.mainTexture != wantedSheet)
-            {
-                mat.mainTexture = wantedSheet;
-                lastFrame = -1;
-            }
-
-            if (frame == lastFrame) return;
+            int frame = ClipFrame(clip, time, 0, false);
+            if (frame < 0 || frame == lastFrame) return;
+            var sheet = clip.Sheets[frame / clip.FramesPerImage];
+            if (sheet == null) return;
             lastFrame = frame;
+            var st = FrameUV(clip, frame, sheet);
+            mat.mainTexture = sheet;
+            mat.mainTextureScale = new Vector2(st.x, st.y);
+            mat.mainTextureOffset = new Vector2(st.z, st.w);
+        }
 
-            int localFrame = frame % perSheet;
-            int columns = Mathf.Max(1, clip.Columns);
-            int rows = Mathf.Max(1, clip.Rows);
-            int column = localFrame % columns;
-            int row = localFrame / columns;
-            float cellW = 1f / columns;
-            float cellH = 1f / rows;
-            float halfU = wantedSheet != null && wantedSheet.width > 0 ? 0.5f / wantedSheet.width : 0f;
-            float halfV = wantedSheet != null && wantedSheet.height > 0 ? 0.5f / wantedSheet.height : 0f;
+        static int ClipFrame(UvClip clip, float time, int offset, bool reverse)
+        {
+            float position = Mathf.Max(0f, time) * clip.Fps;
+            if (!(position < int.MaxValue - offset)) return -1;
+            int frame = Mathf.FloorToInt(position) + offset;
+            frame = clip.IsLoop ? frame % clip.Frames : Mathf.Min(frame, clip.Frames - 1);
+            return reverse ? clip.Frames - 1 - frame : frame;
+        }
 
-            // UVMovieResourceFrameAnim packs atlas cells bottom-to-top (row 0 at V=0) with 0.5-texel border inset.
-            mat.mainTextureScale = new Vector2(Mathf.Max(0f, cellW - 2f * halfU), Mathf.Max(0f, cellH - 2f * halfV));
-            mat.mainTextureOffset = new Vector2(column * cellW + halfU, row * cellH + halfV);
+        static Vector4 FrameUV(UvClip clip, int frame, Texture2D sheet)
+        {
+            int cell = frame % clip.FramesPerImage;
+            float w = 1f / clip.Columns, h = 1f / clip.Rows;
+            float u = 0.5f / sheet.width, v = 0.5f / sheet.height;
+            // Atlas rows begin at V=0. Inset half a texel to avoid sampling adjacent frames.
+            return new Vector4(w - 2f * u, h - 2f * v, cell % clip.Columns * w + u, cell / clip.Columns * h + v);
+        }
+
+        internal bool TryFilmFrame(CuttTimeline.PostFilmKey key, float time, float aspect,
+                                   out Texture2D sheet, out Texture2D mask, out Vector4 st)
+        {
+            sheet = mask = null;
+            st = default;
+            // PostFilm IDs are zero-based song slots, unlike one-based monitor dispID.
+            int id = key.MovieResId;
+            if (!_attached || _manualClip != null || id < 0 || id >= _songUvSlots.Length ||
+                key.MovieFrameOffset < 0 || !(key.MovieSpeed >= 0f) || key.MovieAspectRatioMode < 0 ||
+                key.MovieAspectRatioMode > 1) return false;
+            var clip = _songUvSlots[id];
+            if (clip == null || !clip.FilmReady) return false;
+            float elapsed = (time * CuttTimeline.TargetFps - key.Frame) / CuttTimeline.TargetFps;
+            if (!(elapsed >= 0f)) return false;
+            int frame = ClipFrame(clip, elapsed * key.MovieSpeed, key.MovieFrameOffset, key.MovieReverse);
+            if (frame < 0) return false;
+            int index = frame / clip.FramesPerImage;
+            sheet = clip.Sheets[index];
+            mask = clip.Masks.Length > 0 ? clip.Masks[index] : Texture2D.whiteTexture;
+            if (sheet == null || mask == null) return false;
+            st = FrameUV(clip, frame, sheet);
+            if (key.MovieAspectRatioMode == 1)
+            {
+                var target = key.MovieTargetAspectRatio;
+                if (!(target.x > 0f && target.y > 0f)) return false;
+                float ratio = target.x / target.y / aspect;
+                float w = st.x * Mathf.Min(1f, 1f / ratio), h = st.y * Mathf.Min(1f, ratio);
+                st = new Vector4(w, h, st.z + (st.x - w) * 0.5f, st.w + (st.y - h) * 0.5f);
+            }
+            Debug.Assert(st.z >= 0f && st.w >= 0f && st.x + st.z <= 1.00001f && st.y + st.w <= 1.00001f,
+                "UV movie sample crosses an atlas boundary");
+            return st.x > 0f && st.y > 0f;
         }
 
         void ClearMonitorsAndQuads()
@@ -859,33 +861,24 @@ namespace CGSSViewer.App
         string ClassifyMonitorChannel(Renderer renderer)
         {
             string matName = renderer.sharedMaterial != null ? renderer.sharedMaterial.name : "";
-            if (_stageInfo.MovieMaterialTypes != null && !string.IsNullOrEmpty(matName))
-            {
-                string cleanMat = matName;
-                if (cleanMat.EndsWith(" (Instance)", StringComparison.Ordinal))
-                    cleanMat = cleanMat.Substring(0, cleanMat.Length - 11);
-                if (_stageInfo.MovieMaterialTypes.TryGetValue(cleanMat, out int mType))
-                {
-                    switch (mType)
-                    {
-                        case 0: return "MonitorA";
-                        case 1: return "MonitorB";
-                        case 2: return "MonitorC";
-                        case 3:
-                            return (_timeline != null && _timeline.MonitorTracks.ContainsKey("MonitorD"))
-                                ? "MonitorD"
-                                : "MonitorA";
-                    }
-                }
-            }
+            const string suffix = " (Instance)";
+            if (matName.EndsWith(suffix, StringComparison.Ordinal))
+                matName = matName.Substring(0, matName.Length - suffix.Length);
 
-            string combined = (renderer.gameObject.name + " " + matName).ToLowerInvariant();
-            if (combined.Contains("movie_c") || combined.Contains("monitor_c") || combined.Contains("monitorc"))
-                return "MonitorC";
-            if (combined.Contains("movie_b") || combined.Contains("monitor_b") || combined.Contains("monitorb"))
-                return "MonitorB";
-            if (combined.Contains("movie_d") || combined.Contains("monitor_d") || combined.Contains("monitord"))
-                return "MonitorD";
+            // _movieType describes a role, not an identity. Several monitors can share it.
+            if (_stageInfo.MovieMaterialIndices != null &&
+                _stageInfo.MovieMaterialIndices.TryGetValue(matName, out int index) && index >= 0 && index < 26)
+                return "Monitor" + (char)('A' + index);
+
+            string names = (matName + " " + renderer.gameObject.name).ToUpperInvariant();
+            foreach (string tag in new[] { "MOVIE_", "MONITOR_", "MONITOR" })
+            {
+                int start = names.IndexOf(tag, StringComparison.Ordinal);
+                int at = start + tag.Length;
+                if (start >= 0 && at < names.Length && names[at] >= 'A' && names[at] <= 'Z' &&
+                    (at + 1 == names.Length || !char.IsLetter(names[at + 1])))
+                    return "Monitor" + names[at];
+            }
             return "MonitorA";
         }
 
@@ -1146,7 +1139,7 @@ namespace CGSSViewer.App
                 var decal = _floorDecals[i];
                 Transform root = i < dancers.Count ? dancers[i] : null;
                 bool activeDancer = root != null && root.gameObject.activeInHierarchy && Mathf.Abs(root.position.y) < 50f;
-                if (!activeDancer)
+                if (!activeDancer || (SlotVisible != null && !SlotVisible(i)))
                 {
                     if (decal.ShadowRenderer != null) decal.ShadowRenderer.enabled = false;
                     if (decal.SpotRenderer != null) decal.SpotRenderer.enabled = false;
@@ -1536,6 +1529,8 @@ namespace CGSSViewer.App
             public bool IsLoop;
             public UvSize Size;
             public float StartLoopSec;
+            public float EndLoopSec;
+            public int LoopCount;
             public float StartOffsetSec;
         }
 
@@ -1546,6 +1541,7 @@ namespace CGSSViewer.App
             public int FremePerImage;
             public int FremePerWidth;
             public int ImageCount;
+            public bool ExistMaskTex;
             public string Name;
         }
 
