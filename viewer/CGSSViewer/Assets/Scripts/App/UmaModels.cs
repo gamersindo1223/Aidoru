@@ -730,6 +730,14 @@ namespace CGSSViewer.App
             if (string.IsNullOrEmpty(root) || string.IsNullOrEmpty(charaId)) return null;
             try
             {
+                string cacheDir = ExternalModelCatalog.PortraitsCacheDir("uma");
+                string cacheFile = !string.IsNullOrEmpty(cacheDir) ? Path.Combine(cacheDir, charaId + ".png") : null;
+                if (!string.IsNullOrEmpty(cacheFile) && File.Exists(cacheFile))
+                {
+                    var cached = ExternalModelCatalog.LoadPortrait(cacheFile);
+                    if (cached) return cached;
+                }
+
                 root = Root(root);
                 if (root != listedRoot || cachedMeta == null) List(root);
                 string key = $"chara/chr{charaId}/chr_icon_{charaId}";
@@ -750,7 +758,7 @@ namespace CGSSViewer.App
                     if (!bundle) return null;
                     var src = bundle.LoadAsset<Texture2D>($"chr_icon_{charaId}") ?? bundle.LoadAllAssets<Texture2D>().FirstOrDefault();
                     if (!src) return null;
-                    return CopyPortraitTexture(src);
+                    return CopyPortraitTexture(src, cacheFile);
                 }
                 finally
                 {
@@ -761,7 +769,7 @@ namespace CGSSViewer.App
             catch { return null; }
         }
 
-        static Texture2D CopyPortraitTexture(Texture2D src)
+        static Texture2D CopyPortraitTexture(Texture2D src, string cacheFile)
         {
             int w = Mathf.Clamp(src.width, 16, 128);
             int h = Mathf.Clamp(src.height, 16, 128);
@@ -773,6 +781,23 @@ namespace CGSSViewer.App
                 RenderTexture.active = rt;
                 var copy = new Texture2D(w, h, TextureFormat.RGBA32, false);
                 copy.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+                if (!string.IsNullOrEmpty(cacheFile))
+                {
+                    try
+                    {
+                        string dir = Path.GetDirectoryName(cacheFile);
+                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                        byte[] png = ImageConversion.EncodeToPNG(copy);
+                        if (png != null && png.Length > 32)
+                        {
+                            string tmp = cacheFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                            File.WriteAllBytes(tmp, png);
+                            if (File.Exists(cacheFile)) File.Delete(cacheFile);
+                            File.Move(tmp, cacheFile);
+                        }
+                    }
+                    catch { }
+                }
                 copy.Apply(false, true);
                 return copy;
             }

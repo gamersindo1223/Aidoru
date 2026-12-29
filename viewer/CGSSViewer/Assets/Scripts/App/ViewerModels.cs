@@ -567,11 +567,15 @@ namespace CGSSViewer.App
         void MaybeStartNativeIconExtract(string gameKey, ExternalModelCatalog.GmdlScanResult scan)
         {
             if (scan == null || !scan.CanImport || !ExternalModelCatalog.SupportsNativeIcons(gameKey)) return;
-            if (string.IsNullOrEmpty(scan.CatalogPath) || string.IsNullOrEmpty(scan.ImportCacheDir)) return;
+            if (string.IsNullOrEmpty(scan.CatalogPath)) return;
             int totalChars = scan.Ready.Length + scan.Uncached.Length;
             if (totalChars <= 0) return;
 
-            string portraitsDir = Path.Combine(scan.ImportCacheDir, "portraits");
+            string portraitsDir = ExternalModelCatalog.PortraitsCacheDir(gameKey);
+            if (string.IsNullOrEmpty(portraitsDir) && !string.IsNullOrEmpty(scan.ImportCacheDir))
+                portraitsDir = Path.Combine(scan.ImportCacheDir, "portraits");
+            if (string.IsNullOrEmpty(portraitsDir)) return;
+
             int existingPngs = 0;
             try
             {

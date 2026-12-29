@@ -203,6 +203,11 @@ internal static class Program
             IconExtractor.ExtractGenshinIcons(gameDir, catalogPath, outDir);
             return 0;
         }
+        if (game.Equals("zzz", StringComparison.OrdinalIgnoreCase))
+        {
+            Zzz.ExtractIcons(gameDir, catalogPath, outDir);
+            return 0;
+        }
         throw new ArgumentException("Unsupported --extract-icons game: " + game);
     }
 

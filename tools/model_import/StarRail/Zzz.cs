@@ -332,6 +332,231 @@ internal static class Zzz
         return map;
     }
 
+    internal static void ExtractIcons(string gameDir, string catalogPath, string outDir)
+    {
+        var sw = Stopwatch.StartNew();
+        Directory.CreateDirectory(outDir);
+
+        var data = JObject.Parse(File.ReadAllText(catalogPath));
+        var models = data["models"] as JArray;
+        if (models == null || models.Count == 0) return;
+
+        var pending = new List<(string Id, string Stem, string Dest)>();
+        foreach (var m in models)
+        {
+            if ((string)m["category"] != "character") continue;
+            string id = (string)m["id"];
+            if (string.IsNullOrEmpty(id)) continue;
+            string dest = Path.Combine(outDir, IconExtractor.HashCatalogId(id) + ".png");
+            if (File.Exists(dest)) continue;
+            var rm = Regex.Match(id, @"^Avatar_(?:Male|Female)_Size\d+_([A-Za-z0-9]+)_Model$", RegexOptions.IgnoreCase);
+            if (!rm.Success) continue;
+            pending.Add((id, rm.Groups[1].Value, dest));
+        }
+
+        if (pending.Count == 0)
+        {
+            Console.WriteLine("[ZZZ] All native icons already cached.");
+            return;
+        }
+
+        string streaming = Path.Combine(gameDir, "ZenlessZoneZero_Data", "StreamingAssets");
+        string blocksDir = Program.CheckPath(Path.Combine(streaming, "Blocks"));
+        string dataBlocksDir = Path.Combine(blocksDir, "Data");
+        if (!Directory.Exists(dataBlocksDir))
+            throw new DirectoryNotFoundException("ZZZ Blocks/Data directory not found.");
+
+        Logger.Flags = LoggerEvent.None;
+        var game = GameManager.GetGame("ZZZ") ?? throw new InvalidDataException("Missing ZZZ profile.");
+
+        // 1. Discover character stem -> IconRole suffix automatically from ZZZ config TextAssets.
+        // Sort Data/*.blk by file size ascending so the ~8-10MB gameplay config block is read first.
+        var nameToSuffix = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        bool foundSkins = false, foundPartner = false;
+        var dataBlks = new DirectoryInfo(dataBlocksDir).EnumerateFiles("*.blk").OrderBy(f => f.Length).ToArray();
+        var amData = new AssetsManager { Game = game, Silent = true, SkipProcess = true, ResolveDependencies = false };
+        foreach (var blk in dataBlks)
+        {
+            if (foundSkins && foundPartner) break;
+            try
+            {
+                amData.LoadFiles(new[] { blk.FullName }, mergeSplitAssets: false);
+                foreach (var af in amData.assetsFileList)
+                {
+                    foreach (var info in af.m_Objects)
+                    {
+                        if (info.classID != 49 || info.byteSize <= 0 || info.byteSize > 4 * 1024 * 1024) continue;
+                        var reader = new ObjectReader(af.reader, af, info, game);
+                        reader.Reset();
+                        var raw = reader.ReadBytes((int)info.byteSize);
+
+                        if (!foundSkins && raw.AsSpan().IndexOf("AvatarSkin_"u8) >= 0 && raw.AsSpan().IndexOf("IconRole"u8) >= 0)
+                        {
+                            string ascii = Encoding.Latin1.GetString(raw);
+                            var tokens = Regex.Matches(ascii, @"[A-Za-z0-9_/\.]{4,}").Select(x => x.Value).ToArray();
+                            int parsed = 0;
+                            for (int i = 0; i < tokens.Length; i++)
+                            {
+                                var sm = Regex.Match(tokens[i], @"^AvatarSkin_([A-Za-z0-9]+)_Name_+(\d+)$");
+                                if (!sm.Success) continue;
+                                string charName = sm.Groups[1].Value;
+                                string skinVer = sm.Groups[2].Value;
+                                string variantName = i > 0 && Regex.IsMatch(tokens[i - 1], @"^[A-Z][A-Za-z0-9]{3,}$") &&
+                                    !tokens[i - 1].StartsWith("AvatarSkin_", StringComparison.Ordinal) &&
+                                    !tokens[i - 1].StartsWith("IconRole", StringComparison.Ordinal)
+                                    ? tokens[i - 1] : null;
+                                for (int j = i + 1; j < Math.Min(i + 5, tokens.Length); j++)
+                                {
+                                    if (!tokens[j].StartsWith("IconRole", StringComparison.Ordinal)) continue;
+                                    string suffix = tokens[j].Substring("IconRole".Length);
+                                    if (!Regex.IsMatch(suffix, @"^\d+(?:_\d+)?$")) continue;
+                                    if (skinVer == "000" || !nameToSuffix.ContainsKey(charName))
+                                        nameToSuffix[charName] = suffix;
+                                    if (!string.IsNullOrEmpty(variantName) && !nameToSuffix.ContainsKey(variantName))
+                                        nameToSuffix[variantName] = suffix;
+                                    parsed++;
+                                    break;
+                                }
+                            }
+                            if (parsed >= 10) foundSkins = true;
+                        }
+
+                        if (!foundPartner && raw.AsSpan().IndexOf("IconRole/UnPacker/IconRole"u8) >= 0 &&
+                            raw.AsSpan().IndexOf("Avatar_"u8) >= 0)
+                        {
+                            string ascii = Encoding.Latin1.GetString(raw);
+                            var matches = Regex.Matches(ascii, @"IconRole/UnPacker/IconRole(\d+(?:_\d+)?)|Avatar_(?:Male|Female)_Size\d+_([A-Za-z0-9]+)\b");
+                            string lastSuffix = null;
+                            int lastEnd = -1;
+                            int parsed = 0;
+                            foreach (Match rm in matches)
+                            {
+                                if (rm.Groups[1].Success)
+                                {
+                                    lastSuffix = rm.Groups[1].Value;
+                                    lastEnd = rm.Index + rm.Length;
+                                }
+                                else if (rm.Groups[2].Success && lastSuffix != null && rm.Index - lastEnd < 200)
+                                {
+                                    string charName = rm.Groups[2].Value;
+                                    if (!nameToSuffix.ContainsKey(charName))
+                                        nameToSuffix[charName] = lastSuffix;
+                                    parsed++;
+                                    lastSuffix = null;
+                                }
+                            }
+                            if (parsed >= 10) foundPartner = true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally { amData.Clear(); }
+        }
+
+        if (nameToSuffix.Count == 0)
+        {
+            Console.WriteLine("[ZZZ] Could not locate character icon table in Blocks/Data.");
+            return;
+        }
+
+        // 2. Resolve each pending character stem -> icon asset path -> .blk via NapAssetBundleIndexAsset.
+        string masterBlk = FindIndexBlock(Program.CheckPath(Path.Combine(streaming, "res_version")), blocksDir);
+        var assetIndex = LoadMasterAssetIndex(masterBlk, blocksDir, game);
+
+        // blkPath -> (texName -> list of destination PNG files)
+        var blkPlan = new Dictionary<string, Dictionary<string, List<string>>>(StringComparer.OrdinalIgnoreCase);
+
+        string ResolveSuffix(string stem)
+        {
+            if (nameToSuffix.TryGetValue(stem, out string exact)) return exact;
+            string bestKey = null;
+            foreach (string k in nameToSuffix.Keys)
+            {
+                if (k.Length >= 4 && stem.StartsWith(k, StringComparison.OrdinalIgnoreCase) &&
+                    (bestKey == null || k.Length > bestKey.Length))
+                    bestKey = k;
+            }
+            return bestKey != null ? nameToSuffix[bestKey] : null;
+        }
+
+        bool ResolveIconAsset(string suffix, out string blkPath, out string texName)
+        {
+            blkPath = null;
+            texName = null;
+            var candidates = new List<string>(4)
+            {
+                $"Assets/NapResources/UI/Sprite/A1DynamicLoad/IconRoleCircle/UnPacker/IconRoleCircle{suffix}.png",
+                $"Assets/NapResources/UI/Sprite/A1DynamicLoad/IconRole/UnPacker/IconRole{suffix}.png",
+            };
+            int us = suffix.IndexOf('_');
+            if (us > 0)
+            {
+                string baseSuf = suffix.Substring(0, us);
+                candidates.Add($"Assets/NapResources/UI/Sprite/A1DynamicLoad/IconRoleCircle/UnPacker/IconRoleCircle{baseSuf}.png");
+                candidates.Add($"Assets/NapResources/UI/Sprite/A1DynamicLoad/IconRole/UnPacker/IconRole{baseSuf}.png");
+            }
+            foreach (string path in candidates)
+            {
+                if (TryLookupBlock(path, assetIndex, blocksDir, out blkPath))
+                {
+                    texName = Path.GetFileNameWithoutExtension(path);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        foreach (var item in pending)
+        {
+            string suffix = ResolveSuffix(item.Stem);
+            if (string.IsNullOrEmpty(suffix)) continue;
+            if (!ResolveIconAsset(suffix, out string blkPath, out string texName)) continue;
+            if (!blkPlan.TryGetValue(blkPath, out var map))
+                blkPlan[blkPath] = map = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            if (!map.TryGetValue(texName, out var dests))
+                map[texName] = dests = new List<string>();
+            dests.Add(item.Dest);
+        }
+
+        // 3. Extract matching Texture2D icons from only the required blocks.
+        TypeFlags.SetTypes(new Dictionary<ClassIDType, (bool, bool)>
+        {
+            { ClassIDType.Texture2D, (true, false) },
+        });
+        int written = 0;
+        var amTex = new AssetsManager { Game = game, Silent = true, ResolveDependencies = false };
+        foreach (var kv in blkPlan)
+        {
+            try
+            {
+                amTex.LoadFiles(new[] { kv.Key }, mergeSplitAssets: false);
+                var neededNames = kv.Value;
+                var done = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var tex in amTex.assetsFileList.SelectMany(af => af.Objects.OfType<Texture2D>()))
+                {
+                    if (string.IsNullOrEmpty(tex.m_Name) || !neededNames.TryGetValue(tex.m_Name, out var dests)) continue;
+                    if (!done.Add(tex.m_Name)) continue;
+                    using var pngMs = tex.ConvertToStream(ImageFormat.Png, flip: true);
+                    if (pngMs == null) continue;
+                    byte[] pngBytes = pngMs.ToArray();
+                    foreach (string dest in dests)
+                    {
+                        string tmp = dest + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                        File.WriteAllBytes(tmp, pngBytes);
+                        File.Move(tmp, dest, overwrite: true);
+                        written++;
+                    }
+                    if (done.Count == neededNames.Count) break;
+                }
+            }
+            catch { }
+            finally { amTex.Clear(); }
+        }
+
+        Console.WriteLine($"[ZZZ] Native icons extracted in {sw.Elapsed.TotalSeconds:F1}s: {written}/{pending.Count} characters ({blkPlan.Count} blocks)");
+    }
+
     static void ConfigureTypeFlags()
     {
         // AnimationClip intentionally disabled to avoid ACL.ZZZV2 native crash (0xC0000005)

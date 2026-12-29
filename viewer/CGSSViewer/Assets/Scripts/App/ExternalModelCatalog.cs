@@ -26,6 +26,7 @@ namespace CGSSViewer.App
         static string mainThreadPersistentDataPath;
         static string mainThreadDataPath;
         static readonly ConcurrentDictionary<string, SemaphoreSlim> ImportLocks = new(StringComparer.OrdinalIgnoreCase);
+        static readonly SemaphoreSlim IconExtractGate = new(2, 2);
 
         static string QuoteArg(string v)
         {
@@ -61,6 +62,32 @@ namespace CGSSViewer.App
         }
 
         static string PersistentDataRoot() => mainThreadPersistentDataPath ?? "";
+
+        public static string SharedModelsCacheDir(string project)
+        {
+            if (string.IsNullOrWhiteSpace(project)) return "";
+            try
+            {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrWhiteSpace(localAppData))
+                    return Path.Combine(localAppData, "gamersindo1223", "LiveCache", "models", project);
+            }
+            catch { }
+            string pRoot = PersistentDataRoot();
+            return string.IsNullOrEmpty(pRoot) ? "" : Path.Combine(pRoot, "models", project);
+        }
+
+        public static string PortraitsCacheDir(string gameKey)
+        {
+            string project = gameKey switch
+            {
+                "pjsk" => "Sekai",
+                "uma" => "Uma",
+                _ => ProjectName(gameKey),
+            };
+            string root = SharedModelsCacheDir(project);
+            return string.IsNullOrEmpty(root) ? "" : Path.Combine(root, "portraits");
+        }
 
         public sealed class GmdlEntry
         {
@@ -441,16 +468,18 @@ namespace CGSSViewer.App
             }
 
             string project = ProjectName(gameKey);
+            string sharedCache = SharedModelsCacheDir(project);
             string pRoot = PersistentDataRoot();
             string persistentCache = !string.IsNullOrEmpty(pRoot) ? Path.Combine(pRoot, "models", project) : "";
 
-            // Prefer newly built catalogs in persistentCache over staged catalogs in tools/model_import/.local
+            // Prefer newly built catalogs in shared/persistent cache over staged catalogs in tools/model_import/.local
             // so direct package import picks up refreshed indexes without stale shadowing.
-            if (!string.IsNullOrEmpty(persistentCache))
+            foreach (string cdir in new[] { sharedCache, persistentCache })
             {
-                if (gameKey == "genshin") TryAdoptCatalog(Path.Combine(persistentCache, "genshin.json"));
-                else if (gameKey == "zzz") TryAdoptCatalog(Path.Combine(persistentCache, "zzz.json"));
-                else TryAdoptCatalog(Path.Combine(persistentCache, "catalog.json"));
+                if (string.IsNullOrEmpty(cdir)) continue;
+                if (gameKey == "genshin") TryAdoptCatalog(Path.Combine(cdir, "genshin.json"));
+                else if (gameKey == "zzz") TryAdoptCatalog(Path.Combine(cdir, "zzz.json"));
+                else TryAdoptCatalog(Path.Combine(cdir, "catalog.json"));
             }
             if (!string.IsNullOrWhiteSpace(paths.ToolsDir))
             {
@@ -465,19 +494,23 @@ namespace CGSSViewer.App
             AddSource(paths.AssetsDir, allowSelf: true);
             AddSource(paths.DataDir, allowSelf: string.IsNullOrWhiteSpace(paths.AssetsDir));
 
+            if (!string.IsNullOrEmpty(sharedCache) && Directory.Exists(sharedCache))
+                folders.Add(sharedCache);
             if (!string.IsNullOrEmpty(persistentCache) && Directory.Exists(persistentCache))
                 folders.Add(persistentCache);
             if (!string.IsNullOrWhiteSpace(paths.LiveCacheDir) && Directory.Exists(paths.LiveCacheDir))
                 folders.Add(paths.LiveCacheDir);
 
             var portraitRoots = new List<string>();
-            foreach (string cdir in new[] { persistentCache, paths.LiveCacheDir })
+            foreach (string cdir in new[] { sharedCache, paths.LiveCacheDir, persistentCache })
             {
                 if (string.IsNullOrWhiteSpace(cdir)) continue;
                 string prNative = Path.Combine(cdir, "portraits");
-                if (Directory.Exists(prNative)) portraitRoots.Add(prNative);
+                if (Directory.Exists(prNative) && !portraitRoots.Contains(prNative, StringComparer.OrdinalIgnoreCase))
+                    portraitRoots.Add(prNative);
                 string prLegacy = Path.Combine(cdir, "portraits-v2");
-                if (Directory.Exists(prLegacy)) portraitRoots.Add(prLegacy);
+                if (Directory.Exists(prLegacy) && !portraitRoots.Contains(prLegacy, StringComparer.OrdinalIgnoreCase))
+                    portraitRoots.Add(prLegacy);
             }
 
             string FindPortrait(string folderName, string identity)
@@ -587,28 +620,41 @@ namespace CGSSViewer.App
 
             result.Ready = ready.OrderBy(e => e.DisplayName, StringComparer.OrdinalIgnoreCase).ToArray();
             result.Uncached = uncached.OrderBy(e => e.DisplayName, StringComparer.OrdinalIgnoreCase).ToArray();
-            // Store directly imported packages inside Aidoru's own persistent cache so Aidoru never mutates external workspaces.
-            result.ImportCacheDir = !string.IsNullOrEmpty(persistentCache) ? persistentCache : paths.LiveCacheDir;
+            // Store runtime-imported packages & portraits in the shared LocalAppData LiveCache
+            // so UmaViewer and sibling viewers reuse the exact same cache without re-extracting.
+            result.ImportCacheDir = !string.IsNullOrEmpty(sharedCache)
+                ? sharedCache
+                : (!string.IsNullOrEmpty(persistentCache) ? persistentCache : paths.LiveCacheDir);
             result.CatalogPath = catalogPath;
             result.CanImport = CheckImportReady(gameKey, paths);
             result.CanBuildCatalog = result.CanImport && SupportsCatalogBuild(gameKey);
             return result;
         }
 
-        public static string SekaiPortraitsDir()
-        {
-            string pRoot = PersistentDataRoot();
-            return string.IsNullOrEmpty(pRoot) ? "" : Path.Combine(pRoot, "models", "Sekai", "portraits");
-        }
+        public static string SekaiPortraitsDir() => PortraitsCacheDir("pjsk");
 
         public static bool SupportsNativeIcons(string gameKey) =>
-            gameKey == "genshin" || gameKey == "honkai" || gameKey == "wuwa" || gameKey == "pjsk";
+            gameKey == "genshin" || gameKey == "honkai" || gameKey == "wuwa" ||
+            gameKey == "zzz" || gameKey == "silver-palace" || gameKey == "pjsk";
 
         public static void ExtractNativeIconsSync(string gameKey, GamePaths paths, string cacheDir, string catalogPath, CancellationToken token)
         {
             if (Environment.OSVersion.Platform != PlatformID.Win32NT) return;
             if (!SupportsNativeIcons(gameKey)) return;
             if (paths == null || string.IsNullOrWhiteSpace(paths.ToolsDir)) return;
+            IconExtractGate.Wait(token);
+            try
+            {
+                ExtractNativeIconsUnlocked(gameKey, paths, cacheDir, catalogPath, token);
+            }
+            finally
+            {
+                IconExtractGate.Release();
+            }
+        }
+
+        static void ExtractNativeIconsUnlocked(string gameKey, GamePaths paths, string cacheDir, string catalogPath, CancellationToken token)
+        {
             if (gameKey == "pjsk")
             {
                 if (string.IsNullOrWhiteSpace(paths.DataDir) || !Directory.Exists(paths.DataDir)) return;
@@ -634,20 +680,26 @@ namespace CGSSViewer.App
                 return;
             }
             if (!IsValidInstallDir(gameKey, paths.DataDir)) return;
-            if (string.IsNullOrWhiteSpace(cacheDir) || string.IsNullOrWhiteSpace(catalogPath) || !File.Exists(catalogPath)) return;
+            if (string.IsNullOrWhiteSpace(catalogPath) || !File.Exists(catalogPath)) return;
 
             string project = ProjectName(gameKey);
-            string worker = gameKey == "genshin" ? "StarRail" : project;
+            string worker = (gameKey == "genshin" || gameKey == "zzz") ? "StarRail" : project;
             string runtime = Path.Combine(paths.ToolsDir, "dotnet", "dotnet.exe");
             string reader = FindReaderDll(paths.ToolsDir, worker);
             if (!File.Exists(runtime) || reader == null) return;
 
-            string outDir = Path.Combine(cacheDir, "portraits");
+            string outDir = PortraitsCacheDir(gameKey);
+            if (string.IsNullOrWhiteSpace(outDir) && !string.IsNullOrWhiteSpace(cacheDir))
+                outDir = Path.Combine(cacheDir, "portraits");
+            if (string.IsNullOrWhiteSpace(outDir)) return;
             Directory.CreateDirectory(outDir);
 
             string args = QuoteArg(reader) + " --extract-icons";
             if (worker == "StarRail")
-                args += " --game " + (gameKey == "genshin" ? "genshin" : "starrail");
+            {
+                string gameArg = gameKey == "genshin" ? "genshin" : (gameKey == "zzz" ? "zzz" : "starrail");
+                args += " --game " + gameArg;
+            }
             args += " --game-dir " + QuoteArg(paths.DataDir) +
                     " --catalog " + QuoteArg(catalogPath) +
                     " --out " + QuoteArg(outDir);
@@ -658,6 +710,13 @@ namespace CGSSViewer.App
                 if (File.Exists(keysFile)) args += " --keys " + QuoteArg(keysFile);
                 string oodleFile = Path.Combine(paths.ToolsDir, "readers", project, "oodle-data-shared.dll");
                 if (File.Exists(oodleFile)) args += " --oodle " + QuoteArg(oodleFile);
+                if (gameKey == "silver-palace")
+                {
+                    string usmapFile = Path.Combine(settings, "mapping.usmap");
+                    if (File.Exists(usmapFile)) args += " --usmap " + QuoteArg(usmapFile);
+                    string extra = Path.Combine(settings, "extra.json");
+                    if (File.Exists(extra)) args += " --settings-extra " + QuoteArg(extra);
+                }
             }
 
             var start = new ProcessStartInfo(runtime, args)

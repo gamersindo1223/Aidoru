@@ -1,14 +1,21 @@
 // Adapted from SilverPalace/tools/extractor (source SHA-256 prefixes):
 // VfsLoader.cs f5a25b91c382795e, YamlConfig.cs d176d348fe5f39fb (Paks subdirectories),
 // CatalogBuilder.cs 420dd9a95d3145ac (v1 entry identity), ModelExtractor.cs 354b1eaf189c9605 (assembly).
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using CUE4Parse.Compression;
 using CUE4Parse.Encryption.Aes;
 using CUE4Parse.FileProvider;
 using CUE4Parse.MappingsProvider.Usmap;
 using CUE4Parse.UE4.Assets.Exports.SkeletalMesh;
+using CUE4Parse.UE4.Assets.Exports.Texture;
 using CUE4Parse.UE4.Objects.Core.Misc;
 using CUE4Parse.UE4.Versions;
+using CUE4Parse_Conversion.Options;
+using CUE4Parse_Conversion.Textures;
 using Newtonsoft.Json.Linq;
 using OodleDotNet;
 
@@ -23,7 +30,8 @@ internal static class Program
     private sealed record Catalog(int FormatVersion, string Game, CatalogEntry[] Models);
     private const string Usage = "--game-dir <absolute path> --catalog <catalog.json> --extract <exact catalog ID> " +
         "--out <fresh folder> [--keys <configured file> [--settings-extra <file>]] [--usmap <file>] [--oodle <file>] OR " +
-        "--build-catalog --game-dir <absolute path> --out <catalog.json> [--keys ...] [--usmap ...] [--oodle ...]";
+        "--build-catalog --game-dir <absolute path> --out <catalog.json> [--keys ...] [--usmap ...] [--oodle ...] OR " +
+        "--extract-icons --game-dir <absolute path> --catalog <catalog.json> --out <portraits dir> [--keys ...] [--usmap ...] [--oodle ...]";
 
     public static int Main(string[] args)
     {
@@ -31,12 +39,13 @@ internal static class Program
         try
         {
             bool buildCatalog = args.Length > 0 && args[0] == "--build-catalog";
-            var options = Parse(buildCatalog ? args[1..] : args, buildCatalog);
+            bool extractIcons = args.Length > 0 && args[0] == "--extract-icons";
+            var options = Parse((buildCatalog || extractIcons) ? args[1..] : args, buildCatalog, extractIcons);
             var gameDir = options["--game-dir"];
             var output = options["--out"];
             CatalogEntry selected = null!;
             CatalogEntry[] parts = Array.Empty<CatalogEntry>();
-            if (!buildCatalog)
+            if (!buildCatalog && !extractIcons)
             {
                 stage = "catalog selection";
                 (selected, parts) = Select(options["--catalog"], options["--extract"]);
@@ -75,6 +84,13 @@ internal static class Program
             {
                 stage = "building catalog";
                 BuildCatalog(provider, output);
+                return 0;
+            }
+
+            if (extractIcons)
+            {
+                stage = "extracting native icons";
+                ExtractIcons(provider, options["--catalog"], output);
                 return 0;
             }
 
@@ -117,7 +133,7 @@ internal static class Program
         }
     }
 
-    private static Dictionary<string, string> Parse(string[] args, bool buildCatalog)
+    private static Dictionary<string, string> Parse(string[] args, bool buildCatalog, bool extractIcons)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (int i = 0; i < args.Length; i += 2)
@@ -140,10 +156,119 @@ internal static class Program
             options.Add(flag, value);
         }
         if (!options.ContainsKey("--game-dir") || !options.ContainsKey("--out") ||
-            (!buildCatalog && (!options.ContainsKey("--catalog") || !options.ContainsKey("--extract")))) throw new ImportError(Usage);
+            (extractIcons && !options.ContainsKey("--catalog")) ||
+            (!buildCatalog && !extractIcons && (!options.ContainsKey("--catalog") || !options.ContainsKey("--extract"))))
+            throw new ImportError(Usage);
         if (options.ContainsKey("--settings-extra") && !options.ContainsKey("--keys")) throw new ImportError(Usage);
-        if (!buildCatalog) CheckOutput(options["--out"], options["--game-dir"]);
+        if (!buildCatalog && !extractIcons) CheckOutput(options["--out"], options["--game-dir"]);
         return options;
+    }
+
+    private static string HashCatalogId(string id)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(id));
+        return Convert.ToHexString(hash.AsSpan(0, 12));
+    }
+
+    private static void ExtractIcons(DefaultFileProvider provider, string catalogPath, string outDir)
+    {
+        var sw = Stopwatch.StartNew();
+        Directory.CreateDirectory(outDir);
+
+        using var input = File.OpenRead(catalogPath);
+        var catalog = JsonSerializer.Deserialize<Catalog>(input, new JsonSerializerOptions { AllowDuplicateProperties = false });
+        if (catalog?.Models == null || catalog.Models.Length == 0) return;
+
+        // 1. Parse heroName -> icon_character_head_<id> from c_characterclienttable.data (protobuf binary).
+        var heroToIcon = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var clientTableFile = provider.Files.Values.FirstOrDefault(f =>
+            f.Path.EndsWith("TableData/Binary/Client/c_characterclienttable.data", StringComparison.OrdinalIgnoreCase));
+        if (clientTableFile != null)
+        {
+            byte[] raw = clientTableFile.Read();
+            string latin = Encoding.Latin1.GetString(raw);
+            // Field 5 (HeadIcon): icon_character_head_<id>, field 6 (Bust): T_Character_Bust_<id>, field 7 (NameIcon): <HeroName>
+            foreach (Match m in Regex.Matches(latin, @"icon_character_head_(\d+)\x32.T_Character_Bust_\1\x3A(.)([A-Za-z][A-Za-z0-9_]{1,32})"))
+            {
+                string idNum = m.Groups[1].Value;
+                int nameLen = (byte)m.Groups[2].Value[0];
+                string rawName = m.Groups[3].Value;
+                string heroName = nameLen > 0 && nameLen <= rawName.Length ? rawName[..nameLen] : rawName;
+                string iconKey = "icon_character_head_" + idNum;
+                if (!heroToIcon.ContainsKey(heroName))
+                    heroToIcon[heroName] = iconKey;
+            }
+        }
+        if (heroToIcon.Count == 0)
+        {
+            Console.WriteLine("[SilverPalace] Could not parse hero head icons from c_characterclienttable.data.");
+            return;
+        }
+
+        // 2. Index CharacterHead UTexture2D assets in mounted paks.
+        var iconVfs = new Dictionary<string, CUE4Parse.FileProvider.Objects.GameFile>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in provider.Files)
+        {
+            string p = kv.Value.Path.Replace('\\', '/');
+            if (!p.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+            if (p.IndexOf("/UI/Common/Atlas/Icon/Character/CharacterHead/", StringComparison.OrdinalIgnoreCase) < 0) continue;
+            string stem = Path.GetFileNameWithoutExtension(p);
+            iconVfs.TryAdd(stem, kv.Value);
+        }
+
+        var exportOpts = new ExportOptions(
+            naniteMeshFormat: ENaniteMeshFormat.NoNanite,
+            meshQuality: EMeshQuality.Highest,
+            textureFormat: ETextureFormat.Png,
+            exportHdrTexturesAsHdr: false,
+            exportMorphTargets: false,
+            pngCompressionLevel: 3);
+
+        var pngCache = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        int written = 0, skipped = 0;
+
+        foreach (var entry in catalog.Models)
+        {
+            if (!CharacterPart(entry)) continue;
+            if (entry.Name.IndexOf("_Body", StringComparison.OrdinalIgnoreCase) < 0) continue;
+            string dest = Path.Combine(outDir, HashCatalogId(entry.Id) + ".png");
+            if (File.Exists(dest)) { skipped++; continue; }
+
+            var hm = Regex.Match(entry.PackagePath ?? "", @"/Hero/([^/]+)/", RegexOptions.IgnoreCase);
+            if (!hm.Success) continue;
+            string heroFolder = hm.Groups[1].Value;
+
+            if (!heroToIcon.TryGetValue(heroFolder, out var iconKey))
+            {
+                string? pref = heroToIcon.Keys
+                    .Where(k => k.Length >= 3 && heroFolder.StartsWith(k, StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(k => k.Length)
+                    .FirstOrDefault();
+                if (pref == null) continue;
+                iconKey = heroToIcon[pref];
+            }
+
+            if (!iconVfs.TryGetValue(iconKey, out var gf)) continue;
+            try
+            {
+                if (!pngCache.TryGetValue(iconKey, out var png))
+                {
+                    var pkg = provider.LoadPackage(gf);
+                    var tex = pkg.GetExports().OfType<UTexture2D>().FirstOrDefault();
+                    var decoded = tex?.Decode(exportOpts);
+                    if (decoded == null) continue;
+                    png = decoded.Encode(exportOpts, out _);
+                    pngCache[iconKey] = png;
+                }
+                string tmp = dest + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                File.WriteAllBytes(tmp, png);
+                File.Move(tmp, dest, overwrite: true);
+                written++;
+            }
+            catch { }
+        }
+
+        Console.WriteLine($"[SilverPalace] Native icons extracted in {sw.Elapsed.TotalSeconds:F1}s: {written} new, {skipped} existing ({iconVfs.Count} source icons)");
     }
 
     private static void BuildCatalog(DefaultFileProvider provider, string outPath)

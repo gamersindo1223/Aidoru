@@ -79,12 +79,19 @@ class TestViewerRegressions(unittest.TestCase):
         self.assertIn("SupportsNativeIcons", ext_src)
         self.assertIn("ExtractNativeIconsSync", ext_src)
         self.assertIn("--extract-icons", ext_src)
+        self.assertIn('"gamersindo1223", "LiveCache", "models"', ext_src)
+        self.assertIn('gameKey == "zzz"', ext_src)
+        self.assertIn('gameKey == "silver-palace"', ext_src)
 
         vm_src = (APP_SCRIPTS / "ViewerModels.cs").read_text(encoding="utf-8")
         self.assertIn("ExternalModelCatalog.LoadPortrait(path)", vm_src)
         self.assertNotIn("ExternalModelCatalog.LoadRgbaPortrait(path)", vm_src)
         self.assertIn("MaybeStartNativeIconExtract(", vm_src)
+        self.assertIn("ExternalModelCatalog.PortraitsCacheDir(gameKey)", vm_src)
         self.assertIn("SekaiModels.GetPortrait(", vm_src)
+
+        uma_src = (APP_SCRIPTS / "UmaModels.cs").read_text(encoding="utf-8")
+        self.assertIn('ExternalModelCatalog.PortraitsCacheDir("uma")', uma_src)
 
         sekai_src = (APP_SCRIPTS / "SekaiModels.cs").read_text(encoding="utf-8")
         self.assertIn("ExternalModelCatalog.LoadPortrait(path)", sekai_src)
@@ -94,8 +101,20 @@ class TestViewerRegressions(unittest.TestCase):
         self.assertIn("--extract-icons", wuwa_src)
         self.assertIn("IconRoleHeadCircle256", wuwa_src)
 
+        sp_src = (MODEL_IMPORT / "SilverPalace" / "Program.cs").read_text(encoding="utf-8")
+        self.assertIn("--extract-icons", sp_src)
+        self.assertIn("c_characterclienttable.data", sp_src)
+        self.assertIn("CharacterHead", sp_src)
+
         hsr_prog = (MODEL_IMPORT / "StarRail" / "Program.cs").read_text(encoding="utf-8")
         self.assertIn("--extract-icons", hsr_prog)
+        self.assertIn("Zzz.ExtractIcons", hsr_prog)
+
+        zzz_src = (MODEL_IMPORT / "StarRail" / "Zzz.cs").read_text(encoding="utf-8")
+        self.assertIn("internal static void ExtractIcons(", zzz_src)
+        self.assertIn("IconRoleCircle", zzz_src)
+        self.assertIn("AvatarSkin_", zzz_src)
+
         icon_ext = (MODEL_IMPORT / "StarRail" / "IconExtractor.cs").read_text(encoding="utf-8")
         self.assertIn("ExtractHsrIcons", icon_ext)
         self.assertIn("ExtractGenshinIcons", icon_ext)
@@ -104,17 +123,17 @@ class TestViewerRegressions(unittest.TestCase):
         for cid in range(1, 27):
             self.assertIn(f"= {cid}", icon_ext, f"Missing PJSK portrait key for character {cid}")
 
-        # If local extracted portraits exist on this machine, verify they are valid PNGs.
+        # Verify any runtime-cached portraits in shared LocalAppData LiveCache are valid PNGs.
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:
-            models_root = Path(local_app_data).parent / "LocalLow" / "DefaultCompany" / "CGSSViewer" / "models"
-            for proj, min_count in (("Genshin", 50), ("StarRail", 50), ("WuWa", 50), ("Sekai", 26)):
-                pdir = models_root / proj / "portraits"
+            shared_root = Path(local_app_data) / "gamersindo1223" / "LiveCache" / "models"
+            for proj in ("Genshin", "StarRail", "WuWa", "ZZZ", "SilverPalace", "Sekai", "Uma"):
+                pdir = shared_root / proj / "portraits"
                 if pdir.is_dir():
                     pngs = list(pdir.glob("*.png"))
-                    self.assertGreaterEqual(len(pngs), min_count, f"Expected native PNG icons in {pdir}")
-                    sample = pngs[0].read_bytes()[:8]
-                    self.assertEqual(sample, b"\x89PNG\r\n\x1a\n", f"Invalid PNG header in {pngs[0]}")
+                    if pngs:
+                        sample = pngs[0].read_bytes()[:8]
+                        self.assertEqual(sample, b"\x89PNG\r\n\x1a\n", f"Invalid PNG header in {pngs[0]}")
 
     def test_stage_formation_persistence(self) -> None:
         vm_src = (APP_SCRIPTS / "ViewerModels.cs").read_text(encoding="utf-8")
