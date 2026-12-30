@@ -8,8 +8,8 @@ Starlight Stage** (デレステ, `jp.co.bandainamcoent.BNEI0242`).
 > repository (`cache/`, `work/`, `viewer/Data/`, and `viewer/Build/` are
 > gitignored). Follow the steps below to download the assets yourself.
 
-Full documentation index: **[docs/README.md](docs/README.md)** ·
-Quick-start status: **[STATUS.md](STATUS.md)**
+Full documentation index: **[ai-docs/README.md](ai-docs/README.md)** ·
+Quick-start status: **[ai-docs/STATUS.md](ai-docs/STATUS.md)**
 
 ---
 
@@ -138,7 +138,7 @@ python -I tools/cdn_pull.py --out cache --list work/missing.json --workers 48 --
 You can also download inside the game (**メニュー → ダウンロード管理**, switch
 the top-right toggle from **データクリア** to **ダウンロード**, select tabs,
 and tap **ダウンロード**, ~41 GB) and pull the cache over `adb`. See
-[docs/download-and-dump.md](docs/download-and-dump.md) for details.
+[ai-docs/download-and-dump.md](ai-docs/download-and-dump.md) for details.
 
 ### 3. Build the Viewer Index & Master Data
 
@@ -232,7 +232,7 @@ viewer/
   Build/                   # compiled CGSSViewer.exe (gitignored)
 preview/                   # fbx_viewer.html (3D parity viewer) & index.html (asset preview)
 tests/                     # unit, golden parser, exporter, smoke, and hardcode-lint tests
-docs/                      # detailed format specs, reproduction & dump guides
+ai-docs/                   # detailed format specs, reproduction, dump guides & status
 work/                      # local APKs, manifest.db, dumps, exports, recordings (gitignored)
 ```
 
@@ -240,12 +240,14 @@ work/                      # local APKs, manifest.db, dumps, exports, recordings
 
 ## Documentation
 
-- [docs/download-and-dump.md](docs/download-and-dump.md) — device dump, in-game bulk download, and CDN details
-- [docs/cgss-viewer.md](docs/cgss-viewer.md) — desktop viewer controls, CLI flags, and architecture
-- [docs/cgss-viewer-reproduce.md](docs/cgss-viewer-reproduce.md) — full rebuild/recovery guide
-- [docs/asset-cache.md](docs/asset-cache.md) — 16-byte LZ4 container & `manifest.db` layout
-- [docs/cysp.md](docs/cysp.md) — Spine `.cysp` container format
-- [docs/formats/](docs/formats/) — binary format specifications (CRI audio, UnityFS, etc.)
-- [docs/scripts.md](docs/scripts.md) — CLI reference for helper scripts
-- [docs/mcp.md](docs/mcp.md) — local MCP server (`mcp/idolmaster_mcp.py`)
-- [PROGRESS.md](PROGRESS.md) — full engineering changelog
+- [ai-docs/download-and-dump.md](ai-docs/download-and-dump.md) — device dump, in-game bulk download, and CDN details
+- [ai-docs/cgss-viewer.md](ai-docs/cgss-viewer.md) — desktop viewer controls, CLI flags, and architecture
+- [ai-docs/cgss-viewer-reproduce.md](ai-docs/cgss-viewer-reproduce.md) — full rebuild/recovery guide
+- [ai-docs/asset-cache.md](ai-docs/asset-cache.md) — 16-byte LZ4 container & `manifest.db` layout
+- [ai-docs/cysp.md](ai-docs/cysp.md) — Spine `.cysp` container format
+- [ai-docs/formats/](ai-docs/formats/) — binary format specifications (CRI audio, UnityFS, etc.)
+- [ai-docs/scripts.md](ai-docs/scripts.md) — CLI reference for helper scripts
+- [ai-docs/mcp.md](ai-docs/mcp.md) — local MCP server (`mcp/idolmaster_mcp.py`)
+- [ai-docs/PLAN.md](ai-docs/PLAN.md) — architecture rules and workflow
+- [ai-docs/STATUS.md](ai-docs/STATUS.md) — feature status summary
+- [ai-docs/PROGRESS.md](ai-docs/PROGRESS.md) — full engineering changelog

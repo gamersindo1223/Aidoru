@@ -20,6 +20,8 @@ class TestUpdateHandling(unittest.TestCase):
         self.assertFalse(res["update_detected"])
 
     def test_simulated_version_bump_stages_and_writes_report(self) -> None:
+        if not (REPO_ROOT / "work" / "dump" / "dump.cs").is_file():
+            self.skipTest("work/dump/dump.cs not present")
         with tempfile.TemporaryDirectory(prefix="cgss_upd_rep_") as tmp:
             res = check_for_update(
                 game_id="cgss",

@@ -3,7 +3,7 @@
 Compares an incoming version/config/dump against generated/run_manifest.json
 and generated/cgss_schema.json. On a version bump, stages codegen to
 staging/update-<version>/ (never overwriting /generated/), diffs schemas and
-format signals, runs tests, and writes reports/update-<version>.md.
+format signals, runs tests, and writes ai-docs/reports/update-<version>.md.
 """
 from __future__ import annotations
 
@@ -116,7 +116,7 @@ def check_for_update(
     schema_diff = diff_schemas(old_schema, new_schema)
     format_diff = diff_format_signals(cfg.raw, staged_cfg)
 
-    out_reports = report_dir or (REPO_ROOT / "reports")
+    out_reports = report_dir or (REPO_ROOT / "ai-docs" / "reports")
     out_reports.mkdir(parents=True, exist_ok=True)
     report_path = out_reports / f"update-{incoming_ver}.md"
 
